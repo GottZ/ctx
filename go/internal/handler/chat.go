@@ -64,7 +64,8 @@ import (
 //
 // The query goes out at the level of its text (chat.QueryRunner), and at no
 // less than pool.default_query_sensitivity, the level of a question that names
-// none: a sensitivity in the body replaces that default, up or down.
+// none: a sensitivity in the body replaces that default, up or down, to no
+// less than the key's _global value (questionLevel).
 type chatQueryRunner struct {
 	handler http.Handler // queryHandler.HandleQuery, scheduler-wrapped
 	cfg     ConfigStore  // the default level of a question; nil (unit tests): none
@@ -264,7 +265,7 @@ func (h *ChatHandler) release(scope string) {
 type streamRequest struct {
 	SessionID    string `json:"session_id"`   // empty = create a new session
 	Message      string `json:"message"`
-	Sensitivity  string `json:"sensitivity"`  // optional; request > setting > default
+	Sensitivity  string `json:"sensitivity"`  // optional; questionLevel
 	ToolsEnabled *bool  `json:"tools_enabled"` // nil = default true
 	MaxTokens    int    `json:"max_tokens"`   // optional; clamped to webchat.max_tokens
 }
@@ -300,15 +301,11 @@ func (h *ChatHandler) HandleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Sensitivity precedence: request > settings default > code default (§2.3).
-	reqSens := cfg.Pool.DefaultQuerySensitivity
-	if req.Sensitivity != "" {
-		s := backends.Sensitivity(req.Sensitivity)
-		if !backends.ValidSensitivity(s) {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid sensitivity (credentials|personal|internal|public)"})
-			return
-		}
-		reqSens = s
+	// The level of the message, as that of a question on /api/query (§2.3).
+	reqSens, ok := questionLevel(cfg, req.Sensitivity)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid sensitivity (credentials|personal|internal|public)"})
+		return
 	}
 	toolsEnabled := true
 	if req.ToolsEnabled != nil {

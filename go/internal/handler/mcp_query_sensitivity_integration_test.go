@@ -22,6 +22,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/blocktype"
@@ -32,10 +34,20 @@ import (
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
-func TestMCPQuerySensitivityReachesEveryStage(t *testing.T) {
-	if testing.Short() {
-		t.Skip("integration test")
-	}
+// questionStages is a corpus of public blocks and one backend of each trust for
+// each role of a query, the least trusted first in the chain. The model of a
+// call names the role and the level.
+type questionStages struct {
+	pool         *pgxpool.Pool
+	rows, judged []backends.Backend // judged: without the rerank role
+	asked        int
+
+	mu  sync.Mutex
+	got []string
+}
+
+func newQuestionStages(t *testing.T) *questionStages {
+	t.Helper()
 	ctx := context.Background()
 	pool := testdb.SetupTestDB(t)
 	for j := range 3 {
@@ -50,12 +62,7 @@ func TestMCPQuerySensitivityReachesEveryStage(t *testing.T) {
 		}
 	}
 
-	// One backend of each trust for each role, the least trusted first in the
-	// chain. The model of a call names both.
-	var (
-		mu  sync.Mutex
-		got []string
-	)
+	s := &questionStages{pool: pool}
 	qvec := make([]float64, 1024)
 	qvec[0] = 1
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -64,9 +71,9 @@ func TestMCPQuerySensitivityReachesEveryStage(t *testing.T) {
 			Documents []string `json:"documents"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		mu.Lock()
-		got = append(got, req.Model)
-		mu.Unlock()
+		s.mu.Lock()
+		s.got = append(s.got, req.Model)
+		s.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/embed":
@@ -85,7 +92,6 @@ func TestMCPQuerySensitivityReachesEveryStage(t *testing.T) {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	var rows, judged []backends.Backend // judged: without the rerank role
 	for i, tier := range mqsTiers {
 		for _, role := range []string{backends.RoleEmbed, backends.RoleTranslate, backends.RoleRerank, backends.RoleSynthesis} {
 			proto := backends.ProtocolOllama
@@ -95,14 +101,98 @@ func TestMCPQuerySensitivityReachesEveryStage(t *testing.T) {
 			id := role + "@" + tier.level
 			row := backends.Backend{ID: id, Name: id, Host: srv.URL, Protocol: proto, Model: id, NumCtx: 32768,
 				Trust: tier.trust, Enabled: true, Priority: len(mqsTiers) - i, Roles: []string{role}}
-			rows = append(rows, row)
+			s.rows = append(s.rows, row)
 			if role != backends.RoleRerank {
-				judged = append(judged, row)
+				s.judged = append(s.judged, row)
 			}
 		}
 	}
+	return s
+}
 
-	n := 0
+// stagesConfig is a configuration under which a query runs every stage.
+func stagesConfig() *config.Config {
+	cfg := bw2Config()
+	cfg.Query = config.Defaults().Query
+	cfg.Query.Timezone = time.UTC
+	rerankAt(0.5)(cfg)
+	return cfg
+}
+
+// check asks one question through ask, which returns the answer's text, and
+// expects the question's own stages (translation, temporal check, embedding)
+// at the level question and the ones that send the blocks too at sources: on
+// the wire and in the model-call log. judge: no backend has the rerank role.
+func (s *questionStages) check(t *testing.T, cfg ConfigStore, judge bool, question, sources string, ask func(h *QueryHandler, text string) string) {
+	t.Helper()
+	ctx := context.Background()
+	bpool := backends.NewPool(nil, nil)
+	bpool.SeedSnapshotForTest(s.rows)
+	if judge {
+		bpool.SeedSnapshotForTest(s.judged)
+	}
+	h := NewQueryHandler(s.pool, cfg, bpool, nil, blocktype.NewRegistry(), snapshotTestAdmitter(t))
+
+	// A new question each time: the embed cache answers a repeated one.
+	s.asked++
+	text := fmt.Sprintf("Wie lautete neulich das Rezept Nummer %d für die Suppe?", s.asked)
+	if !llm.NeedsTranslation(text) || !llm.HasTemporalIntent(text) || llm.NormalizeTemporalRules(text, time.Now()) != nil {
+		t.Fatal("premise: the question asks for the translation and for the temporal check by the model")
+	}
+	if _, err := s.pool.Exec(ctx, `DELETE FROM context_llm_log`); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.got = nil
+	s.mu.Unlock()
+	if answer := ask(h, text); !strings.Contains(answer, "Kitchen note") {
+		t.Fatalf("premise: the answer names its sources, got %q", answer)
+	}
+
+	// "<pipeline> <backend> <required level>" of each model call.
+	want := []string{
+		"query-embed embed@" + question + " " + question,
+		"query-rerank rerank@" + sources + " " + sources,
+		"query-synthesize synthesis@" + sources + " " + sources,
+		"query-temporal translate@" + question + " " + question,
+		"query-translate translate@" + question + " " + question,
+	}
+	if judge {
+		want[1] = "query-rerank-judge synthesis@" + sources + " " + sources
+	}
+	var wantCalls []string
+	for _, w := range want {
+		wantCalls = append(wantCalls, strings.Fields(w)[1])
+	}
+	slices.Sort(wantCalls)
+	s.mu.Lock()
+	calls := slices.Clone(s.got)
+	s.mu.Unlock()
+	slices.Sort(calls)
+	if !slices.Equal(calls, wantCalls) {
+		t.Errorf("calls %v, want %v", calls, wantCalls)
+	}
+
+	sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if err := llmlog.Settle(sctx, s.pool); err != nil {
+		t.Fatal(err)
+	}
+	var logged []string
+	if err := s.pool.QueryRow(ctx, `SELECT coalesce(array_agg(concat_ws(' ', pipeline, backend_name, required_sensitivity) ORDER BY pipeline COLLATE "C"), '{}')
+		FROM context_llm_log WHERE pipeline LIKE 'query-%'`).Scan(&logged); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(logged, want) {
+		t.Errorf("model-call log %q, want %q", logged, want)
+	}
+}
+
+func TestMCPQuerySensitivityReachesEveryStage(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	s := newQuestionStages(t)
 	for _, c := range []struct {
 		name, field string
 		floor       config.ScopeFloor
@@ -120,78 +210,21 @@ func TestMCPQuerySensitivityReachesEveryStage(t *testing.T) {
 	} {
 		for _, judge := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/judge_%v", c.name, judge), func(t *testing.T) {
-				cfg := bw2Config()
-				cfg.Query = config.Defaults().Query
-				cfg.Query.Timezone = time.UTC
-				rerankAt(0.5)(cfg)
+				cfg := stagesConfig()
 				cfg.Pool.DefaultQuerySensitivity = backends.SensInternal
 				cfg.Pool.ScopeSensitivityFloor = c.floor
-				bpool := backends.NewPool(nil, nil)
-				bpool.SeedSnapshotForTest(rows)
-				if judge {
-					bpool.SeedSnapshotForTest(judged)
-				}
-				h := NewQueryHandler(pool, config.NewStore(cfg), bpool, nil, blocktype.NewRegistry(), snapshotTestAdmitter(t))
-				callCtx := context.WithValue(ctx, authResultKey, &auth.AuthResult{HomeScope: titleFloorScope, ReadScopes: []string{titleFloorScope}, IsValid: true})
-
-				// A new question each time: the embed cache answers a repeated one.
-				n++
-				question := fmt.Sprintf("Wie lautete neulich das Rezept Nummer %d für die Suppe?", n)
-				if !llm.NeedsTranslation(question) || !llm.HasTemporalIntent(question) || llm.NormalizeTemporalRules(question, time.Now()) != nil {
-					t.Fatal("premise: the question asks for the translation and for the temporal check by the model")
-				}
-				if _, err := pool.Exec(ctx, `DELETE FROM context_llm_log`); err != nil {
-					t.Fatal(err)
-				}
-				mu.Lock()
-				got = nil
-				mu.Unlock()
-				res, _, err := mcpQueryHandler(MCPConfig{QueryHandler: http.HandlerFunc(h.HandleQuery)})(callCtx, nil,
-					typeFilterArgs[queryInput](t, fmt.Sprintf(`{"question":%q%s}`, question, c.field)))
-				if err != nil {
-					t.Fatalf("query tool: transport error %v", err)
-				}
-				if res.IsError || !strings.Contains(mcpTextOf(res), "Kitchen note") {
-					t.Fatalf("premise: the answer names its sources, got IsError=%v %q", res.IsError, mcpTextOf(res))
-				}
-
-				// "<pipeline> <backend> <required level>" of each model call.
-				want := []string{
-					"query-embed embed@" + c.question + " " + c.question,
-					"query-rerank rerank@" + c.sources + " " + c.sources,
-					"query-synthesize synthesis@" + c.sources + " " + c.sources,
-					"query-temporal translate@" + c.question + " " + c.question,
-					"query-translate translate@" + c.question + " " + c.question,
-				}
-				if judge {
-					want[1] = "query-rerank-judge synthesis@" + c.sources + " " + c.sources
-				}
-				var wantCalls []string
-				for _, w := range want {
-					wantCalls = append(wantCalls, strings.Fields(w)[1])
-				}
-				slices.Sort(wantCalls)
-				mu.Lock()
-				calls := slices.Clone(got)
-				mu.Unlock()
-				slices.Sort(calls)
-				if !slices.Equal(calls, wantCalls) {
-					t.Errorf("calls %v, want %v", calls, wantCalls)
-				}
-
-				sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-				defer cancel()
-				if err := llmlog.Settle(sctx, pool); err != nil {
-					t.Fatal(err)
-				}
-				var logged []string
-				if err := pool.QueryRow(ctx, `SELECT coalesce(array_agg(concat_ws(' ', pipeline, backend_name, required_sensitivity) ORDER BY pipeline COLLATE "C"), '{}')
-					FROM context_llm_log WHERE pipeline LIKE 'query-%'`).Scan(&logged); err != nil {
-					t.Fatal(err)
-				}
-				if !slices.Equal(logged, want) {
-					t.Errorf("model-call log %q, want %q", logged, want)
-				}
+				callCtx := context.WithValue(context.Background(), authResultKey, &auth.AuthResult{HomeScope: titleFloorScope, ReadScopes: []string{titleFloorScope}, IsValid: true})
+				s.check(t, config.NewStore(cfg), judge, c.question, c.sources, func(h *QueryHandler, text string) string {
+					res, _, err := mcpQueryHandler(MCPConfig{QueryHandler: http.HandlerFunc(h.HandleQuery)})(callCtx, nil,
+						typeFilterArgs[queryInput](t, fmt.Sprintf(`{"question":%q%s}`, text, c.field)))
+					if err != nil {
+						t.Fatalf("query tool: transport error %v", err)
+					}
+					if res.IsError {
+						t.Fatalf("query tool: %s", mcpTextOf(res))
+					}
+					return mcpTextOf(res)
+				})
 			})
 		}
 	}

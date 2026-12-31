@@ -424,13 +424,14 @@ func TestTenantFloorHoldsOnTheRemainingRequestPaths(t *testing.T) {
 	// the grantee's strictest, at whichever of its scopes the row sits.
 	t.Run("grantee_floor", func(t *testing.T) {
 		f := tfrSetup(t)
+		f.publicQuestions(t)
 		id := f.block(t, tfrOther, "tfo granted block quuxgrant zebrafinch")
 		if _, err := store.CreateBlockGrant(context.Background(), f.pool, id, f.tenant, ""); err != nil {
 			t.Fatal(err)
 		}
 		f.setFloor(t, f.admin, map[string]string{tfrFloored: string(backends.SensCredentials)}, tfrHome)
 		rec := tfrNewWire(t)
-		body := f.grantedQuery(t, f.configStore(true), rec, f.key(t, "tfr-grantee", tfrFirst, nil, f.tenant, auth.RoleMember), "quuxgrant")
+		body := f.grantedQuery(t, askedPublic(t, f.configStore(true)), rec, f.key(t, "tfr-grantee", tfrFirst, nil, f.tenant, auth.RoleMember), "quuxgrant")
 		if rec.got("/api/chat", "zebrafinch") {
 			t.Error("the synthesis backend, which takes personal and below, received the granted block although the grantee floors one of its scopes to credentials")
 		}
@@ -440,6 +441,7 @@ func TestTenantFloorHoldsOnTheRemainingRequestPaths(t *testing.T) {
 	})
 	t.Run("grantee_floor_row_generation_fails", func(t *testing.T) {
 		f := tfrSetup(t)
+		f.publicQuestions(t)
 		id := f.block(t, tfrOther, "tfo granted block quuxgrant zebrafinch")
 		if _, err := store.CreateBlockGrant(context.Background(), f.pool, id, f.tenant, ""); err != nil {
 			t.Fatal(err)
@@ -447,13 +449,13 @@ func TestTenantFloorHoldsOnTheRemainingRequestPaths(t *testing.T) {
 		f.setFloor(t, f.admin, map[string]string{tfrFloored: string(backends.SensInternal)}, tfrHome)
 		caller := f.key(t, "tfr-grantee", tfrFirst, nil, f.tenant, auth.RoleMember)
 		first := tfrNewWire(t)
-		f.grantedQuery(t, f.configStore(true), first, caller, "quuxgrant")
+		f.grantedQuery(t, askedPublic(t, f.configStore(true)), first, caller, "quuxgrant")
 		if !first.got("/api/chat", "zebrafinch") {
 			t.Fatal("premise: the granted block did not reach the synthesis backend while the grantee's floor could be read")
 		}
 		var builds atomic.Int64
 		rec := tfrNewWire(t)
-		body := f.grantedQuery(t, f.failingStore(true, &builds), rec, caller, "quuxgrant")
+		body := f.grantedQuery(t, askedPublic(t, f.failingStore(true, &builds)), rec, caller, "quuxgrant")
 		if builds.Load() == 0 {
 			t.Fatal("premise: the query never asked for the generation of tfr:m")
 		}
