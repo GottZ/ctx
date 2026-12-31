@@ -244,7 +244,7 @@ def in_folder() -> tuple[int, dict[str, int], list[str], int, set[str]]:
 
 
 async def main(scenarios: list[str]) -> None:
-    from gateway.platforms.base import BasePlatformAdapter, MessageType, cache_image_from_bytes
+    from gateway.platforms.base import BasePlatformAdapter
 
     gateway = await whole.Gateway.start()
     ann, ben = gateway.d.member, gateway.d.role_holder
@@ -267,12 +267,9 @@ async def main(scenarios: list[str]) -> None:
         gateway.d.channel = place
 
     async def tell(scenario: str, text: str, author, *pictures: bytes, real: bool = False, stop: bool = False) -> str:
-        gateway.attached = ([cache_image_from_bytes(p if real else PNG + p, ".png") for p in pictures], ["image/png"] * len(pictures),
-                            [False] * len(pictures), None) if pictures else ()
+        gateway.attached = [whole.attachment("picture.png", "image/png", p if real else PNG + p) for p in pictures]
         event = await gateway.event(text, author)
-        gateway.attached = ()
-        if pictures:
-            event.message_type = MessageType.PHOTO
+        gateway.attached = []
         Model.requests, sent, began = [], len(gateway.sent), time.monotonic()
         answer = await stacks.within(400, stopped(event, author) if stop else gateway.adapter._message_handler(event),
                                      f"{scenario}, {text}", whole.ROOT)
