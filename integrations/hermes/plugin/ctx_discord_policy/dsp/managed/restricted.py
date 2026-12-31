@@ -664,7 +664,8 @@ def env_check(home: Path, unlocked: Iterable[str] = ()) -> tuple[allowed.Finding
     managed = hermes_api.managed_env_values()
     if managed is None:
         found.append(allowed.Finding(allowed.ENV_PREFIX, allowed.LOCKED, "the administrator's managed .env cannot be "
-                                     "read: what it sets for members' turns cannot be known"))
+                                     "read: what it sets for members' turns cannot be known; let the gateway's "
+                                     "user read it, or update the plugin if it does not fit this Hermes"))
     elif managed:
         own = {f.path for f in found}
         found += [allowed.Finding(f.path, f.kind, f.text.replace("its .env sets", "the administrator's managed .env "

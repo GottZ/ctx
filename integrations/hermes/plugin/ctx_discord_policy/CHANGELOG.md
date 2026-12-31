@@ -7,10 +7,10 @@ Changes of the plugin from 3.0.3 on. Earlier versions are described in the commi
 What the plugin's process says of a second Hermes that was killed, and which pictures count as on their way to the model there. This
 concerns only the second Hermes for members' turns (`member_second_hermes`), which is off as long as you have not switched it on. And
 where Hermes has the setting `auth.inherit_default_logins`, a member profile passes only with `false` there, and one that names the
-toolset of a platform that is not in the running Hermes' core fails. No setting of the plugin changed, and on a Hermes without that
-setting what passed under 4.2.28 passes, but for a member profile that names such a toolset. As after every update: update the plugin in
-each profile, run `check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the
-gateway, then apply.
+toolset of a platform that is not in the running Hermes' core fails (which names, and where: below). No setting of the plugin
+changed, and on a Hermes without that setting what passed under 4.2.28 passes, but for a member profile that names such a toolset. As
+after every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again
+until the profile passes, restart the gateway, then apply.
 
 ### Changed
 
@@ -29,10 +29,12 @@ gateway, then apply.
 - **The member-profile check asks the running Hermes which platforms are not in its core, and refuses the toolset of each.** A member
   profile that names `hermes-<platform>` of such a platform (`hermes-irc` for one) in `toolsets`, or in `platform_toolsets` in the row of
   another platform, is refused, also for a platform this version of the plugin does not know by name. Hermes does not count the
-  toolsets of Weixin and WeCom as use of their plugins, so those pass. Where the check cannot read from Hermes which platforms these
-  are, it refuses every `hermes-<name>` there but `hermes-cli`. No entry of `member_profile_keys` allows it: take the name out, and with
-  it a `_left_core_used` in the profile's `config.yaml` that names the platform. Where Hermes' core has the platform, the name is no
-  finding there.
+  toolsets of Weixin and WeCom as use of their plugins, so those pass. No entry of `member_profile_keys` allows it: take
+  the name out, and with it a `_left_core_used` in the profile's `config.yaml` that names the platform. Where Hermes' core has the
+  platform, the name is no finding there.
+- **Where the check cannot read from Hermes which features are not in its core, every member profile fails**, whatever it names and
+  whatever `member_profile_keys` allows, and the finding says to update the plugin. The same holds where it cannot ask
+  Hermes for the administrator's managed `.env`.
 
 ### Fixed
 

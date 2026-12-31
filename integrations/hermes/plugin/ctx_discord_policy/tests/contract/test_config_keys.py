@@ -562,7 +562,7 @@ def test_every_toolset_hermes_reads_as_use_of_a_feature_that_left_its_core_is_re
 def test_the_plugin_reads_from_hermes_rows_which_platforms_its_core_does_not_have(hermes):
     """``hermes_api.left_core_platforms`` reads ``platform`` of every left-core row: there, and empty for a feature that is no
     platform. A row without the field, or with one of another name, a table without a row or a Hermes without the table turns
-    this red; the check refuses the toolset of every platform then. Each platform the rows name is one Hermes' core ships no
+    this red; every member profile fails the check then. Each platform the rows name is one Hermes' core ships no
     adapter of, and each platform an earlier Hermes shipped as a bundled plugin and a later one does not is in one of the
     two: shipped, or named by a row."""
     from dsp import hermes_api

@@ -495,6 +495,7 @@ def test_the_second_hermes_gets_the_model_and_no_key_in_a_file(world):
 
 def test_the_administrators_settings_count_and_references_stay_references(world, monkeypatch):
     monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
+    monkeypatch.setattr(hermes_api, "managed_env_values", dict)
     seen = []
 
     def effective(document):

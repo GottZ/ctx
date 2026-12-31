@@ -4,6 +4,8 @@ resolver, and the check of a profile as the plugin would prepare it (no Hermes n
 from __future__ import annotations
 
 import builtins
+import contextlib
+import importlib
 import json
 import os
 import shutil
@@ -1039,6 +1041,8 @@ def _hermes(monkeypatch, *, known=("terminal", "web", "x_search"), plugin=("oper
     on either way; ``agent.disabled_toolsets`` (a YAML list) is taken off last."""
     state = {"known": set(known), "plugin": set(plugin), "names_known": True}
     monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
+    monkeypatch.setattr(hermes_api, "left_core_installs", lambda home: [])
+    monkeypatch.setattr(hermes_api, "managed_env_values", dict)
     monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset())
     monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: dict(config))
     monkeypatch.setattr(hermes_api, "toolset_names",
@@ -1326,6 +1330,8 @@ def test_a_gateway_json_with_settings_is_a_problem(world, text, ok):
 
 def test_what_the_managed_overlay_adds_is_a_problem_and_shows_no_value(world, monkeypatch):
     monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
+    monkeypatch.setattr(hermes_api, "left_core_installs", lambda home: [])
+    monkeypatch.setattr(hermes_api, "managed_env_values", dict)
     monkeypatch.setattr(hermes_api, "default_config", dict)
     monkeypatch.setattr(hermes_api, "effective_discord_toolsets", lambda home, *a, **k: frozenset({"ctx_discord_policy"}))
     monkeypatch.setattr(hermes_api, "skill_names", lambda home: frozenset())
@@ -1367,7 +1373,21 @@ def test_the_managed_env_is_checked_like_the_profiles_own(world, monkeypatch):
     assert found["env:GATEWAY_PROXY_URL"].kind == "locked" and "managed .env sets" in found["env:GATEWAY_PROXY_URL"].text
     assert "env:OPENROUTER_API_KEY" not in found and not any("http://x" in p for p in result.problems)
     monkeypatch.setattr(hermes_api, "managed_env_values", lambda: None)
-    assert any("managed .env cannot be read" in p for p in check(world).problems)
+    assert any("managed .env cannot be read" in p and "update the plugin" in p for p in check(world).problems)
+
+
+@pytest.mark.parametrize("scope, value", [("load_managed_env = dict\n", {}), ("load_env = dict\n", None), (None, None)])
+def test_a_managed_env_hermes_reads_by_another_name_is_one_that_cannot_be_read(monkeypatch, tmp_path, scope, value):
+    """``hermes_api.managed_env_values``: None where Hermes is there without the module or the function, not "no managed .env"."""
+    monkeypatch.setitem(sys.modules, "hermes_cli.managed_scope", None)
+    assert not hermes_api.hermes_available() and hermes_api.managed_env_values() == {}
+    monkeypatch.setitem(sys.modules, "hermes_constants", types.ModuleType("hermes_constants"))
+    if scope is not None:
+        module = types.ModuleType("hermes_cli.managed_scope")
+        exec(scope, module.__dict__)
+        monkeypatch.setitem(sys.modules, "hermes_cli", types.ModuleType("hermes_cli"))
+        monkeypatch.setitem(sys.modules, "hermes_cli.managed_scope", module)
+    assert hermes_api.managed_env_values() == value
 
 
 # ── a file of the home that cannot be read, decoded, or is too large: a finding, never an error ──────────────────
@@ -1578,15 +1598,20 @@ def test_a_feature_that_left_hermes_core_whose_plugin_hermes_would_install_is_a_
     assert not result.ok and any(needle in p for p in result.problems), result.problems
 
 
+def _left_core_row(plugin: str, label: str, **fields):
+    """A row as Hermes' ``LeftCoreFeature`` has it: every field, empty where ``fields`` does not name it."""
+    return types.SimpleNamespace(**{"plugin": plugin, "label": label, "left_at": 0, "platform": "", "plugin_key": "",
+                                    "plugin_names": (), "enable_env": (), "secret_env": (), "private_env": (), "providers": (),
+                                    **fields})
+
+
 def _left_core_modules(monkeypatch, *, installer: str = "1.0", config: dict | None = None):
     """A stand-in for Hermes' ``hermes_cli.left_core_migration`` (``installer``: "1.0", a package whose ``migrate``
     module's ``_pending`` reads both install records and the stamp; "0.23.2", one module whose ``_pending`` does not
     read the default installer's record; "other", a package whose ``_pending`` refers to neither) with four rows Hermes
     counts as used, and the home's config.yaml as ``_read_config`` reads it."""
-    rows = (types.SimpleNamespace(plugin="camofox", label="Camofox", left_at=52),
-            types.SimpleNamespace(plugin="google", label="Google", left_at=0),
-            types.SimpleNamespace(plugin="spotify", label="Spotify", left_at=0),
-            types.SimpleNamespace(plugin="dingtalk", label="DingTalk", left_at=55))
+    rows = (_left_core_row("camofox", "Camofox", left_at=52), _left_core_row("google", "Google"),
+            _left_core_row("spotify", "Spotify"), _left_core_row("dingtalk", "DingTalk", left_at=55, platform="dingtalk"))
     package = types.ModuleType("hermes_cli.left_core_migration")
     package.LEFT_CORE = rows
     package.feature_in_use = lambda row, home, process_env=False: not process_env
@@ -1623,32 +1648,86 @@ def _left_core_modules(monkeypatch, *, installer: str = "1.0", config: dict | No
 
 def test_the_check_takes_the_platforms_that_left_core_from_the_running_hermes(monkeypatch, tmp_path):
     """``hermes_api.left_core_platforms`` and ``restricted.context``: the platforms of Hermes' own rows, none where there is no
-    Hermes, None where it cannot say, so that the allowlist refuses."""
+    Hermes, None where it cannot say (a table in which no row names a platform is one the plugin cannot read), so that the
+    allowlist refuses."""
     from dsp.managed import allowed
 
     assert hermes_api.left_core_platforms() == frozenset() == restricted.context(tmp_path).left_core     # no Hermes here
     _left_core_modules(monkeypatch)
     module = sys.modules["hermes_cli.left_core_migration"]
-    for row in module.LEFT_CORE:                                    # features that are no platform: the field is empty
+    assert hermes_api.left_core_platforms() == {"dingtalk"}          # the others are no platform: the field is empty
+    for row in module.LEFT_CORE:
         row.platform = ""
-    assert hermes_api.left_core_platforms() == frozenset()
-    module.LEFT_CORE += (types.SimpleNamespace(plugin="sms", label="SMS", left_at=66, platform="sms"),
-                         types.SimpleNamespace(plugin="wecom", label="WeCom", left_at=55, platform="wecom_callback"))
+    assert hermes_api.left_core_platforms() is None
+    module.LEFT_CORE += (_left_core_row("sms", "SMS", left_at=66, platform="sms"),
+                         _left_core_row("wecom", "WeCom", left_at=55, platform="wecom_callback"))
     assert hermes_api.left_core_platforms() == {"sms", "wecom_callback"} == restricted.context(tmp_path).left_core
     config = {"toolsets": ["hermes-sms"], "platform_toolsets": {"cli": ["hermes-raft"]}}
     refused = allowed.findings(config, context=restricted.context(tmp_path), unlocked=["toolsets"])
     assert "toolsets" in {f.path for f in refused} and "platform_toolsets.cli" not in {f.path for f in refused}
 
 
-@pytest.mark.parametrize("break_it", ["the module has another name", "the table has another name", "no table", "a table without a row",
-                                      "a table by name", "a row without the field", "the field has another name",
-                                      "the field holds nothing", "the field holds no text", "a part of it is missing",
-                                      "a package it needs is missing", "it fails"])
-def test_where_hermes_cannot_say_which_platforms_left_its_core_every_platforms_toolset_is_refused(monkeypatch, tmp_path, break_it):
-    """Hermes is there and the plugin cannot read from it which platforms left core: None, not "none left", and the toolset of
-    each platform is refused whatever the operator allows. Only without Hermes nothing left."""
-    from dsp.managed import allowed
+_TABLE = """from types import SimpleNamespace
 
+
+def row(plugin, platform="", **fields):
+    return SimpleNamespace(**{"plugin": plugin, "label": plugin, "platform": platform, "plugin_key": "", "plugin_names": (),
+                              "enable_env": (), "secret_env": (), "private_env": (), "providers": (), **fields})
+
+
+def without(field, row):
+    delattr(row, field)
+    return row
+
+
+class Raises(tuple):
+    def __iter__(self):
+        raise RuntimeError("no")
+
+
+class RaisingRow:
+    plugin = "sms"
+
+    @property
+    def platform(self):
+        raise RuntimeError("no")
+
+
+def feature_in_use(row, home, *, process_env=False):
+    return False
+
+
+LEFT_CORE = (row("sms", "sms", enable_env=("SMS_SID",)), row("spotify"))
+"""
+# How a Hermes can fail to say which features left its core: what is written after (or in place of) the table above.
+LEFT_CORE_UNREAD = {
+    "the module has another name": None,
+    "the table has another name": "ROWS = LEFT_CORE\ndel LEFT_CORE\n",
+    "no table": "LEFT_CORE = 5\n",
+    "nothing in its place": "LEFT_CORE = None\n",
+    "a table without a row": "LEFT_CORE = ()\n",
+    "a table by name": "LEFT_CORE = {'sms': row('sms', 'sms')}\n",
+    "a table that cannot be read": "LEFT_CORE = Raises()\n",
+    "a row that cannot be read": "LEFT_CORE += (RaisingRow(),)\n",
+    "the field holds nothing": "LEFT_CORE += (row('irc', None),)\n",
+    "the field holds no text": "LEFT_CORE += (row('irc', ('irc',)),)\n",
+    "a row without the field": "LEFT_CORE += (without('platform', row('spotify')),)\n",
+    "the field has another name": "LEFT_CORE = (without('platform', row('sms', platform_id='sms')),)\n",
+    "no row names a platform": "LEFT_CORE = (row('sms', platform_id='sms'), row('spotify', ' '))\n",
+    "a row without a name": "LEFT_CORE += (without('plugin', row('spotify')),)\n",
+    "the names of the .env have another field": "LEFT_CORE += (without('enable_env', row('irc', 'irc', start_env=('IRC_SERVER',))),)\n",
+    "the names of the .env are one text": "LEFT_CORE += (row('irc', 'irc', secret_env='IRC_SERVER_PASSWORD'),)\n",
+    "the old names have another field": "LEFT_CORE += (without('plugin_names', row('irc', 'irc', old_names=('irc-platform',))),)\n",
+    "the plugin's key has another field": "LEFT_CORE += (without('plugin_key', row('irc', 'irc', key='platforms/irc')),)\n",
+    "the providers have another field": "LEFT_CORE += (without('providers', row('google', provider_ids=('gemini',))),)\n",
+    "a part of it is missing": "from hermes_cli.left_core_migration.rows import LEFT_CORE\n",
+    "a package it needs is missing": "import no_package_of_this_name\n",
+    "it fails": "raise RuntimeError('no')\n"}
+
+
+@contextlib.contextmanager
+def _left_core_written(monkeypatch, tmp_path, more):
+    """A Hermes whose ``hermes_cli.left_core_migration`` is :data:`_TABLE` and ``more`` (None: it has no such module)."""
     monkeypatch.setitem(sys.modules, "hermes_constants", types.ModuleType("hermes_constants"))     # Hermes is there
     hermes = types.ModuleType("hermes_cli")
     folder = tmp_path / "hermes_cli" / "left_core_migration"
@@ -1656,36 +1735,56 @@ def test_where_hermes_cannot_say_which_platforms_left_its_core_every_platforms_t
     hermes.__path__ = [str(folder.parent)]
     monkeypatch.setitem(sys.modules, "hermes_cli", hermes)
     monkeypatch.delitem(sys.modules, "hermes_cli.left_core_migration", raising=False)
-    row = "from types import SimpleNamespace as Row\n"
-    (folder / "__init__.py").write_text({
-        "the module has another name": "",
-        "the table has another name": "ROWS = ()\n",
-        "no table": "LEFT_CORE = 5\n",
-        "a table without a row": "LEFT_CORE = ()\n",
-        "a table by name": row + "LEFT_CORE = {'sms': Row(plugin='sms', platform='sms')}\n",
-        "the field holds nothing": row + "LEFT_CORE = (Row(plugin='sms', platform='sms'), Row(plugin='irc', platform=None))\n",
-        "the field holds no text": row + "LEFT_CORE = (Row(plugin='sms', platform=('sms',)),)\n",
-        "a row without the field": row + "LEFT_CORE = (Row(plugin='sms', platform='sms'), Row(plugin='spotify'))\n",
-        "the field has another name": row + "LEFT_CORE = (Row(plugin='sms', platform_id='sms'),)\n",
-        "a part of it is missing": "from hermes_cli.left_core_migration.rows import LEFT_CORE\n",
-        "a package it needs is missing": "import no_package_of_this_name\nLEFT_CORE = ()\n",
-        "it fails": "raise RuntimeError('no')\n"}[break_it], encoding="utf-8")
-    if break_it == "the module has another name":
-        folder.rename(folder.with_name("moved_out"))
+    (folder / "__init__.py").write_text(_TABLE + (more or ""), encoding="utf-8")
+    importlib.invalidate_caches()                                       # the folder is written anew, with the same name
+    if more is None:
+        folder.rename(folder.with_name("moved_away"))
     try:
-        assert hermes_api.left_core_platforms() is None
-        context = restricted.context(tmp_path)
+        yield
     finally:
         sys.modules.pop("hermes_cli.left_core_migration", None)
+        shutil.rmtree(folder.parent)
+
+
+@pytest.mark.parametrize("break_it", LEFT_CORE_UNREAD)
+def test_where_hermes_cannot_say_which_platforms_left_its_core_every_platforms_toolset_is_refused(monkeypatch, tmp_path, break_it):
+    """Hermes is there and the plugin cannot read from it which platforms left core: None, not "none left", and the toolset of
+    each platform is refused whatever the operator allows. Only without Hermes nothing left."""
+    from dsp.managed import allowed
+
+    with _left_core_written(monkeypatch, tmp_path, ""):
+        assert hermes_api.left_core_platforms() == {"sms"}
+    with _left_core_written(monkeypatch, tmp_path, LEFT_CORE_UNREAD[break_it]):
+        assert hermes_api.left_core_platforms() is None
+        context = restricted.context(tmp_path)
     assert context.left_core is None
     names = ["hermes-irc", "hermes-newcomer", "hermes-raft", "hermes-simplex", "hermes-sms", "hermes-telegram"]
     found = {f.path: f for f in allowed.findings({"toolsets": names, "platform_toolsets": {"cli": names}}, context=context,
                                                  unlocked=["toolsets", "platform_toolsets", "platform_toolsets.cli"])}
     for path in ("toolsets", "platform_toolsets.cli"):
         assert found[path].kind == allowed.LOCKED and all(name in found[path].text for name in names), found
-    shutil.rmtree(folder, ignore_errors=True)
     monkeypatch.setitem(sys.modules, "hermes_constants", None)                      # and without Hermes nothing left
     assert not hermes_api.hermes_available() and hermes_api.left_core_platforms() == frozenset()
+
+
+@pytest.mark.parametrize("break_it", [*LEFT_CORE_UNREAD, "the question has another name", "the question is asked another way"])
+def test_where_the_plugin_cannot_read_from_hermes_which_features_left_its_core_every_member_profile_has_a_finding(
+        monkeypatch, tmp_path, break_it):
+    """The plugin cannot ask Hermes what it would install into the profile: a finding that says to update the plugin, for a
+    profile without any such feature too, not "Hermes installs nothing". Only without Hermes there is none."""
+    more = {**LEFT_CORE_UNREAD, "the question has another name": "in_use = feature_in_use\ndel feature_in_use\n",
+            "the question is asked another way": "def feature_in_use(row, home):\n    return False\n"}[break_it]
+    home = tmp_path / "members"
+    home.mkdir()
+    with _left_core_written(monkeypatch, tmp_path, ""):
+        assert restricted.left_core_problems(home) == []
+    with _left_core_written(monkeypatch, tmp_path, more):
+        problems = restricted.home_problems("members", home)
+        assert restricted.left_core_problems(home) == [p for p in problems if "left-core migration" in p]
+    (problem,) = [p for p in problems if "left-core migration" in p]
+    assert "cannot say whether it installs a plugin into the profile" in problem and "update the plugin" in problem, problem
+    monkeypatch.setitem(sys.modules, "hermes_constants", None)
+    assert not hermes_api.hermes_available() and restricted.left_core_problems(home) == []
 
 
 @pytest.mark.parametrize("installer, config, expected", [
@@ -1751,8 +1850,8 @@ def test_hermes_records_that_cannot_be_read_as_its_installer_reads_them_rule_not
 
 def _left_core_module(monkeypatch):
     module = types.ModuleType("hermes_cli.left_core_migration")
-    module.LEFT_CORE = (types.SimpleNamespace(plugin="camofox", label="Camofox"),
-                        types.SimpleNamespace(plugin="spotify", label="Spotify"))
+    module.LEFT_CORE = (_left_core_row("camofox", "Camofox"), _left_core_row("spotify", "Spotify"),
+                        _left_core_row("weixin", "Weixin", platform="weixin"))
     module.feature_in_use = lambda row, home, process_env=False: row.plugin == "camofox" and not process_env
     package = types.ModuleType("hermes_cli")
     package.__path__ = []
@@ -1768,9 +1867,9 @@ def _unknown(home) -> hermes_api.LeftCoreUnknown:
 
 
 def test_hermes_left_core_reading_that_fails_is_unknown_not_unused_and_says_why(monkeypatch, tmp_path):
-    """``hermes_api.left_core_installs``: the rows Hermes counts as used, ``[]`` where this Hermes has no left-core
-    mechanism, and :class:`LeftCoreUnknown` where it has one and cannot answer: ``api`` for a name it lacks, a
-    predicate of another signature, a row without its fields; not for a predicate that raises reading the home."""
+    """``hermes_api.left_core_installs``: the rows Hermes counts as used, ``[]`` without Hermes, and
+    :class:`LeftCoreUnknown` where Hermes cannot answer: ``api`` for a module or a name it lacks, a predicate of another
+    signature, a row without its fields; not for a predicate that raises reading the home."""
     module = _left_core_module(monkeypatch)
     assert hermes_api.left_core_installs(tmp_path) == [("camofox", "Camofox")]
 
@@ -1781,12 +1880,16 @@ def test_hermes_left_core_reading_that_fails_is_unknown_not_unused_and_says_why(
     module.feature_in_use = lambda row, home: True                               # another signature
     assert _unknown(tmp_path).api
     module.feature_in_use = lambda row, home, process_env=False: True
+    whole = module.LEFT_CORE
     module.LEFT_CORE = (types.SimpleNamespace(label="no plugin field"),)          # a row of another shape
     assert _unknown(tmp_path).api
+    module.LEFT_CORE = whole
     del module.feature_in_use                                                     # the module without the name
     assert _unknown(tmp_path).api and isinstance(_unknown(tmp_path).cause, ImportError)
-    monkeypatch.setitem(sys.modules, "hermes_cli.left_core_migration", None)        # no such module
+    monkeypatch.setitem(sys.modules, "hermes_cli.left_core_migration", None)        # no such module, and no Hermes
     assert hermes_api.left_core_installs(tmp_path) == []
+    monkeypatch.setitem(sys.modules, "hermes_constants", types.ModuleType("hermes_constants"))      # Hermes without it
+    assert _unknown(tmp_path).api and isinstance(_unknown(tmp_path).cause, ModuleNotFoundError)
 
 
 @pytest.mark.parametrize("break_it, needle", [
@@ -2268,7 +2371,7 @@ def test_the_toolset_of_a_platform_hermes_names_in_the_discord_row_is_one_an_app
     module = _left_core_module(monkeypatch)
     for row in module.LEFT_CORE:
         row.platform = ""
-    module.LEFT_CORE += (types.SimpleNamespace(plugin="newcomer", label="Newcomer", left_at=68, platform="newcomer"),)
+    module.LEFT_CORE += (_left_core_row("newcomer", "Newcomer", left_at=68, platform="newcomer"),)
     module.feature_in_use = lambda feature, home_, process_env=False: feature.plugin == "newcomer" and \
         "hermes-newcomer" in (home_ / "config.yaml").read_text(encoding="utf-8")
     problems = restricted.left_core_problems(home)
@@ -2380,6 +2483,7 @@ def providers(world, monkeypatch):
                 hermes_api.PluginProvider("github-copilot", "GitHub Copilot", frozenset({"copilot", "github"}),
                                           frozenset(), False)]
         monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
+        monkeypatch.setattr(hermes_api, "managed_env_values", dict)
         monkeypatch.setattr(hermes_api, "default_config", lambda: defaults)
         monkeypatch.setattr(hermes_api, "left_core_providers", lambda home: rows)
         monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: config)
