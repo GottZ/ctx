@@ -2,6 +2,22 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.30
+
+How much memory the plugin gives the process that makes a picture smaller. This concerns only the second Hermes for members' turns
+(`member_second_hermes`), which is off as long as you have not switched it on. No setting changed. As after every update: update the
+plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the profile passes,
+restart the gateway, then apply.
+
+### Fixed
+
+- **A WebP or a GIF with something transparent in it is given the memory it takes to be made smaller**, also where the file is small for
+  its number of pixels, as a logo on a transparent ground is. Whether something is transparent is read from the beginning of the file,
+  before anything is unpacked. One for which the second Hermes does not have that much is tried with as much as in 4.2.29.
+- A WebP with nothing transparent, but much detail in a small file, is given a little more as well.
+- The limit stays one: a picture that takes more than its beginning says, or for which the second Hermes has no room, is left out, and
+  whoever sent it reads so below the answer.
+
 ## 4.2.29
 
 What the plugin's process says of a second Hermes that was killed, and which pictures count as on their way to the model there. This
