@@ -430,7 +430,7 @@ nightly run either is red, so the issue of the red nightly opens:
   than recorded.
 - **"… is near its time limit": did this run come near the `-timeout`?** Its
   seconds count as they are. Near is the budget divided by the speed of the
-  slowest runner in the runs the record was written from, the largest row
+  slowest runner measured so far, the largest row
   `Slowest` in `test-parts.seconds`: a package that takes so long on a usual
   runner runs into the `-timeout` on that one. With 1.65 that is 545 of 900 s.
   `record` (step 2 below) measures it again from the runs it reads, and a larger

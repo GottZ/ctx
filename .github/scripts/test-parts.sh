@@ -213,8 +213,7 @@ budget_seconds() { # <-timeout>
 #
 # Did this run come near the -timeout? Its seconds count as they are, and the
 # runners say what near is: a package that takes budget / S on a usual runner
-# runs into the -timeout on the slowest runner in the runs the record was written
-# from, which is S times as slow (the largest row `Slowest`, which cmd_record
+# runs into the -timeout on the slowest runner measured so far, which is S times as slow (the largest row `Slowest`, which cmd_record
 # writes).
 cmd_budget() {
   local name=${1:?shard or part} budget log=${3:?go test log} level=${OVER_BUDGET:-warning} shard=${1%-[0-9]*} packages factor tests slowest slower
