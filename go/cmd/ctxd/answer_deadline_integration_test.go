@@ -236,30 +236,34 @@ func timeoutServer(t *testing.T, h http.Handler) (base string) {
 
 // keptDeadline serves next and fails the test when a request moves its write
 // deadline ahead or lifts it. Logger sets the one that has passed once more
-// when it ends a read; that moves nothing.
+// when it ends a read; that moves nothing, and shows which one Logger followed:
+// the WriteTimeout after the request came, and not one of its own. Only the
+// middlewares in front of Logger lie between; 3 s are generous for them.
 func keptDeadline(t *testing.T, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		next.ServeHTTP(&keptWriter{ResponseWriter: w, moved: func(at time.Time) {
-			if at.IsZero() {
+		came := time.Now()
+		next.ServeHTTP(&keptWriter{ResponseWriter: w, set: func(at time.Time) {
+			switch {
+			case at.IsZero():
 				t.Errorf("%s %s lifted its write deadline", r.Method, r.URL.Path)
-				return
+			case time.Until(at) > 0:
+				t.Errorf("%s %s moved its write deadline to %v from now", r.Method, r.URL.Path, time.Until(at).Round(time.Millisecond))
+			case at.Sub(came) > answerWindow+3*time.Second:
+				t.Errorf("%s %s was ended by a deadline %v after it came, the WriteTimeout is %v", r.Method, r.URL.Path, at.Sub(came).Round(time.Millisecond), answerWindow)
 			}
-			t.Errorf("%s %s moved its write deadline to %v from now", r.Method, r.URL.Path, time.Until(at).Round(time.Millisecond))
 		}}, r)
 	})
 }
 
 type keptWriter struct {
 	http.ResponseWriter
-	moved func(at time.Time)
+	set func(at time.Time)
 }
 
 func (w *keptWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (w *keptWriter) SetWriteDeadline(at time.Time) error {
-	if at.IsZero() || time.Until(at) > 0 {
-		w.moved(at)
-	}
+	w.set(at)
 	return http.NewResponseController(w.ResponseWriter).SetWriteDeadline(at)
 }
 
