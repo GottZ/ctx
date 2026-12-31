@@ -8,9 +8,9 @@ What the plugin's process says of a second Hermes that was killed, and which pic
 concerns only the second Hermes for members' turns (`member_second_hermes`), which is off as long as you have not switched it on. And
 where Hermes has the setting `auth.inherit_default_logins`, a member profile passes only with `false` there, and one that names the
 toolset of a platform that is not in the running Hermes' core fails (which names, and where: below). No setting of the plugin
-changed, and on a Hermes without that setting what passed under 4.2.28 passes, but for a member profile that names such a toolset. As
-after every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again
-until the profile passes, restart the gateway, then apply.
+changed, and on a Hermes without that setting what passed under 4.2.28 passes, but for a member profile that names such a toolset. On a
+Hermes the check cannot read, no member profile passes (below). As after every update: update the plugin in each profile, run
+`check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway, then apply.
 
 ### Changed
 
