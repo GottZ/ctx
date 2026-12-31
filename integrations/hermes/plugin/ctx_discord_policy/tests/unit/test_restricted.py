@@ -1622,8 +1622,8 @@ def _left_core_modules(monkeypatch, *, installer: str = "1.0", config: dict | No
 
 
 def test_the_check_takes_the_platforms_that_left_core_from_the_running_hermes(monkeypatch, tmp_path):
-    """``hermes_api.left_core_platforms`` and ``restricted.context``: the platforms of Hermes' own rows, none where this
-    Hermes has no such table (or there is no Hermes), None where it has one and cannot say, so that the allowlist refuses."""
+    """``hermes_api.left_core_platforms`` and ``restricted.context``: the platforms of Hermes' own rows, none where there is no
+    Hermes, None where it cannot say, so that the allowlist refuses."""
     from dsp.managed import allowed
 
     assert hermes_api.left_core_platforms() == frozenset() == restricted.context(tmp_path).left_core     # no Hermes here
@@ -1640,13 +1640,16 @@ def test_the_check_takes_the_platforms_that_left_core_from_the_running_hermes(mo
     assert "toolsets" in {f.path for f in refused} and "platform_toolsets.cli" not in {f.path for f in refused}
 
 
-@pytest.mark.parametrize("break_it", ["the table has another name", "no table", "a row without the field", "the field has another name",
-                                      "a part of it is missing", "a package it needs is missing", "it fails"])
-def test_where_hermes_cannot_say_which_platforms_left_its_core_the_three_toolsets_are_refused(monkeypatch, tmp_path, break_it):
-    """Hermes has the module and the plugin cannot read from it which platforms left core: None, not "none left", and the
-    three names are refused whatever the operator allows. Only the module itself missing means that nothing left."""
+@pytest.mark.parametrize("break_it", ["the module has another name", "the table has another name", "no table", "a table without a row",
+                                      "a table by name", "a row without the field", "the field has another name",
+                                      "the field holds nothing", "the field holds no text", "a part of it is missing",
+                                      "a package it needs is missing", "it fails"])
+def test_where_hermes_cannot_say_which_platforms_left_its_core_every_platforms_toolset_is_refused(monkeypatch, tmp_path, break_it):
+    """Hermes is there and the plugin cannot read from it which platforms left core: None, not "none left", and the toolset of
+    each platform is refused whatever the operator allows. Only without Hermes nothing left."""
     from dsp.managed import allowed
 
+    monkeypatch.setitem(sys.modules, "hermes_constants", types.ModuleType("hermes_constants"))     # Hermes is there
     hermes = types.ModuleType("hermes_cli")
     folder = tmp_path / "hermes_cli" / "left_core_migration"
     folder.mkdir(parents=True)
@@ -1655,27 +1658,34 @@ def test_where_hermes_cannot_say_which_platforms_left_its_core_the_three_toolset
     monkeypatch.delitem(sys.modules, "hermes_cli.left_core_migration", raising=False)
     row = "from types import SimpleNamespace as Row\n"
     (folder / "__init__.py").write_text({
+        "the module has another name": "",
         "the table has another name": "ROWS = ()\n",
         "no table": "LEFT_CORE = 5\n",
+        "a table without a row": "LEFT_CORE = ()\n",
+        "a table by name": row + "LEFT_CORE = {'sms': Row(plugin='sms', platform='sms')}\n",
+        "the field holds nothing": row + "LEFT_CORE = (Row(plugin='sms', platform='sms'), Row(plugin='irc', platform=None))\n",
+        "the field holds no text": row + "LEFT_CORE = (Row(plugin='sms', platform=('sms',)),)\n",
         "a row without the field": row + "LEFT_CORE = (Row(plugin='sms', platform='sms'), Row(plugin='spotify'))\n",
         "the field has another name": row + "LEFT_CORE = (Row(plugin='sms', platform_id='sms'),)\n",
         "a part of it is missing": "from hermes_cli.left_core_migration.rows import LEFT_CORE\n",
         "a package it needs is missing": "import no_package_of_this_name\nLEFT_CORE = ()\n",
         "it fails": "raise RuntimeError('no')\n"}[break_it], encoding="utf-8")
+    if break_it == "the module has another name":
+        folder.rename(folder.with_name("moved_out"))
     try:
         assert hermes_api.left_core_platforms() is None
         context = restricted.context(tmp_path)
     finally:
         sys.modules.pop("hermes_cli.left_core_migration", None)
     assert context.left_core is None
-    names = ["hermes-raft", "hermes-simplex", "hermes-sms"]
+    names = ["hermes-irc", "hermes-newcomer", "hermes-raft", "hermes-simplex", "hermes-sms", "hermes-telegram"]
     found = {f.path: f for f in allowed.findings({"toolsets": names, "platform_toolsets": {"cli": names}}, context=context,
                                                  unlocked=["toolsets", "platform_toolsets", "platform_toolsets.cli"])}
     for path in ("toolsets", "platform_toolsets.cli"):
         assert found[path].kind == allowed.LOCKED and all(name in found[path].text for name in names), found
-    (folder / "__init__.py").unlink()                                               # and without the module nothing left
-    folder.rmdir()
-    assert hermes_api.left_core_platforms() == frozenset()
+    shutil.rmtree(folder, ignore_errors=True)
+    monkeypatch.setitem(sys.modules, "hermes_constants", None)                      # and without Hermes nothing left
+    assert not hermes_api.hermes_available() and hermes_api.left_core_platforms() == frozenset()
 
 
 @pytest.mark.parametrize("installer, config, expected", [
@@ -2248,6 +2258,23 @@ def test_a_left_core_finding_from_the_discord_row_on_disk_says_apply_writes_the_
     else:
         assert "apply writes" not in problems[0], problems
         assert restricted.left_core_problems(home, as_written=written) == problems
+
+
+def test_the_toolset_of_a_platform_hermes_names_in_the_discord_row_is_one_an_apply_takes_out(world, monkeypatch):
+    """As above for ``hermes-<platform>`` of a platform the running Hermes' own rows name, whichever it is."""
+    home, config = world.home("members"), world.read("members")
+    config["platform_toolsets"] = {"discord": ["hermes-newcomer"]}
+    world.write("members", config)
+    module = _left_core_module(monkeypatch)
+    for row in module.LEFT_CORE:
+        row.platform = ""
+    module.LEFT_CORE += (types.SimpleNamespace(plugin="newcomer", label="Newcomer", left_at=68, platform="newcomer"),)
+    module.feature_in_use = lambda feature, home_, process_env=False: feature.plugin == "newcomer" and \
+        "hermes-newcomer" in (home_ / "config.yaml").read_text(encoding="utf-8")
+    problems = restricted.left_core_problems(home)
+    assert len(problems) == 1 and "platform_toolsets.discord names hermes-newcomer: apply writes" in problems[0], problems
+    written = {**config, "platform_toolsets": {"discord": ["ctx_discord_policy", "no_mcp"]}}
+    assert restricted.left_core_problems(home, as_written=written) == []
 
 
 def test_the_choice_and_the_dry_run_judge_the_discord_row_as_the_apply_will(world, monkeypatch):

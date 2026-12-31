@@ -232,7 +232,10 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   home never ran the feature in Hermes' core (for the few features with a version they left core at: a config stamped
   at or above it, or for a Hermes Labs feature no stamp). A plugin folder in the home, a failed install or
   `security.allow_lazy_installs` do not count: each can change without the file. The check asks Hermes
-  (`hermes_cli/left_core_migration`) and names each feature it would install with what selects it;
+  (`hermes_cli/left_core_migration`) and names each feature it would install with what selects it. The toolset
+  `hermes-<platform>` of a platform that Hermes says is not in its core is refused whatever the file rules out (not that of
+  Weixin and WeCom, which Hermes does not count), and where Hermes does not say which these are, every `hermes-<name>` but
+  `hermes-cli`;
 - **the plugin itself runs there**: its copy is installed in the member profile's home (`plugins/ctx_discord_policy`
   with its `plugin.yaml` and `__init__.py`, as `hermes -p <profile> plugins install` places it, or a link to such a
   folder) and enabled there (`plugins.enabled` names it exactly as written, `plugins.disabled` does not), in the file

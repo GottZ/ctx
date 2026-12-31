@@ -333,13 +333,13 @@ def test_red_what_hermes_counts_as_use_of_a_feature_that_left_its_core_is_refuse
 
 @pytest.mark.parametrize("stamp", ["before", "current"])
 @pytest.mark.parametrize("place", ["another platform's row", "toolsets"])
-@pytest.mark.parametrize("platform", ["raft", "simplex", "sms"])
+@pytest.mark.parametrize("platform", ["raft", "simplex", "sms", "irc"])
 def test_the_toolset_of_a_platform_is_refused_where_the_platform_left_hermes_core_and_only_there(
         hermes, tmp_path, monkeypatch, platform, place, stamp):
     """``hermes-<platform>`` selected for the command line or in ``toolsets``. Where Hermes' core ships the platform (0.23.2
     to 1.1.2) that is a toolset of its own: a member profile with it passes. Where the platform left core (main since
-    config version 66), Hermes counts it as use of the platform's plugin: refused, whatever the operator allows, also
-    where the profile's stamp rules out that Hermes installs the plugin."""
+    config version 66, IRC since 68), Hermes counts it as use of the platform's plugin: refused, whatever the operator
+    allows, also where the profile's stamp rules out that Hermes installs the plugin."""
     _test_home(tmp_path, monkeypatch)
     w = build_world(hermes, tmp_path, monkeypatch)
     row = _rows().get(platform)

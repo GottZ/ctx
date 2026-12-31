@@ -936,16 +936,18 @@ def _logins(home: Path) -> Optional[tuple[set[str], set[str]]]:
 
 def _discord_row_left_core(home: Path) -> dict[str, list[str]]:
     """plugin -> the toolsets of the profile's ``platform_toolsets.discord`` as it is on disk that Hermes counts as use
-    of that feature which left its core (``allowed.LEFT_CORE_TOOLSETS``, read as Hermes reads a saved list:
+    of that feature which left its core (``allowed.left_core_toolset``, read as Hermes reads a saved list:
     ``allowed._toolset_names``). The check reads the home as it is on disk (:func:`left_core_problems`), where Hermes
     would install the plugin at its next start; apply replaces that list with the plugin's first and asks Hermes again
     about the written home before it lets members in (#730), and the finding says so."""
     config = hermes_api.read_config_plain(home) or {}
     section = config.get("platform_toolsets") if isinstance(config.get("platform_toolsets"), dict) else {}
+    left_core = hermes_api.left_core_platforms()
     out: dict[str, list[str]] = {}
     for name in allowed._toolset_names(section.get("discord")) or ():
-        if name in allowed.LEFT_CORE_TOOLSETS and name not in out.get(allowed.LEFT_CORE_TOOLSETS[name] or name, []):
-            out.setdefault(allowed.LEFT_CORE_TOOLSETS[name] or name, []).append(name)
+        platform = allowed.left_core_toolset(name, left_core)
+        if platform is not None and name not in out.get(platform or name, []):
+            out.setdefault(platform or name, []).append(name)
     return out
 
 

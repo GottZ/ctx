@@ -1242,15 +1242,15 @@ def test_the_reviewed_settings_of_a_platform_block_stay_allowed(extra):
     assert findings(base(**extra), context=CTX) == []
 
 
-# The toolsets Hermes main 6cc1b6f55310 counts as use of a feature that left its core, with the platform whose own row
+# The toolsets Hermes main cfa7979e4503 counts as use of a feature that left its core, with the platform whose own row
 # does not count (executed: tests/contract/test_config_keys.py).
 LEFT_CORE_TOOLSET_ROWS = [("spotify", ""), ("homeassistant", "homeassistant"), ("hermes-homeassistant", "homeassistant"),
                           ("yuanbao", "yuanbao"), ("hermes-yuanbao", "yuanbao"), ("hermes-qqbot", "qqbot"),
                           ("hermes-dingtalk", "dingtalk"), ("feishu_doc", "feishu"), ("feishu_drive", "feishu"),
                           ("hermes-feishu", "feishu"), ("hermes-raft", "raft"), ("hermes-simplex", "simplex"),
-                          ("hermes-sms", "sms")]
+                          ("hermes-sms", "sms"), ("hermes-irc", "irc")]
 # Those of a platform that Hermes' core still ships in 0.23.2 to 1.1.2.
-LATER_ROWS = LEFT_CORE_TOOLSET_ROWS[-3:]
+LATER_ROWS = LEFT_CORE_TOOLSET_ROWS[-4:]
 
 
 @pytest.mark.parametrize("name, row", LEFT_CORE_TOOLSET_ROWS)
@@ -1267,11 +1267,11 @@ def test_a_toolset_hermes_reads_as_use_of_a_left_core_feature_is_refused(name, r
         assert findings(base(platform_toolsets={row: [name]}), context=CTX) == []     # its own platform's row
 
 
-@pytest.mark.parametrize("name, row", LATER_ROWS)
+@pytest.mark.parametrize("name, row", [*LATER_ROWS, ("hermes-teams", "teams")])
 def test_a_toolset_of_a_platform_hermes_core_still_ships_is_refused_only_where_the_platform_left_it(name, row):
     """The running Hermes' own rows decide (``Context.left_core``): where its core ships the platform, the name is one of its
     own toolsets and the profile passes as before; where the platform left it, or Hermes cannot say (None), it is refused."""
-    others = frozenset({"qqbot", "dingtalk", "raft", "simplex", "sms"} - {row})
+    others = frozenset({"qqbot", "dingtalk", "raft", "simplex", "sms", "irc", "teams"} - {row})
     for left_core, refused in ((frozenset(), False), (others, False), (others | {row}, True), (None, True)):
         context = Context(workspace=WS, left_core=left_core)
         for config, path in ((base(platform_toolsets={"telegram": ["web", name]}), "platform_toolsets.telegram"),
@@ -1282,7 +1282,22 @@ def test_a_toolset_of_a_platform_hermes_core_still_ships_is_refused_only_where_t
         assert findings(base(platform_toolsets={row: [name]}), context=context) == []
 
 
-@pytest.mark.parametrize("name, row", LEFT_CORE_TOOLSET_ROWS[:-3])
+def test_the_running_hermes_names_the_platforms_whose_toolset_is_refused_also_one_this_plugin_does_not_know():
+    """``hermes-<platform>`` of a platform in ``Context.left_core`` is refused by what that Hermes says, a platform no list here
+    names too; one Hermes does not count (``allowed.LEFT_CORE_NOT_COUNTED``) and any other toolset pass."""
+    context = Context(workspace=WS, left_core=frozenset({"newcomer", "wecom", "wecom_callback", "weixin"}))
+    for name, refused in (("hermes-newcomer", True), (" Hermes-Newcomer", True), ("newcomer", False), ("hermes-other", False),
+                          ("hermes-cli", False), ("hermes-wecom", False), ("hermes-wecom_callback", False), ("hermes-weixin", False)):
+        for config, path in ((base(platform_toolsets={"cli": [name]}), "platform_toolsets.cli"), (base(toolsets=[name]), "toolsets")):
+            found = findings(config, context=context, unlocked=[path, path.split(".")[0]])
+            assert paths(found) == ([(path, LOCKED)] if refused else []), (name, found)
+    assert findings(base(platform_toolsets={"newcomer": ["hermes-newcomer"]}), context=context) == []
+    unknown = Context(workspace=WS, left_core=None)                                 # any name of that form but the CLI's
+    for name, refused in (("hermes-cli", False), ("web", False), ("newcomer", False), ("hermes-newcomer", True), ("hermes-weixin", True)):
+        assert paths(findings(base(toolsets=[name]), context=unknown)) == ([("toolsets", LOCKED)] if refused else []), name
+
+
+@pytest.mark.parametrize("name, row", LEFT_CORE_TOOLSET_ROWS[:-4])
 def test_a_toolset_refused_before_is_refused_whatever_left_the_running_hermes_core(name, row):
     for left_core in (frozenset(), frozenset({"sms"}), None):
         found = findings(base(toolsets=[name]), context=Context(workspace=WS, left_core=left_core), unlocked=["toolsets"])
@@ -1322,7 +1337,8 @@ def test_toolset_text_hermes_reads_no_list_from_is_read_fail_closed(text, refuse
 
 
 def test_toolsets_that_are_no_left_core_feature_pass():
-    assert dict(LEFT_CORE_TOOLSET_ROWS) == allowed.LEFT_CORE_TOOLSETS
+    assert dict(LEFT_CORE_TOOLSET_ROWS[:-4]) == allowed.LEFT_CORE_TOOLSETS
+    assert {name: allowed.left_core_toolset(name, None) for name, _row in LEFT_CORE_TOOLSET_ROWS} == dict(LEFT_CORE_TOOLSET_ROWS)
     assert findings(base(platform_toolsets={"telegram": ["web", "terminal"]}, toolsets=["web"]), context=CTX) == []
 
 

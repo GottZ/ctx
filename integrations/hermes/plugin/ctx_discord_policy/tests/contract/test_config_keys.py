@@ -504,7 +504,7 @@ def test_every_toolset_hermes_reads_as_use_of_a_feature_that_left_its_core_is_re
     feature's own platform's) or the top-level ``toolsets`` selects one of its toolsets, and installs the feature's
     plugin into the home. Every toolset Hermes knows, and every name of its left-core rows, is tried in both places
     with Hermes' own predicates: each one that counts must be refused by the allowlist (a new one turns this red)."""
-    from dsp.managed import allowed
+    from dsp.managed import allowed, restricted
 
     try:
         from hermes_cli.left_core_migration import LEFT_CORE, feature_in_use
@@ -531,45 +531,51 @@ def test_every_toolset_hermes_reads_as_use_of_a_feature_that_left_its_core_is_re
             (home / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
             if any(feature_in_use(row, home, process_env=False) for row in LEFT_CORE):
                 counted.add(name)
-    hermes.write_report("left-core-toolsets", {"counted": sorted(counted), "tried": len(candidates)})
-    assert counted <= set(allowed.LEFT_CORE_TOOLSETS), sorted(counted - set(allowed.LEFT_CORE_TOOLSETS))
-    for name in counted:
-        refused = allowed.findings({"toolsets": [name]}, context=allowed.Context(workspace="/w"))
-        assert ("toolsets", allowed.LOCKED) in {(f.path, f.kind) for f in refused}, name
+    # what the check knows of this Hermes (Context.left_core, from its own rows), and a Hermes that cannot say
+    contexts = (allowed.Context(workspace="/w", left_core=restricted.context(None).left_core), allowed.Context(workspace="/w"))
+    assert contexts[0].left_core is not None
+
+    def refused(config, path, context):
+        return (path, allowed.LOCKED) in {(f.path, f.kind) for f in allowed.findings(config, context=context, unlocked=[path])}
+    named = {name for name in candidates if allowed.left_core_toolset(name, contexts[0].left_core) is not None}
+    hermes.write_report("left-core-toolsets", {"counted": sorted(counted), "tried": len(candidates), "refused": sorted(named)})
+    assert counted <= named, sorted(counted - named)
+    # no name of a platform is refused that Hermes does not count (allowed.LEFT_CORE_NOT_COUNTED): a new one turns this red
+    assert named <= counted | set(allowed.LEFT_CORE_TOOLSETS), sorted(named - counted - set(allowed.LEFT_CORE_TOOLSETS))
+    for name in sorted(counted):
+        for context in contexts:
+            assert refused({"toolsets": [name]}, "toolsets", context), name
+            assert refused({"platform_toolsets": {"cli": [name]}}, "platform_toolsets.cli", context), name
     # The feature's own platform's row, which the allowlist lets through as Hermes does (_toolset_listed's
     # own_platform): if Hermes counts it as use, the allowlist must refuse it there too.
-    for name, row in sorted(allowed.LEFT_CORE_TOOLSETS.items()):
+    for name in sorted(named | set(allowed.LEFT_CORE_TOOLSETS)):
+        row = allowed.left_core_toolset(name, contexts[0].left_core)
         if not row:
             continue
         (home / "config.yaml").write_text(json.dumps({"platform_toolsets": {row: [name]}}), encoding="utf-8")
         counts = any(feature_in_use(feature, home, process_env=False) for feature in LEFT_CORE)
-        found = allowed.findings({"platform_toolsets": {row: [name]}}, context=allowed.Context(workspace="/w"))
+        found = allowed.findings({"platform_toolsets": {row: [name]}}, context=contexts[0])
         assert not counts or (f"platform_toolsets.{row}", allowed.LOCKED) in {(f.path, f.kind) for f in found}, \
             (name, row)
 
 
 def test_the_plugin_reads_from_hermes_rows_which_platforms_its_core_does_not_have(hermes):
     """``hermes_api.left_core_platforms`` reads ``platform`` of every left-core row: there, and empty for a feature that is no
-    platform. A row without the field, or with one of another name, turns this red; the check refuses the toolsets of
-    ``allowed.LEFT_CORE_LATER`` then. Each platform the rows name is one Hermes' core ships no adapter of, and each of those
-    three is in one of the two: shipped, or named by a row."""
+    platform. A row without the field, or with one of another name, a table without a row or a Hermes without the table turns
+    this red; the check refuses the toolset of every platform then. Each platform the rows name is one Hermes' core ships no
+    adapter of, and each platform an earlier Hermes shipped as a bundled plugin and a later one does not is in one of the
+    two: shipped, or named by a row."""
     from dsp import hermes_api
-    from dsp.managed import allowed, restricted
+    from dsp.managed import restricted
+    from hermes_cli.left_core_migration import LEFT_CORE
 
-    try:
-        from hermes_cli.left_core_migration import LEFT_CORE
-    except ModuleNotFoundError as exc:                  # a Hermes without the mechanism; any other failure is red
-        if exc.name != "hermes_cli.left_core_migration":
-            raise
-        LEFT_CORE = ()
     named = hermes_api.left_core_platforms()
     hermes.write_report("left-core-platforms", {"named": sorted(named) if named is not None else None})
     assert all(isinstance(row.platform, str) for row in LEFT_CORE)
     assert named == {row.platform for row in LEFT_CORE if row.platform} == restricted.context(None).left_core
     shipped, _aliases = hermes_api.bundled_platforms()
     assert shipped and not named & shipped, sorted(named & shipped)
-    for name in sorted(allowed.LEFT_CORE_LATER):
-        platform = allowed.LEFT_CORE_TOOLSETS[name]
+    for platform in ("raft", "simplex", "sms", "irc"):
         assert (platform in named) is not (platform in shipped), platform
 
 
