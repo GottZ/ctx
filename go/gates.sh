@@ -447,9 +447,23 @@ race_warnings() { # race_warnings <race step log> [ci.yml]: every package that t
     '/^ok/ { t = $3; sub(/s$/, "", t); if (t + 0 > lim) printf "gates: warning: %s took %ss under -race here; %s\n", $2, t, msg }' "$1"
 }
 
+# A step whose tool is missing is red and names it. need is for the steps whose command ends green without the tool; the
+# others fail by themselves (command not found).
+need() { command -v "$1" >/dev/null 2>&1 || { echo "$1 not on PATH"; return 1; }; }
+step_deadcode() { bash "$REPO/deadcode.sh" "$@" && need deadcode; } # outside CI deadcode.sh says how to install it and exits 0
+step_python() { need uv && go test -tags=pyconformance -count=1 -v "$@" ./internal/oai/; } # without uv the tests skip themselves
+step_self() { # syntax, shellcheck, and the self-test (go/gates_test.sh)
+  bash -n "$GO_DIR/gates.sh" && bash -n "$GO_DIR/gates_test.sh" || return 1
+  need shellcheck && (cd "$GO_DIR" && shellcheck -x gates.sh gates_test.sh) || return 1
+  bash "$GO_DIR/gates_test.sh"
+}
+# The tools the steps are selected with: without one of them (awk, sort, paste …) the list comes out shorter and the run ends green
+SELECT_TOOLS="awk basename cut date dirname find git go grep head mkdir paste sed sha256sum sort tr wc xargs"
+select_tools() { local t miss=""; for t in $SELECT_TOOLS; do command -v "$t" >/dev/null 2>&1 || miss="$miss $t"; done; [ -z "$miss" ] || die "not on PATH:$miss"; }
+
 # the web step installs on every run: a fresh worktree has no node_modules, a failed download leaves an empty or incomplete one, and
 # another branch brings another bun.lock. With every package in place bun install changes nothing and needs no network.
-step_web() { command -v bun >/dev/null 2>&1 || { echo "bun not on PATH"; return 1; }; (cd "$GO_DIR/web" && bun install --frozen-lockfile && bun run check && bun run test); }
+step_web() { need bun && (cd "$GO_DIR/web" && bun install --frozen-lockfile && bun run check && bun run test); }
 
 # sourced (go/gates_test.sh): the functions above, nothing else
 if [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then return 0; fi
@@ -475,6 +489,7 @@ case "$CMD" in
   *) usage ;;
 esac
 case "$STAGE" in ""|quick|wave|full) ;; *) die "unknown stage '$STAGE'" ;; esac
+select_tools
 
 # ── environment (shared cache by convention, per-wave temp dirs)
 COMMON="$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)" || die "not a git checkout: $REPO"
@@ -783,11 +798,6 @@ step_doccheck() { # whitespace errors and conflict markers; tracked files via gi
   done
   return $bad
 }
-step_self() { # syntax, shellcheck, and the room self-test (go/gates_test.sh)
-  bash -n "$GO_DIR/gates.sh" && bash -n "$GO_DIR/gates_test.sh" || return 1
-  if command -v shellcheck >/dev/null 2>&1; then (cd "$GO_DIR" && shellcheck -x gates.sh gates_test.sh) || return 1; else echo "shellcheck not installed — bash -n only"; fi
-  bash "$GO_DIR/gates_test.sh"
-}
 step_lint_precommit() { local c="$REPO/.gotmp/glci-precommit"; mkdir -p "$c"; GOLANGCI_LINT_CACHE="$c" golangci-lint run --timeout=2m; }
 
 plan() {
@@ -803,7 +813,7 @@ plan() {
   else skip lint "no Go package touched"; fi
   if [ ${#NONGO_TEXT[@]} -gt 0 ]; then step 1 doccheck "non-Go text changed: whitespace and conflict markers" step_doccheck "${NONGO_TEXT[@]}"; fi
   [ "$SELF_HIT" = 1 ] && step 1 selfcheck "go/gates.sh, go/gates_test.sh or ci.yml changed" step_self
-  if [ "$DEADCODE_HIT" = 1 ] && [ "$st" != full ]; then step 1 deadcode "deadcode files changed" bash "$REPO/deadcode.sh"; step 1 deadcode-testonly "deadcode files changed" bash "$REPO/deadcode.sh" testonly; fi
+  if [ "$DEADCODE_HIT" = 1 ] && [ "$st" != full ]; then step 1 deadcode "deadcode files changed" step_deadcode; step 1 deadcode-testonly "deadcode files changed" step_deadcode testonly; fi
   if [ "$st" = full ]; then short="$ALL_PKGS"; else short="$SHORT_SET"; fi
   # wave: a package that also runs in this wave's integration step (-tags=integration
   # without -short) runs every one of its tests there, nackt — the tree has no
@@ -836,8 +846,8 @@ plan() {
   else skip integration "no package with a reason"; fi
   python=0; [ -n "${EXTRA[python]:-}" ] && python=1; [ "$st" = full ] && python=1
   if [ "$python" = 1 ]; then
-    if [ "$st" = full ]; then step 2 python "measurement (CI never runs it): full form" go test -tags=pyconformance -count=1 -v ./internal/oai/
-    else step 2 python "measurement (CI never runs it): ${EXTRA_WHY[python]}; the rest of the package runs in its integration step" go test -tags=pyconformance -count=1 -v -run '^TestConformancePython' ./internal/oai/; fi
+    if [ "$st" = full ]; then step 2 python "measurement (CI never runs it): full form" step_python
+    else step 2 python "measurement (CI never runs it): ${EXTRA_WHY[python]}; the rest of the package runs in its integration step" step_python -run '^TestConformancePython'; fi
   else skip python "no wire-facing file changed"; fi
   if [ -n "${EXTRA[differential]:-}" ] || [ "$st" = full ]; then
     fuzz=60s; { [ "$FINAL" = 1 ] || [ "$st" = full ]; } && fuzz=300s
@@ -867,11 +877,11 @@ plan() {
   if [ -n "${EXTRA[web]:-}" ]; then step 2 web "${EXTRA_WHY[web]}" step_web; skip web-e2e "Playwright runs in CI's pinned container (web job)"
   else skip web "go/web untouched"; fi
   if [ "$st" = full ]; then
-    step 3 deadcode full bash "$REPO/deadcode.sh"
-    step 3 deadcode-testonly full bash "$REPO/deadcode.sh" testonly
+    step 3 deadcode full step_deadcode
+    step 3 deadcode-testonly full step_deadcode testonly
   elif [ "$FINAL" = 1 ] && [ -n "$TOUCHED" ] && [ "$DEADCODE_HIT" = 0 ]; then
-    step 2 deadcode --final bash "$REPO/deadcode.sh"
-    step 2 deadcode-testonly --final bash "$REPO/deadcode.sh" testonly
+    step 2 deadcode --final step_deadcode
+    step 2 deadcode-testonly --final step_deadcode testonly
   fi
   if [ "$st" = full ]; then
     step 3 lint-precommit "full: pre-commit form (own cache); the --build-tags=integration form equals the CI form (NZ-1, docs/development.md)" step_lint_precommit
@@ -925,7 +935,7 @@ for i in "${!STEP_NAME[@]}"; do
   d=$(( $(date +%s) - s ))
   echo "== $name rc=$rc seconds=$d end $(now) load $(load)" >> "$lf"
   fails=$(grep -c '^--- FAIL\|^FAIL' "$lf"); races=$(grep -c 'WARNING: DATA RACE' "$lf")
-  last=$(grep -E '^(heap |cpu gates|census:|integration: [0-9]+ packages:|ok  |FAIL|PASS$)' "$lf" | tail -1 | cut -c1-120)
+  last=$(grep -E '^(heap |cpu gates|census:|integration: [0-9]+ packages:|ok  |FAIL|PASS$|[a-z0-9-]+ not on PATH$)' "$lf" | tail -1 | cut -c1-120)
   echo "gates: step $t/$name rc=$rc ${d}s fails=$fails races=$races ${last:+| $last}"
   if [ "$name" = race ]; then race_warnings "$lf"; fi
   RESULTS+=("$name:$rc:${d}s")

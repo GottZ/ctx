@@ -369,6 +369,38 @@ same "the empty node_modules it leaves does not count as installed" "$(web)" "rc
 out=$(GO_DIR="$T/webgo" PATH="$T/none" step_web 2>&1); r=$?
 same "no bun: red, and said" "$r $out" "1 bun not on PATH"
 
+echo "== a tool that is missing: the step is red and names it, and nothing is selected without the tools of the selection"
+mkdir -p "$T/tools" "$T/fakes" "$T/fakerepo" "$T/fakego"
+for t in bash $SELECT_TOOLS; do ln -s "$(command -v "$t")" "$T/tools/$t"; done # no deadcode, uv, shellcheck
+printf '#!/usr/bin/env bash\necho "deadcode.sh ran $*"\n' > "$T/fakerepo/deadcode.sh"
+for t in deadcode uv shellcheck; do printf '#!/usr/bin/env bash\n' > "$T/fakes/$t"; chmod +x "$T/fakes/$t"; done
+for m in "" testonly; do
+  out=$(CI="" PATH="$T/tools" step_deadcode $m 2>&1); r=$?
+  same "deadcode.sh ${m:-with-tests} without deadcode: red" "$r $(tail -1 <<<"$out")" "1 deadcode not on PATH"
+  expect "deadcode.sh ${m:-with-tests} without deadcode: how to install it" "$out" "go install golang.org/x/tools/cmd/deadcode@"
+  out=$(REPO="$T/fakerepo" PATH="$T/fakes:$T/tools" step_deadcode $m 2>&1); r=$?
+  same "deadcode.sh ${m:-with-tests} with deadcode: its own result" "$r $out" "0 deadcode.sh ran $m"
+done
+printf 'exit 1\n' > "$T/fakerepo/deadcode.sh"
+REPO="$T/fakerepo" PATH="$T/fakes:$T/tools" step_deadcode; same "a red deadcode.sh stays red" "$?" 1
+export FAKE_TRACE="$T/python.trace" FAKE_SLEEP=0; : > "$FAKE_TRACE"
+out=$(PATH="$T/tools" step_python -run '^TestConformancePython' 2>&1); r=$?
+same "the Python half without uv: red, no go test" "$r $out $(wc -l < "$FAKE_TRACE" | tr -d ' ')" "1 uv not on PATH 0"
+PATH="$T/fakes:$PATH" step_python -run '^TestConformancePython' >/dev/null 2>&1; r=$?
+same "the Python half with uv: its go test" "$r $(grep -o 'ARGV=.*' "$FAKE_TRACE")" "0 ARGV=test -tags=pyconformance -count=1 -v -run ^TestConformancePython ./internal/oai/"
+echo 'echo "self-test ran"' | tee "$T/fakego/gates.sh" > "$T/fakego/gates_test.sh" # not this file: it would start itself
+out=$(GO_DIR="$T/fakego" PATH="$T/tools" step_self 2>&1); r=$?
+same "the self-check without shellcheck: red, no self-test" "$r $out" "1 shellcheck not on PATH"
+out=$(GO_DIR="$T/fakego" PATH="$T/fakes:$T/tools" step_self 2>&1); r=$?
+same "the self-check with shellcheck: the self-test's result" "$r $out" "0 self-test ran"
+out=$(PATH="$T/tools" select_tools 2>&1); r=$?
+same "every tool of the selection is there: silent" "$r $out" "0 "
+for t in awk sort xargs; do
+  rm "$T/tools/$t"; out=$(PATH="$T/tools" bash "$GATES" quick 2>&1); r=$?
+  same "no $t: usage error 64 before anything is selected" "$r $out" "64 gates: not on PATH: $t"
+  ln -s "$(command -v "$t")" "$T/tools/$t"
+done
+
 echo
 echo "gates_test: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
