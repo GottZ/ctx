@@ -156,6 +156,8 @@ func TestSettingsScopeFlag(t *testing.T) {
 			"DELETE /api/settings/pool.llm_audit_min_sensitivity?confirm_sensitivity_downgrade=true"},
 		{[]string{"unset", "pool.llm_audit_min_sensitivity", "--confirm-sensitivity-downgrade", "--scope", "acme:side"},
 			"DELETE /api/settings/pool.llm_audit_min_sensitivity?confirm_sensitivity_downgrade=true&scope=acme%3Aside"},
+		{[]string{"set", "pool.scope_sensitivity_floor", `{"acme:main":"internal"}`, "--confirm-sensitivity-downgrade"},
+			`PUT /api/settings/pool.scope_sensitivity_floor {"confirm_sensitivity_downgrade":true,"value":"{\"acme:main\":\"internal\"}"}`},
 	} {
 		got = ""
 		cmd := settingsCmd(func() (*Client, error) {

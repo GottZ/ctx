@@ -540,6 +540,9 @@ func TestWriteBudgetRowOfAScopeThatMoves(t *testing.T) {
 		if c.who == "admin" {
 			query = ""
 		}
+		if c.method == http.MethodDelete && c.key == settings.ScopeFloorKey {
+			query = joinQuery(query, twConfirmed)
+		}
 		tx, err := base.pool.Begin(ctx)
 		if err != nil {
 			t.Fatal(err)
