@@ -166,6 +166,7 @@ func TestFilesAreCheckedInTurn(t *testing.T) {
 func TestNoDayGoesByADamagedFile(t *testing.T) {
 	f := newPackFixture(t)
 	ids := f.seed(t, 12)
+	f.alone(t)
 	f.row(t, packDay.AddDate(0, 0, 10), 1)
 	res := f.pack(t, testHooks{})
 	path := filepath.Join(f.dir, res.File)

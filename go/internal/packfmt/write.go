@@ -241,22 +241,27 @@ func (w *Writer) Finish(man Manifest) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
-	rep, err := Verify(sub.FS(), Limits{})
+	fsys := sub.FS()
+	if w.alive != nil {
+		fsys = aliveFS{fsys: fsys, alive: w.alive}
+	}
+	rep, err := Verify(fsys, Limits{})
 	if closeErr := sub.Close(); err == nil {
 		err = closeErr
+	}
+	// A caller that was told to stop gets no pack, and its own error: the
+	// verifier ended on a file it was not given, which is no finding about
+	// the pack.
+	if w.alive != nil {
+		if aliveErr := w.alive(); aliveErr != nil {
+			return rep, aliveErr
+		}
 	}
 	if err != nil {
 		return rep, fmt.Errorf("verify the written pack: %w", err)
 	}
 	if !rep.OK() {
 		return rep, fmt.Errorf("the written pack has %d findings, the first: %s", len(rep.Findings), rep.Findings[0])
-	}
-	// The verifier can run long; a caller that was told to stop meanwhile
-	// gets no pack.
-	if w.alive != nil {
-		if err := w.alive(); err != nil {
-			return rep, err
-		}
 	}
 	if err := w.root.Rename(w.tmp, w.base); err != nil {
 		return rep, err
@@ -265,9 +270,24 @@ func (w *Writer) Finish(man Manifest) (Report, error) {
 	return rep, nil
 }
 
-// Until has Finish ask alive once the pack is verified, before the rename: an
-// error from it is Finish's, and the target does not appear.
+// Until has Finish ask alive while it verifies the pack, before every file it
+// opens, and once more before the rename: an error from it is Finish's, and
+// the target does not appear.
 func (w *Writer) Until(alive func() error) { w.alive = alive }
+
+// aliveFS is fsys for as long as alive has no error: the verifier reads a
+// pack file by file, so a stop takes effect at the next file.
+type aliveFS struct {
+	fsys  fs.FS
+	alive func() error
+}
+
+func (a aliveFS) Open(name string) (fs.File, error) {
+	if err := a.alive(); err != nil {
+		return nil, err
+	}
+	return a.fsys.Open(name)
+}
 
 // Close releases the writer. Without a Finish that succeeded it removes what
 // it wrote.

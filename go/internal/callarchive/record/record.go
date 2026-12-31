@@ -111,6 +111,10 @@ type Options struct {
 	InsertTimeout time.Duration // per insert (defaultInsertTimeout)
 	JanitorEvery  time.Duration // janitor interval (DefaultJanitorEvery)
 
+	// Directory is archive.cold_dir, the directory for the archive's files; "": this
+	// instance has none. With one, here or at another running instance, no day leaves the table
+	// unless a file has it.
+	Directory string
 	// Tidy runs before each run of the janitor, the first one at the start:
 	// what a packing run that was stopped has left, and it returns the files that
 	// stay, by attempt; nil when it did not look (cold.Tidy). DropPacked
@@ -189,9 +193,9 @@ type Stats struct {
 	LastDropSkipped *time.Time `json:"last_drop_skipped,omitempty"`
 	// DaysKept: days that were due at the janitor's last run and stay in the
 	// table, because the archive has a file of them that did not pass its check
-	// or cannot be read by this instance, because their rows came after it, or
-	// because they were to be packed and no file that the catalog knows has them
-	// (the log says which).
+	// or cannot be read by this instance, because their rows came after it, because
+	// they were to be packed and no file that the catalog knows has them, or because
+	// nobody packed them and there is a directory for files (the log says which).
 	DaysKept int `json:"days_kept"`
 	// KeptDays are these days, oldest first, each with why it stays.
 	KeptDays []KeptDay `json:"kept_days,omitempty"`
@@ -277,6 +281,7 @@ type Recorder struct {
 	// owedNamed those of them that the log has named; under janitorRun.
 	owed      []store.OwedArchiveDay
 	owedNamed map[time.Time]bool
+	dir       string // what directory said at the start of the janitor's run; under janitorRun
 	// unfitNamed are the files that did not pass their check, as the log has named them;
 	// of the janitor's loop.
 	unfitNamed map[string]callarchive.UnfitFile
