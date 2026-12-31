@@ -356,8 +356,16 @@ func TestTenantWideRowThatCannotBeRead(t *testing.T) {
 				t.Errorf("the owner's DELETE beside it warns %q", del.Warnings)
 			}
 			a.setting(tn.owner, http.MethodPut, c.key, "", c.lax)
-			// Its own admin overwrites it: that write mends the row.
-			if put := a.setting(tn.admin, http.MethodPut, c.key, "", c.strict); len(put.Warnings) != 0 || string(put.Value) != c.strictV {
+			// Its own admin overwrites it: that write mends the row. A scope floor
+			// has no value above "nothing is sent", so every one needs the confirm
+			// (TestScopeFloorConfirmBesideARowThatCannotBeRead).
+			var put twAnswer
+			if c.key == settings.ScopeFloorKey {
+				put = sfWriter{a, base.pool, tn.admin, "", tn.side}.confirmed("the admin's PUT over its unreadable row", c.strict.(string), "")
+			} else {
+				put = a.setting(tn.admin, http.MethodPut, c.key, "", c.strict)
+			}
+			if len(put.Warnings) != 0 || string(put.Value) != c.strictV {
 				t.Errorf("the admin's PUT over its unreadable row answers %s and warns %q", put.Value, put.Warnings)
 			}
 			a.setting(tn.owner, http.MethodDelete, c.key, "?scope="+tn.side+"&"+twConfirmed, nil)
@@ -656,7 +664,8 @@ func TestTenantWideFloorOfTheOperator(t *testing.T) {
 	}
 	// A server-admin's _global value below a row of its own tenant names it.
 	a.setting(ssOperatorKey, http.MethodPut, settings.ScopeFloorKey, "?scope=private", floor(map[string]string{"private": "credentials"}))
-	if w := a.setting(ssOperatorKey, http.MethodPut, settings.ScopeFloorKey, "", floor(map[string]string{"private": "internal"})).Warnings; len(w) != 1 || !strings.Contains(w[0], "private stays credentials (the row at private)") {
+	operator := sfWriter{a, base.pool, ssOperatorKey, "", store.GlobalScope}
+	if w := operator.confirmed("a lower _global value", floor(map[string]string{"private": "internal"}), tn.home+" personal → no floor, "+memb+" personal → no floor").Warnings; len(w) != 2 || !strings.Contains(w[1], "private stays credentials (the row at private)") {
 		t.Errorf("a _global value beside a stricter row at the server-admin's home scope warns %q", w)
 	}
 	if v, _ := scopeRowValue(t, base.pool, settings.ScopeFloorKey, store.GlobalScope); !strings.Contains(v, "internal") {
@@ -667,7 +676,7 @@ func TestTenantWideFloorOfTheOperator(t *testing.T) {
 	// no row is named, and none is marked as the one in effect. At a scope the
 	// tenant does not know the row is named all the same: leaving it out would
 	// tell that the operator floors the scope.
-	a.setting(ssOperatorKey, http.MethodPut, settings.ScopeFloorKey, "", floor(map[string]string{tn.home: "credentials", "ssb-none": "credentials"}))
+	operator.confirmed("another _global value", floor(map[string]string{tn.home: "credentials", "ssb-none": "credentials"}), "private internal → no floor")
 	if w := a.setting(tn.owner, http.MethodPut, settings.ScopeFloorKey, "", "{}").Warnings; len(w) != 1 || strings.Contains(w[0], tn.home) || !strings.Contains(w[0], "ssb-none stays credentials (the row at "+tn.side+")") || !strings.Contains(w[0], tn.side+" stays internal") {
 		t.Errorf("an empty floor beside the level both hold warns %q, want the scope the row alone holds and the one the tenant does not know", w)
 	}
