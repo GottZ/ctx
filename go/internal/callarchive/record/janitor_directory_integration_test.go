@@ -249,3 +249,31 @@ func TestADayIsGivenUp(t *testing.T) {
 		t.Errorf("in the catalog: %q (%v)", entries, err)
 	}
 }
+
+// TestADayIsNotGivenUpByAnOldStatement: whoever runs the statement later than it was
+// written does not take a day that a file has by now, nor the rows that came after that
+// file and are in none, nor a day that a run is at.
+func TestADayIsNotGivenUpByAnOldStatement(t *testing.T) {
+	const attempt = "00000000-0000-4000-8000-000000000001"
+	for name, c := range map[string]struct{ give, state, attempt string }{
+		"packed since":                {"IS NULL", "packed", ""},
+		"packed since, by that run":   {"= '" + attempt + "'", "packed", ""},
+		"packed, and written anew":    {"IS NULL", "packed", attempt},
+		"dropped since, and late":     {"IS NULL", "cold", ""},
+		"emptied since, and late":     {"IS NULL", "empty", ""},
+		"a run has taken it up":       {"IS NULL", "packing", attempt},
+		"the run was cleared":         {"= '" + attempt + "'", "packing", ""},
+		"another run has taken it up": {"= '00000000-0000-4000-8000-000000000002'", "packing", attempt},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCatalogFixture(t, true, 60, 3)
+			testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), State: c.state, Rows: 1})
+			f.exec(t, `UPDATE context_call_archive_cold SET attempt = NULLIF($1, '')::uuid`, c.attempt)
+			f.exec(t, store.GiveUpSQL(day(60), c.give), pgx.QueryExecModeSimpleProtocol)
+			var entries int
+			if err := f.pool.QueryRow(context.Background(), `SELECT count(*) FROM context_call_archive_cold`).Scan(&entries); err != nil || entries != 1 || !slices.Equal(f.ages(t), []int{60, 3}) {
+				t.Errorf("left %v, %d entries (%v)", f.ages(t), entries, err)
+			}
+		})
+	}
+}

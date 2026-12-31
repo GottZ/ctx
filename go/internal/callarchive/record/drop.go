@@ -96,10 +96,9 @@ const (
 
 	// filesOfSQL is what the catalog has of the range [$1, $2). An expired file was
 	// given up by somebody (givenUpSQL), and its day is "". An empty one has no file either,
-	// but the rows that came after it are in none, as before its last row went. Of the
-	// parts behind the first a packing entry is only a note of late rows.
+	// but the rows that came after it are in none, as before its last row went.
 	filesOfSQL = `SELECT CASE WHEN bool_or(f.state = 'packed') THEN 'packed' WHEN bool_or(f.state <> 'packing') THEN 'late' ELSE 'owed' END
-  FROM context_call_archive_cold f WHERE f.range_start < %[2]s AND f.range_end > %[1]s AND (f.state IN ('packed', 'cold', 'empty') OR f.state = 'packing' AND f.part = 1) HAVING count(*) > 0`
+  FROM context_call_archive_cold f WHERE f.range_start < %[2]s AND f.range_end > %[1]s AND ` + store.EntryOfDay + ` HAVING count(*) > 0`
 	givenUpSQL = `EXISTS (SELECT 1 FROM context_call_archive_cold g WHERE g.range_start < %[2]s AND g.range_end > %[1]s AND g.state = 'expired')`
 	daysSQL    = `SELECT c.range_start, c.range_end, format('%%I.%%I', c.chunk_schema, c.chunk_name), coalesce(%s, '') FROM timescaledb_information.chunks c
  WHERE c.hypertable_schema = current_schema() AND c.hypertable_name = 'context_call_archive' ORDER BY c.range_end`

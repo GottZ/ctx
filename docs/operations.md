@@ -916,12 +916,18 @@ Once the place is in the catalog, a disk that is not mounted, or a setting that 
 ```sql
 BEGIN;
 SELECT pg_advisory_xact_lock(hashtext('ctx:archive-erase'), 0);
-SELECT drop_chunks('context_call_archive', newer_than => timestamptz '2026-12-10Z', older_than => timestamptz '2026-12-11Z');
+SELECT drop_chunks('context_call_archive', newer_than => timestamptz '2026-12-10Z', older_than => timestamptz '2026-12-11Z')
+ WHERE NOT EXISTS (SELECT 1 FROM context_call_archive_cold f WHERE f.range_start < '2026-12-11Z' AND f.range_end > '2026-12-10Z'
+   AND (f.state IN ('packed', 'cold', 'empty') OR f.state = 'packing' AND f.part = 1) AND (f.state = 'packing' AND f.attempt IS NULL) IS NOT TRUE);
 DELETE FROM context_call_archive_cold WHERE state = 'packing' AND attempt IS NULL AND part = 1 AND range_start = '2026-12-10Z';
 COMMIT;
 ```
 
-The `DELETE` finds a row only for a day that was to be packed. If it finds none and the day is in `owed_days` with an `attempt`, nothing has cleared that run yet: its files stay, or this instance has no directory. Look at them first, they can be the only copy of rows, and remove them; then leave `attempt IS NULL` out.
+The `DELETE` finds a row only for a day that was to be packed. `drop_chunks` names the chunk that it took. **If it names none, it took nothing,** for one of these reasons:
+
+- A file has the day by now, or had it. The statement leaves such a day alone, because rows that came after the file are in no file. To give it up all the same, set the `state` of the file's row in `context_call_archive_cold` to `expired`: then the day goes for its age or size.
+- The day is in `owed_days` with an `attempt`: a run is at it, or nothing has cleared that run yet, so its files stay, or this instance has no directory. Look at them first, they can be the only copy of rows, and remove them; then put `= '<attempt>'` for `IS NULL` at both places, as the day's `reason` does.
+- The day lies in a chunk that is longer than a day (`range_start` and `range_end` in `timescaledb_information.chunks`), which `drop_chunks` takes only as a whole. Then put `DELETE FROM context_call_archive WHERE created_at >= '2026-12-10Z' AND created_at < '2026-12-11Z';` in the place of the `SELECT drop_chunks` statement: it takes the rows of that day alone.
 
 ##### The archive is to have no directory any more: manage call-archive-store-retire
 
