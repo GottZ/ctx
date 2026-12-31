@@ -19,6 +19,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/testgoroutine"
 )
 
@@ -601,6 +602,57 @@ func testRelayCloseJoinsTheWriter(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), `"parked"`) {
 		t.Fatal("the parked record was written after close()")
+	}
+}
+
+// TestRelayCloseReturnsInRealTime is TestRelayCloseJoinsTheWriter's half that
+// a synctest bubble cannot see: its clock stands still while a goroutine is in
+// a system call or computes. close() on a writer that still runs returns, and
+// the writer leaves run, within the time dispatch gives the same latency, a
+// canceled run's way back (PreemptReleaseTimeout: healthy in milliseconds).
+// Red with a close() or a writer's end that takes longer. close() waits in
+// join before the writer is released, so the path is the one without wait.
+func TestRelayCloseReturnsInRealTime(t *testing.T) {
+	bound := dispatch.DefaultSettings().PreemptReleaseTimeout
+	base := testgoroutine.Take()
+	sw := newStreamWriter(httptest.NewRecorder(), Settings{}, func(error) {}, func() http.Header { return http.Header{} })
+	ctx, cancel := context.WithCancelCause(context.Background())
+	entered, release := make(chan struct{}), make(chan struct{})
+	write := func(b []byte) error { close(entered); <-release; return sw.frame(b) }
+	rl := newStreamRelay(time.Time{}, make([]byte, 1<<10), write, ctx.Done(), cancel, drainMeter{}, nil)
+	if err := rl.put([]byte(`{"parked":"chunk"}`)); err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	poll := func(cond func() bool) bool {
+		for deadline := time.Now().Add(bound); !cond(); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				return false
+			}
+		}
+		return true
+	}
+	closed := make(chan struct{})
+	go func() { (&chatCall{ctx: ctx, cancel: cancel, relay: rl, sse: sw}).close(); close(closed) }()
+	joining := poll(func() bool {
+		for _, g := range base.New(testgoroutine.Dump()) {
+			if strings.Contains(g.Stack, "[chan receive") && strings.Contains(g.Stack, "oai.(*streamRelay).join(") {
+				return true
+			}
+		}
+		return false
+	})
+	close(release)
+	if !joining {
+		t.Fatalf("close() does not wait in the relay's join after %v, its writer parked", bound)
+	}
+	select {
+	case <-closed:
+	case <-time.After(bound):
+		t.Fatalf("close() did not return within %v of the writer's release", bound)
+	}
+	if !poll(func() bool { return relayRuns(base) == 0 }) {
+		t.Fatalf("%d goroutines in the relay's run %v after close(), want 0", relayRuns(base), bound)
 	}
 }
 
