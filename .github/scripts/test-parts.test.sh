@@ -3,7 +3,9 @@
 # seconds, that `go test` with their flags runs every test of a package once (a
 # throwaway module), that `complete` fails on every way a test can be lost,
 # that `budget` speaks up past half of the time and names the tests that grew,
-# that `record` writes what the next cut reads, that ci.yml has a row for
+# that it tells a slow runner from a package that grew, and near the -timeout
+# speaks up on either, that `together` sees what looks like a slow runner in
+# one part, that `record` writes what the next cut reads, that ci.yml has a row for
 # every part and the job that checks them, and that the nightly run on the
 # production image (production-image.sh) has both too. Runs in the lint job of
 # ci.yml and locally:
@@ -221,6 +223,99 @@ check "without a log there is nothing to add to the red step before" says 0 "no 
 run budget handler-2 1h "$WORK/budget.log"
 check "a budget in another unit is refused" says 1 "want whole minutes"
 
+# A slow runner or a package that grew. The part takes 360 s on a usual runner:
+# five tests with a row, 340 s together, and 20 s for the rest. The slowest
+# runner measured, in whichever shard, is 1.6 times the record, so 900 / 1.6 =
+# 562 s is near.
+cat >"$RECORD" <<'TXT'
+# head
+handler * 0.100
+handler TestA 100.0
+handler TestB 80.0
+handler TestC 70.0
+handler TestD 50.0
+handler TestE 40.0
+handler Slowest 1.20
+store Slowest 1.60
+TXT
+part_at() { # <runner> <A> <B> <C> <D> <E> <a test without a row>: seconds on a usual runner
+  local t=(TestA TestB TestC TestD TestE TestAdded)
+  awk -v names="${t[*]}" -v f="$1" -v secs="${*:2}" 'BEGIN {
+    n = split(names, t, " "); split(secs, s, " "); total = 20
+    for (i = 1; i <= n; i++) { total += s[i]; if (s[i] > 0) printf "=== RUN   %s\n--- PASS: %s (%.2fs)\n", t[i], t[i], f * s[i] }
+    printf "ok  \texample.com/handler\t%.3fs\n", f * total }' >"$WORK/budget.log"
+}
+grown="title=handler-2 is past half of its time budget::" near="title=handler-2 is near its time limit::"
+nightly() { OVER_BUDGET=error run budget handler-2 15m "$WORK/budget.log"; }
+only() { says 1 "::error $1" && [ "$(grep -c '^::' <<<"$out")" = 1 ]; } # one question is red, the other is not
+part_at 1 100 80 70 50 40 0
+nightly
+usual() { says 0 "handler-2: example.com/handler took 360 s of the 900 s" && says 0 "a test took 1.00 times its recorded seconds on this runner (the median of 5 tests)" && ! says 0 "::"; }
+check "a usual runner: the time, the speed of the runner and no annotation" usual
+part_at 1.5 100 80 70 50 40 0
+nightly
+slow_runner() { says 0 "took 540 s of the 900 s of go test -timeout (60 %), 360 s without the speed of the runner" && says 0 "a test took 1.50 times" && ! says 0 "::"; }
+check "the same tests on a runner 1.5 times as slow are past half and have not grown" slow_runner
+part_at 1.6 100 80 70 50 40 0
+nightly
+check "on the slowest runner they come near the -timeout, and that is what is red" only "$near"
+check "it says which runner makes that near" says 1 "The slowest runner measured takes 1.60 times the recorded seconds, so what takes 562 s on a usual one"
+run budget handler-2 15m "$WORK/budget.log"
+check "outside the nightly run that is a warning" says 0 "::warning $near"
+part_at 1 100 80 70 50 40 120
+nightly
+check "a third more by a long test without a row, on a usual runner, is growth" only "$grown"
+check "it names that test" says 1 "Slower than recorded: TestAdded 120 s (not recorded)."
+part_at 1 220 80 70 50 40 0
+nightly
+check "a third more by one test with a row is growth: the factor does not follow it" only "$grown"
+check "it names that test alone" says 1 "Slower than recorded: TestA 220 s (100 s recorded)."
+part_at 0.7 100 80 70 50 40 120
+nightly
+fast_runner() { only "$grown" && says 1 "took 336 s of the 900 s of go test -timeout (37 %), 480 s without the speed of the runner"; }
+check "a fast runner does not hide growth" fast_runner
+part_at 1.5 220 80 70 50 40 0
+nightly
+both() { says 1 "::error $grown" && says 1 "::error $near"; }
+check "grown and on a slow runner is both" both
+check "on a slow runner it still names the test that grew, not all of them" says 1 "Slower than recorded: TestA 330 s (100 s recorded)."
+part_at 1.5 100 80 0 0 0 0
+sed -i 's/handler\t.*/handler\t540.0s/' "$WORK/budget.log"
+nightly
+no_measure() { only "$grown" && says 1 "too few tests with recorded seconds (2) to know the speed of this runner, the seconds count as they are" && ! says 1 "without the speed"; }
+check "two tests with a row are no measure of the runner: nothing is taken out, and the log says so" no_measure
+
+# Every test a third slower looks like a slow runner to each part, not to the
+# parts together.
+whole() { # <runner of part 1> <of part 2> <growth of every test>
+  local i
+  rm -rf "$WORK/lists"
+  for i in 1 2; do
+    part_at "$(awk -v f="${!i}" -v g="$3" 'BEGIN { print f * g }')" 100 80 70 50 40 0
+    mkdir -p "$WORK/lists/integration-tests-handler-$i"
+    run budget "handler-$i" 15m "$WORK/budget.log"
+    seen+=$(grep -c '^::' <<<"$out")
+    run took 15m "$WORK/budget.log"
+    echo "$out" >"$WORK/lists/integration-tests-handler-$i/took.txt"
+  done
+  OVER_BUDGET=${4:-error} run together "$WORK/lists"
+}
+seen=""
+whole 1 1 1.333
+all_grew() { [ "$seen" = 00 ] && says 1 "::error title=handler is past half of its time budget in all its parts::its 2 parts took 960 s of the 1800 s they have together (53 %)"; }
+check "every test a third slower: no part can tell, the parts together are red" all_grew
+whole 1 1 1.333 warning
+check "outside the nightly run that is a warning too" says 0 "::warning title=handler is past half of its time budget in all its parts::"
+whole 1.5 0.9 1
+one_slow_part() { says 0 "handler: its 2 parts took 864 s of the 1800 s they have together (48 %)" && ! says 0 "::"; }
+check "one slow runner is one slow part, and the parts together are green" one_slow_part
+rm "$WORK/lists/integration-tests-handler-2/took.txt"
+OVER_BUDGET=error run together "$WORK/lists"
+check "without the time of a part there is nothing to say of them together" says 0 "handler: the time of 1 of its 2 parts, nothing to say of them together"
+OVER_BUDGET=error run together "$WORK/none"
+check "without any part there is nothing to add to the red step before" says 0 "no part left its time"
+printf '# head\n' >"$RECORD"
+
 # The record: the median of the runs, a row for each test slower than the
 # average, the others in the row `*`; a run that lacks a part does not count,
 # and a shard without a run keeps its rows.
@@ -242,6 +337,22 @@ run record "$WORK"/runs/[1-4]
 check "a run without one of the parts does not count" says 0 "runs/4: not every test of handler has its seconds"
 check "the record is the median of the runs, and a shard without one keeps its rows" \
   diff "$RECORD" <(printf '%s\n' '# head' 'handler * 0.750' 'handler TestBig 10.0' 'store * 2.000' 'store TestKept 7.0')
+# The slowest runner of the runs: the second took twice the median. A test that
+# skipped there and one without a row say nothing.
+printf '# head\n' >"$RECORD"
+speed_of() { # <run> <A> <B> <C> <D> <a test without a row>
+  local d=$WORK/speeds/$1/integration-tests-handler i
+  mkdir -p "$d-1" "$d-2"
+  printf 'TestA %s\nTestB %s\nTestC %s\nTestD %s\n' "${@:2:4}" >"$d-1/seconds.txt"
+  printf 'TestTiny %s\nTestTiny2 1.00\n' "$6" >"$d-2/seconds.txt"
+  for i in 1 2; do printf '%s\n' TestA TestB TestC TestD TestTiny TestTiny2 >"$d-$i/listed.txt"; done
+}
+speed_of 1 10.00 10.00 10.00 10.00 1.00
+speed_of 2 18.00 20.00 22.00 0.00 1.00
+speed_of 3 8.00 8.00 8.00 8.00 50.00
+run record "$WORK"/speeds/[1-3]
+check "the record has the slowest runner of the runs" \
+  diff "$RECORD" <(printf '%s\n' '# head' 'handler * 1.000' 'handler TestA 10.0' 'handler TestB 10.0' 'handler TestC 10.0' 'handler TestD 8.0' 'handler Slowest 2.00')
 unset RECORD
 
 # The production image, on numbers of parts of its own: the rows of its matrix,
@@ -381,11 +492,25 @@ every_job_says_its_time() {
   done
 }
 check "every integration job ends with its time, red in the nightly run alone" every_job_says_its_time
+parts_leave_their_time() {
+  local name
+  for name in integration-tests integration-production-image; do
+    out=$(job "$name" | grep -A12 'name: List the tests of the part')
+    grep -qF "test-parts.sh took \"\${{ matrix.pkg_timeout }}\" \"\$RUNNER_TEMP/go-test.log\" > \"\$lists/took.txt\"" <<<"$out" || return 1
+    out=$(job "$name-complete" | grep -A5 'name: The time of the parts together against their budgets')
+    grep -qF "if: \${{ !cancelled() }}" <<<"$out" &&
+      grep -qF "OVER_BUDGET: \${{ github.event_name == 'schedule' && 'error' || 'warning' }}" <<<"$out" &&
+      grep -qF "test-parts.sh together \"\$RUNNER_TEMP/parts\"" <<<"$out" || return 1
+  done
+}
+check "every part leaves its time, and the jobs behind them add it up" parts_leave_their_time
 recorded_shards() {
   out=$(diff <(awk '!/^#/ && NF == 3 && $2 == "*" { print $1 }' "$HERE/test-parts.seconds" | sort) <(cut -d' ' -f1 <<<"$all_shards" | sort)) &&
     out=$(awk '!/^#/ && !(NF == 3 && $2 ~ /^([A-Z]|\*$)/ && $3 ~ /^[0-9]+\.[0-9]+$/)' "$HERE/test-parts.seconds") && [ -z "$out" ]
 }
 check "the record has every shard, and no other" recorded_shards
+knows_the_runners() { out=$(awk '$2 == "Slowest" && $3 > 1' "$HERE/test-parts.seconds") && [ -n "$out" ]; }
+check "the record knows how slow a runner gets" knows_the_runners
 
 echo "test-parts.test: $failed failed"
 [ "$failed" = 0 ]

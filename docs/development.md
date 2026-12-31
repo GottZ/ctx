@@ -414,12 +414,36 @@ skip on the CI image take minutes there. Its shards are in
 `.github/scripts/production-image.sh`, which makes the matrix from both.
 
 The last step of every integration job, on either image, "The time against the
-package budget", says how much of its budget a package took. Past half of it that
-is an annotation of the run which names the tests that are slower than recorded,
-and the nightly run is red, so the issue of the red nightly opens. Half, because
-the same tests take up to 1.5 times as long from one runner to the next, and in
-the nightly run on the production image up to 1.8 times (three nights of December
-2026). In this order:
+package budget", says how much of its budget a package took, and how fast the
+runner was: how many times its recorded seconds a test took, the median over the
+tests with a row in `test-parts.seconds`. For the parts of `store` that was
+between 0.69 and 1.65 in 27 runs (25 to 31 December 2026). So there are two
+questions, each an annotation of the run with a title of its own, and in the
+nightly run either is red, so the issue of the red nightly opens:
+
+- **"… is past half of its time budget": has the package grown?** Its seconds
+  count without the speed of the runner, divided by that median. A test without a
+  row is no part of the median, so a new test counts in full, and one test that
+  got slow does not move it. With fewer than three such tests in the log (a shard
+  without a record has none) there is no median worth the name: the seconds count
+  as they are, and the log says so. The annotation names the tests that are slower
+  than recorded.
+- **"… is near its time limit": did this run come near the `-timeout`?** Its
+  seconds count as they are. Near is the budget divided by the speed of the
+  slowest runner measured, the largest row `Slowest` in `test-parts.seconds`: a
+  package that takes so long on a usual runner runs into the `-timeout` on that
+  one. With 1.53 that is 588 of 900 s. `record` (step 2 below) measures it again
+  from the runs it reads.
+
+If every test of a package gets slower by the same factor, that looks like a slow
+runner in each part. The parts have a runner each, so the job behind them (step
+"The time of the parts together against their budgets") adds their plain seconds
+up: past half of their budgets together the shard has grown, "… is past half of
+its time budget in all its parts". One kind of growth only the second question
+sees: most of the recorded tests of one part slower by the same factor, and the
+other parts as before.
+
+What to do, in this order:
 
 1. A test that got much slower than its record has a cause, in the test or in what
    it tests. Find that first. One cause is neither: a database that several tests
@@ -439,8 +463,10 @@ the nightly run on the production image up to 1.8 times (three nights of Decembe
    For the rows of the production image take `--event schedule` without
    `--status success`, and `--pattern 'integration-tests-production-*'`: a night
    that is red for its time alone has the seconds that are needed, and `record`
-   leaves out a run in which a part has none.
-3. All parts take about as long: one more part. That is a number in
+   leaves out a run in which a part has none. A shard near its time limit that has
+   not grown past half needs one more part (step 3), not a new record.
+3. All parts take about as long without the speed of their runners, or the parts
+   together are past half: one more part. That is a number in
    `test-parts.sh` plus a row (`part: true`) in the matrix of `integration-tests`;
    `.github/scripts/test-parts.test.sh` (lint job) fails when the two differ. For
    the production image it is the number alone.
