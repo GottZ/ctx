@@ -224,7 +224,10 @@ def test_one_that_is_full_is_started_anew(turns):
 
 
 @pytest.mark.parametrize("next_one, second_log, before", [
-    ("has not begun a log yet", (19, "of the second"), (9, "of the first")), ("has", (21, "of the third"), (19, "of the second"))])
+    ("has not begun a log yet", (19, "of the second"), (9, "of the first")), ("has", (21, "of the third"), (19, "of the second")),
+    # Each wrote until it was gone, in the same millisecond, of which the broker's log has no fraction; and the third one in the next one.
+    ("has not begun a log yet", (20.0004, "of the second"), (10.0004, "of the first")),
+    ("has", (20.0014, "of the third"), (20.0004, "of the second"))])
 def test_what_one_printed_last_is_read_from_its_own_log(source, tmp_path, next_one, second_log, before):
     """What the test above says where it fails: two are gone, the first after 10 seconds and the second after 20."""
     script = """

@@ -203,15 +203,16 @@ def memory(pid) -> "list[int] | None":
 
 def ends(known: list = []) -> list[str]:
     """Asked after each turn: the log of a second Hermes is there until the second one after it is started. Which of the two files it is
-    depends on whether the next one has begun its own by now: it is the one written last after the one before was gone and before it was."""
+    depends on whether the next one has begun its own by now: it is the one written last after the one before was gone and before it was.
+    Both by whole milliseconds, as the broker's log has no more of one: what was printed in the same one as that line was there before it."""
     log = whole.ROOT / "plugin-data" / "ctx_discord_policy" / "broker" / "broker.log"
     gone = [line for line in log.read_text(encoding="utf-8").splitlines() if " is gone: " in line]
-    at = [0.0, *(datetime.datetime.strptime(line[:23], "%Y-%m-%d %H:%M:%S,%f").timestamp() for line in gone)]
+    at = [0, *(round(datetime.datetime.strptime(line[:23], "%Y-%m-%d %H:%M:%S,%f").timestamp() * 1000) for line in gone)]
     for number in range(len(known), len(gone)):
         words = "(no log of it)"
         for name in ("second.log", "second.log.1"):     # in this order: it can be put aside between the two looks
             with contextlib.suppress(FileNotFoundError), open(whole.RUN.parent / name, encoding="utf-8", errors="replace") as printed:
-                if at[number] < os.fstat(printed.fileno()).st_mtime <= at[number + 1]:
+                if at[number] < os.fstat(printed.fileno()).st_mtime_ns // 1_000_000 <= at[number + 1]:
                     words = printed.read()
                     break
         broke = words.rfind("Fatal Python error")       # with what a library said right before, and where each thread was
