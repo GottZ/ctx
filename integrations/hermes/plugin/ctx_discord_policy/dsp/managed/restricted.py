@@ -895,8 +895,9 @@ def _other_credentials(home: Path, rows: Iterable[Any]) -> bool:
     the home's .env, or of the administrator's managed one, that Hermes files under ``provider``; a login or pooled
     credential of another provider in the home's ``auth.json`` (Hermes files the keys of the .env there by their provider,
     theirs included); an OpenRouter credential pooled in the Hermes root's ``auth.json``, which every profile falls back
-    to (``read_credential_pool``). Counted generously (True keeps a finding away): a credential that does not serve a
-    model counts too, and so does what cannot be read (findings of their own)."""
+    to (``read_credential_pool``), but for one that has to have ``auth.inherit_default_logins: false``. Counted generously
+    (True keeps a finding away): a credential that does not serve a model counts too, and so does what cannot be read
+    (findings of their own)."""
     theirs = {name for row in rows for name in row.env}
     names = {name for row in rows for name in row.names}
     categories = hermes_api.env_classification()[0]
@@ -904,9 +905,13 @@ def _other_credentials(home: Path, rows: Iterable[Any]) -> bool:
         if values is None or any(categories.get(name) == allowed.ENV_PROVIDER and name not in theirs
                                  and str(value or "").strip() for name, value in values.items()):
             return True
-    own, root = _logins(home), _logins(hermes_api.default_root())
-    if own is None or root is None or "openrouter" in root[1]:
+    own = _logins(home)
+    if own is None:
         return True
+    if not allowed.asked_for(allowed.INHERITS, allowed.REQUIRED_VALUES[allowed.INHERITS], hermes_api.default_config()):
+        root = _logins(hermes_api.default_root())
+        if root is None or "openrouter" in root[1]:
+            return True
     return bool((own[0] | own[1]) - names)
 
 

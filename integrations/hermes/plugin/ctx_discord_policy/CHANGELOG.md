@@ -5,21 +5,39 @@ Changes of the plugin from 3.0.3 on. Earlier versions are described in the commi
 ## 4.2.29
 
 What the plugin's process says of a second Hermes that was killed, and which pictures count as on their way to the model there. This
-concerns only the second Hermes for members' turns (`member_second_hermes`), which is off as long as you have not switched it on. No
-setting of the plugin changed, and what passed under 4.2.28 passes. As after every update: update the plugin in each profile, run
+concerns only the second Hermes for members' turns (`member_second_hermes`), which is off as long as you have not switched it on. And
+where Hermes has the setting `auth.inherit_default_logins`, a member profile passes only with `false` there. No setting of the plugin
+changed, and on a Hermes without that one what passed under 4.2.28 passes. As after every update: update the plugin in each profile, run
 `check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway, then apply.
+
+### Changed
+
+- **A member profile passes only with `auth.inherit_default_logins: false`, where Hermes has that setting.** No entry of
+  `member_profile_keys` lets another value through. A profile without the line fails, and members of a profile that fails get no answer.
+  An apply writes the line, and so does `hermes -p <profile> config set auth.inherit_default_logins false`, also before you update
+  Hermes: on a Hermes without the setting nothing is asked, and any value there passes but a `${...}` reference. `check-profile` asks
+  for this value and nothing more: it does not say whether the profile has a login, or whose it is. Write to the bot once as a member
+  after the restart.
+- `auth` is read key by key there: a key in it that nobody has read is a finding until you allow it (`member_profile_keys`).
+- The finding for a profile that names no `model.provider` and whose only key is for a provider that a plugin of Hermes supplies goes by
+  the profile's own files and the administrator's managed `.env`, where Hermes has that setting.
+- `browser.chromium_sandbox` is a finding until you allow it (`member_profile_keys`), and the finding says what the key is for. The check
+  was compared with the other new defaults of that Hermes: `discord.allow_all_mentions_in_direct_sends` may not be on in a member
+  profile, whatever you allow, and `dashboard.hsts` may be there with any value but a `${...}` reference.
 
 ### Fixed
 
 - **Where the system's count of those it ended for want of memory cannot be read, that is not taken for a count of 0.** A second Hermes
   that was killed counts in `out_of_memory` (`broker.json`) as ended by the system where two readings of that count say so, also where
-  the count began again in between. Where there are no two, it is not counted, and the log of the plugin's process says that the count
-  could not be read. The README says what the number does not tell apart ("Memory, processes, processor"). When the next one is started,
-  whether a new folder is tried and what members read does not depend on it.
+  the count began again in between. Where none say so and the count cannot be read when it is killed, or never could be before that, it
+  is not counted, and the log of the plugin's process says that the count could not be read. The README says what the number does not
+  tell apart ("Memory, processes, processor"). When the next one is started, whether a new folder is tried and what members read does not
+  depend on it.
 - **A picture is on its way to the model only until there is an answer, or a word from the provider.** Hermes tells the plugin in a
-  thread of its own that the model has begun to write, so that can be later. What is known of the picture is the same whenever it is
-  told: one whose request came to nothing has that held against it once. So where the word came late and the turn ended without an
-  answer, members have the picture in more of the answers after it.
+  thread of its own that the model has begun to write, so that can be later. One whose request came to nothing has that held against it
+  once, whenever it is told. Where the same request is sent once more, what is told of the first try after that counts for the second. So
+  where the word came late and the answer had nothing in it, or the provider refused, members can have the picture in more of the answers
+  after it.
 
 ## 4.2.28
 

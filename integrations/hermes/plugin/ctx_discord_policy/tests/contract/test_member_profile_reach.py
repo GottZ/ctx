@@ -750,6 +750,12 @@ def test_a_key_of_a_turned_off_provider_beside_an_openrouter_login_at_the_root_i
     root, home = _gemini_profile(hermes, tmp_path, monkeypatch, {}, [], ("GEMINI_API_KEY",))
     (root / "auth.json").write_text(json.dumps(OPENROUTER_AT_THE_ROOT), encoding="utf-8")
     admitted, refused = _apply_members(root)
+    from hermes_cli.config import DEFAULT_CONFIG
+
+    if "inherit_default_logins" in DEFAULT_CONFIG["auth"]:      # the apply wrote false there: that credential is not the profile's
+        assert "error" in _resolved_in_a_routed_turn(hermes, root, home)
+        assert admitted == [] and "the only credential Hermes could pick one by" in refused, refused
+        return
     assert _resolved_in_a_routed_turn(hermes, root, home) == {"provider": "openrouter"}
     assert admitted == [GUILD] and not refused, refused
 
@@ -1277,7 +1283,9 @@ def test_red_every_file_of_the_member_home_the_plugin_has_hermes_open_is_looked_
         for reason in ("good", "corrupt", "pre-setup"):
             for stamp in ("20200101-000000", "20300101-000000"):
                 (copies / f"config.yaml.{reason}.{stamp}").write_text("a: 1\n", encoding="utf-8")
-        (home / "config.yaml.corrupt.20310101-000000.bak").write_text("a: 1\n", encoding="utf-8")
+        # the copy to compare is as long as config.yaml
+        newest = home / "config.yaml.corrupt.20310101-000000.bak"
+        newest.write_bytes(b"a: 1\n".ljust((home / "config.yaml").stat().st_size, b"#"))
         copies_looked_at = {path.name for path in hermes_api.home_paths(home)}
         read.clear()
         recording[0] = True
@@ -1848,6 +1856,59 @@ def test_the_session_search_of_a_member_profile_that_passes_is_off_across_profil
     assert f"{key}: &off false" in file.read_text(encoding="utf-8") and _check(w).ok, _check(w).problems
     ready = prepare.member("members", home, {})
     assert ready.changes == [] and ready.doc["session_search"][key] is False, ready.changes
+
+
+def test_the_check_and_hermes_own_reader_agree_on_what_the_login_setting_says(hermes, tmp_path, monkeypatch):
+    """``auth.inherit_default_logins`` as Hermes' own reader takes it from the member profile's file, beside what the check says to
+    it and what an apply makes of the file: a profile that passes is one Hermes reads ``false`` from. On a Hermes without the
+    setting the plugin asks for nothing and writes nothing. The verdict is the same with a key in the ``.env`` and without one:
+    the check does not say whether the profile has a login."""
+    from dsp import hermes_api
+    from dsp.managed import prepare
+    from gateway.run import _profile_runtime_scope
+    from hermes_cli.config import DEFAULT_CONFIG
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    key, home = "inherit_default_logins", _home(w)
+    has_it = key in DEFAULT_CONFIG["auth"]
+    assert has_it == (hermes.src / "hermes_cli" / "login_inheritance.py").is_file()
+    prepared = _member_plain(w).get("auth")
+    assert prepared == ({key: False} if has_it else None) and _check(w).ok, (prepared, _check(w).problems)
+
+    def inherits() -> bool:
+        from hermes_cli.login_inheritance import inherits_default_logins
+
+        with _profile_runtime_scope(home):
+            return inherits_default_logins()
+    seen = {}
+    for name, section in {"false": {key: False}, "true": {key: True}, "no section": None, "an empty one": {}, "null": {key: None},
+                          "a text": {key: "false"}, "a number": {key: 0}, "a list": {key: []}, "a mapping": {key: {"enabled": False}},
+                          "beside another": {key: False, "codex_login_flow": "browser"}, "only another": {"codex_login_flow": "browser"},
+                          "off for it all": False}.items():
+        def put(doc, section=section):
+            doc.pop("auth", None)
+            if section is not None:
+                doc["auth"] = section
+        _edit_member_config(w, put)
+        said = []
+        for dotenv in ("", "ANTHROPIC_API_KEY=sk-ant-0123456789abcdefghijklmnop\n"):
+            _member_dotenv(w, dotenv)
+            result = _check(w, unlocked=["auth"])
+            assert {f.path for f in result.findings} <= {f"auth.{key}"} and len(result.problems) == len(result.findings), result.problems
+            said.append(result.problems)
+        assert said[0] == said[1], (name, said)
+        try:
+            made = hermes_api.to_plain(prepare.member("members", home, {}).doc).get("auth")
+        except ValueError as exc:                                   # what is no block of settings an apply does not replace
+            assert has_it and not isinstance(section, dict), (name, exc)
+        else:
+            assert repr(made) == repr({**(section or {}), key: False} if has_it else section), (name, made)
+        seen[name] = (not said[0], inherits() if has_it else None)
+    hermes.write_report("login-setting", {"has_it": has_it, "passes, hermes inherits": seen})
+    assert {name for name, (ok, _inherits) in seen.items() if ok} == ({"false", "beside another"} if has_it else set(seen)), seen
+    if has_it:
+        assert not any(lets for ok, lets in seen.values() if ok) and seen["true"][1] and seen["no section"][1], seen
 
 
 def _below(where, *homes) -> str:
