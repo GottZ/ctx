@@ -429,17 +429,19 @@ func TestMigration183(t *testing.T) {
 		if _, err := hold.Exec(ctx, m183Write); err != nil {
 			t.Fatal(err)
 		}
-		var run m18xRun
 		took, waited := testdb.MeasureWait(t, m18xLockTimeout, func() (_, _ time.Duration) {
 			since := testdb.ServerClock(t, pool)
-			run = m18xApply(t, dsn, pool, body, "context_blocks", 0, "", "")
+			run := m18xApply(t, dsn, pool, body, "context_blocks", 0, "", "")
+			var pgErr *pgconn.PgError
+			if !errors.As(run.err, &pgErr) || pgErr.Code != "55P03" {
+				t.Fatalf("the file beside an open writer: %v, want 55P03", run.err)
+			}
+			if run.took > 10*time.Second {
+				t.Errorf("the file failed after %s, want about the %s of lock_timeout", run.took, m18xLockTimeout)
+			}
 			return run.took, since()
 		})
-		var pgErr *pgconn.PgError
-		if !errors.As(run.err, &pgErr) || pgErr.Code != "55P03" {
-			t.Fatalf("the file beside an open writer: %v, want 55P03", run.err)
-		}
-		if took < m18xLockTimeout || took > 10*time.Second {
+		if took < m18xLockTimeout {
 			t.Errorf("the file failed after %s, %s by the server's clock, want about the %s of lock_timeout and no less", took, waited, m18xLockTimeout)
 		}
 		_ = hold.Rollback(ctx)

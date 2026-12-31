@@ -243,14 +243,18 @@ func TestMigration213(t *testing.T) {
 		}
 		took, waited := testdb.MeasureWait(t, m18xLockTimeout, func() (_, _ time.Duration) {
 			since, start := testdb.ServerClock(t, pool), time.Now()
-			err = store.RunMigrations(ctx, pool)
-			return time.Since(start), since()
+			err := store.RunMigrations(ctx, pool)
+			took := time.Since(start)
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+				t.Fatalf("beside the dump: %v; want 55P03", err)
+			}
+			if took > 10*time.Second {
+				t.Errorf("it gave up after %s, want about %s", took, m18xLockTimeout)
+			}
+			return took, since()
 		})
-		var pgErr *pgconn.PgError
-		if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
-			t.Fatalf("beside the dump: %v; want 55P03", err)
-		}
-		if took < m18xLockTimeout || took > 10*time.Second {
+		if took < m18xLockTimeout {
 			t.Errorf("it gave up after %s, %s by the server's clock, want about the %s of the lock_timeout and no less", took, waited, m18xLockTimeout)
 		}
 		var there bool

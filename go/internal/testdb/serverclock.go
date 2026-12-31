@@ -22,6 +22,9 @@ import (
 // the timeout: beside a clock stepped forward, a server that keeps it is early
 // by the test's clock, and one that does not can be late enough by its own. Such
 // a run is measured once more, and a second one fails the test.
+//
+// Only the last run is returned. Whatever else a run is held to, its error and
+// the longest it may wait, measure checks itself: the clocks have no say in it.
 func MeasureWait(t *testing.T, timeout time.Duration, measure func() (took, server time.Duration)) (took, server time.Duration) {
 	t.Helper()
 	for range 2 {

@@ -590,6 +590,9 @@ func (c m184Contract) run(t *testing.T) {
 			if err := mtx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
 				t.Fatal(err)
 			}
+			// Read before the cleanup below, which waits for the file to end: a
+			// read that fails ends the test before the file has begun.
+			since := testdb.ServerClock(t, pool)
 			fctx, stop := context.WithCancel(ctx)
 			done := make(chan error, 1)
 			ended := false
@@ -605,7 +608,6 @@ func (c m184Contract) run(t *testing.T) {
 				}
 				stop()
 			}()
-			since := testdb.ServerClock(t, pool)
 			start := time.Now()
 			go func() {
 				_, err := mtx.Exec(fctx, string(body))
@@ -664,28 +666,30 @@ func (c m184Contract) run(t *testing.T) {
 			return r
 		}
 		for k, tg := range c.targets {
-			var r besideRun
-			testdb.MeasureWait(t, m18xLockTimeout, func() (_, _ time.Duration) {
-				r = beside(tg)
+			took, waited := testdb.MeasureWait(t, m18xLockTimeout, func() (_, _ time.Duration) {
+				r := beside(tg)
+				held := slices.Clone(r.held)
+				slices.Sort(held)
+				wantHeld := slices.Clone(tables[:k])
+				slices.Sort(wantHeld)
+				t.Logf("writer on %s: the file failed after %s, %s by the server's clock (%v); SHARE held while waiting %v, waiting for %v", tg.table, r.took.Round(time.Millisecond), r.server.Round(time.Millisecond), r.ferr, held, r.waiting)
+				var pgErr *pgconn.PgError
+				if !errors.As(r.ferr, &pgErr) || pgErr.Code != "55P03" {
+					t.Errorf("writer on %s: the file ended with %v, want lock_not_available (55P03)", tg.table, r.ferr)
+				}
+				if r.took > 10*time.Second {
+					t.Errorf("writer on %s: the file gave up after %s, want about the %s of its lock_timeout", tg.table, r.took, m18xLockTimeout)
+				}
+				switch {
+				case !r.seen:
+					t.Errorf("writer on %s: the file ended after %s (%v) before its request for SHARE on %s was seen waiting (last sample: held %v, waiting for %v)", tg.table, r.took.Round(time.Millisecond), r.ferr, tg.table, held, r.waiting)
+				case !slices.Equal(held, wantHeld) || !slices.Equal(r.waiting, []string{tg.table}):
+					t.Errorf("writer on %s: the file held SHARE on %v and waited for %v, want held %v (the tables before it) and waiting for %s", tg.table, held, r.waiting, wantHeld, tg.table)
+				}
 				return r.took, r.server
 			})
-			held := slices.Clone(r.held)
-			slices.Sort(held)
-			wantHeld := slices.Clone(tables[:k])
-			slices.Sort(wantHeld)
-			t.Logf("writer on %s: the file failed after %s, %s by the server's clock (%v); SHARE held while waiting %v, waiting for %v", tg.table, r.took.Round(time.Millisecond), r.server.Round(time.Millisecond), r.ferr, held, r.waiting)
-			var pgErr *pgconn.PgError
-			if !errors.As(r.ferr, &pgErr) || pgErr.Code != "55P03" {
-				t.Errorf("writer on %s: the file ended with %v, want lock_not_available (55P03)", tg.table, r.ferr)
-			}
-			if r.took < m18xLockTimeout || r.took > 10*time.Second {
-				t.Errorf("writer on %s: the file gave up after %s, %s by the server's clock, want about the %s of its lock_timeout and no less", tg.table, r.took, r.server, m18xLockTimeout)
-			}
-			switch {
-			case !r.seen:
-				t.Errorf("writer on %s: the file ended after %s (%v) before its request for SHARE on %s was seen waiting (last sample: held %v, waiting for %v)", tg.table, r.took.Round(time.Millisecond), r.ferr, tg.table, held, r.waiting)
-			case !slices.Equal(held, wantHeld) || !slices.Equal(r.waiting, []string{tg.table}):
-				t.Errorf("writer on %s: the file held SHARE on %v and waited for %v, want held %v (the tables before it) and waiting for %s", tg.table, held, r.waiting, wantHeld, tg.table)
+			if took < m18xLockTimeout {
+				t.Errorf("writer on %s: the file gave up after %s, %s by the server's clock, want the %s of its lock_timeout and no less", tg.table, took, waited, m18xLockTimeout)
 			}
 			for _, o := range c.targets {
 				if ix := m182Index(t, pool, o.name); ix.found {

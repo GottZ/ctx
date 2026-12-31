@@ -636,16 +636,19 @@ func TestApplyStepsAside(t *testing.T) {
 	if _, err := tx.Exec(ctx, testdb.HoldEraseLock); err != nil {
 		t.Fatal(err)
 	}
-	var res *Applied
 	took, waited := testdb.MeasureWait(t, record.LockWait, func() (_, _ time.Duration) {
 		since, began := testdb.ServerClock(t, f.pool), time.Now()
-		res, err = Apply(ctx, f.options(testHooks{}), ApplyRequest{})
-		return time.Since(began), since()
+		res, err := Apply(ctx, f.options(testHooks{}), ApplyRequest{})
+		took := time.Since(began)
+		if err != nil || len(res.Files) != 1 || !strings.Contains(res.Files[0].Refused, "holding the archive") || res.Files[0].OrdersOpen != 1 {
+			t.Fatalf("%+v %v", res, err)
+		}
+		if took > 3*record.LockWait {
+			t.Errorf("gave up after %s, want no more than %s", took, 3*record.LockWait)
+		}
+		return took, since()
 	})
-	if err != nil || len(res.Files) != 1 || !strings.Contains(res.Files[0].Refused, "holding the archive") || res.Files[0].OrdersOpen != 1 {
-		t.Fatalf("%+v %v", res, err)
-	}
-	if took < record.LockWait || took > 3*record.LockWait {
+	if took < record.LockWait {
 		t.Errorf("gave up after %s, %s by the server's clock, want no less than %s", took, waited, record.LockWait)
 	}
 	if name, _ := f.current(t); name != packed.File {
