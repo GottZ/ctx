@@ -96,6 +96,7 @@ type Writer struct {
 	created   bool
 	done      bool
 	private   bool
+	alive     func() error
 	entries   []ManifestEntry
 	ids       map[string]bool
 	links     *os.File
@@ -250,12 +251,23 @@ func (w *Writer) Finish(man Manifest) (Report, error) {
 	if !rep.OK() {
 		return rep, fmt.Errorf("the written pack has %d findings, the first: %s", len(rep.Findings), rep.Findings[0])
 	}
+	// The verifier can run long; a caller that was told to stop meanwhile
+	// gets no pack.
+	if w.alive != nil {
+		if err := w.alive(); err != nil {
+			return rep, err
+		}
+	}
 	if err := w.root.Rename(w.tmp, w.base); err != nil {
 		return rep, err
 	}
 	w.done = true
 	return rep, nil
 }
+
+// Until has Finish ask alive once the pack is verified, before the rename: an
+// error from it is Finish's, and the target does not appear.
+func (w *Writer) Until(alive func() error) { w.alive = alive }
 
 // Close releases the writer. Without a Finish that succeeded it removes what
 // it wrote.

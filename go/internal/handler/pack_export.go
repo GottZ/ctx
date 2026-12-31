@@ -332,12 +332,14 @@ func ExportPack(ctx context.Context, pool *pgxpool.Pool, q store.PackExportQuery
 			return err
 		}
 		err = snap.Links(ctx, func(row store.PackExportLink) error {
-			if row.Outside && !id.LinksOutward {
-				end.LeftOut[packexport.CodeLinkOutside]++
-				return nil
-			}
+			// The refused end first: links_outward would not write such a
+			// link either, so it is not one of link_outside.
 			if refused[row.Source] || refused[row.Target] {
 				end.LeftOut[packexport.CodeLinkOfRefused]++
+				return nil
+			}
+			if row.Outside && !id.LinksOutward {
+				end.LeftOut[packexport.CodeLinkOutside]++
 				return nil
 			}
 			link, detail := packExportLink(row)

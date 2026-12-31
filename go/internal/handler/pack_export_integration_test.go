@@ -126,6 +126,9 @@ func newPackFixture(t *testing.T) *packFixture {
 	dream("first", "inner", "factual")
 	dream("first", "leaky", "factual")
 	dream("first", "gone", "factual")
+	// A refused block with a link to a readable block of another scope: the
+	// link stays behind with or without links_outward.
+	dream("leaky", "beside", "factual")
 	f.exec(t, `INSERT INTO context_structural_links (source_block_id, target_block_id, link_class, scope, origin)
 		VALUES ($1, $2, 'references', $3, 'manual'), ($2, $1, 'Not A Class', $3, 'manual')`,
 		f.ids["second"], f.ids["first"], packScope)
@@ -256,7 +259,7 @@ func TestPackExportDefault_Integration(t *testing.T) {
 		// first, beside), and the link of the refused leaky. The links to
 		// blocks above the ceiling and to the archived one are not counted:
 		// no flag admits them.
-		packexport.CodeLinkOutside: 1, packexport.CodeParentOutside: 1, packexport.CodeLinkOfRefused: 1,
+		packexport.CodeLinkOutside: 1, packexport.CodeParentOutside: 1, packexport.CodeLinkOfRefused: 2,
 	}
 	for code, n := range wantLeft {
 		if res.End.LeftOut[code] != n {
@@ -437,8 +440,8 @@ func TestPackExportSelection_Integration(t *testing.T) {
 		if !slices.Equal(links, want) {
 			t.Errorf("links %v, want %v", links, want)
 		}
-		if res.End.LeftOut[packexport.CodeLinkOutside] != 0 || res.End.LeftOut[packexport.CodeParentOutside] != 0 || res.End.LeftOut[packexport.CodeLinkOfRefused] != 1 {
-			t.Errorf("left out %v, want nothing outside and the one link of the refused block", res.End.LeftOut)
+		if res.End.LeftOut[packexport.CodeLinkOutside] != 0 || res.End.LeftOut[packexport.CodeParentOutside] != 0 || res.End.LeftOut[packexport.CodeLinkOfRefused] != 2 {
+			t.Errorf("left out %v, want nothing outside and the two links of the refused block", res.End.LeftOut)
 		}
 		_, answer := f.export(t, packAdmin(), nil, map[string]any{"name": "runbooks", "scope": packScope, "links_outward": true})
 		_, blocks, _, _ := f.receive(t, answer)

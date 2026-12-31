@@ -144,7 +144,7 @@ func packExportRun(cmd *cobra.Command, f packExportFlags, getClient func() (*Cli
 	out, errOut := cmd.OutOrStdout(), cmd.ErrOrStderr()
 	pack := packexport.Pack{
 		Out: f.out, Name: f.name, Version: f.version, Title: f.title, Description: f.description,
-		License: f.license, DryRun: f.dryRun,
+		License: f.license, DryRun: f.dryRun, Alive: ctx.Err,
 		// Titles and details are text of the store: nothing of them reaches
 		// the terminal unfiltered.
 		OnRefused: func(r packexport.Refusal) {

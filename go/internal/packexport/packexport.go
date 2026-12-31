@@ -141,6 +141,10 @@ type Pack struct {
 	// read, for a listing.
 	OnBlock   func(Block)
 	OnRefused func(Refusal)
+	// Alive, when set, is asked once the pack is verified, before it takes
+	// its place: its error ends Receive and nothing is left behind. A
+	// command passes the error of its context.
+	Alive func() error
 }
 
 // Result is what Receive read and wrote.
@@ -174,6 +178,7 @@ func Receive(r io.Reader, p Pack) (res Result, err error) {
 		if w, err = packfmt.NewWriter(p.Out); err != nil {
 			return res, err
 		}
+		w.Until(p.Alive)
 		defer func() {
 			if closeErr := w.Close(); err == nil {
 				err = closeErr
