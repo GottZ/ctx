@@ -310,14 +310,15 @@ func TestMigration215BesideOthers(t *testing.T) {
 
 	t.Run("an open reader", func(t *testing.T) {
 		pool, run := start(t, `BEGIN`, `SELECT count(*) FROM context_blocks WHERE title = 'x'`)
-		began := time.Now()
+		since, began := testdb.ServerClock(t, pool), time.Now()
 		err := store.RunMigrations(ctx, pool)
+		took, waited := time.Since(began), since()
 		var pgErr *pgconn.PgError
 		if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
 			t.Fatalf("the file beside an open reader: %v, want 55P03", err)
 		}
-		if took := time.Since(began); took < 2500*time.Millisecond || took > 6*time.Second {
-			t.Errorf("it gave up after %s, want about 3 s", took)
+		if waited < m18xLockTimeout || took > 6*time.Second {
+			t.Errorf("it gave up after %s, %s by the server's clock, want about %s and by that clock no less", took, waited, m18xLockTimeout)
 		}
 		if got := ftOptions(t, pool); got[ftDe] != "" || got[ftEn] != "" {
 			t.Errorf("the refused file left %v", got)

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -362,13 +361,15 @@ func TestMigration186(t *testing.T) {
 		if _, err := hold.Exec(ctx, `SELECT count(*) FROM context_blocks`); err != nil {
 			t.Fatal(err)
 		}
+		since := testdb.ServerClock(t, pool)
 		run := m18xApply(t, dsn, pool, body, "context_blocks", 0, "", "")
+		waited := since()
 		var pgErr *pgconn.PgError
 		if !errors.As(run.err, &pgErr) || pgErr.Code != "55P03" {
 			t.Fatalf("the file beside an open reader: %v, want 55P03", run.err)
 		}
-		if run.took < 2500*time.Millisecond {
-			t.Errorf("failed after %s, want the 3 s of lock_timeout", run.took)
+		if waited < m18xLockTimeout {
+			t.Errorf("failed after %s, %s by the server's clock, want by that clock the %s of lock_timeout", run.took, waited, m18xLockTimeout)
 		}
 		_ = hold.Rollback(ctx)
 		if c := m186Constraint(t, pool, "created_at"); c.name != "" {

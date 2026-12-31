@@ -241,14 +241,15 @@ func TestMigration213(t *testing.T) {
 		if _, err := dump.Exec(ctx, `LOCK TABLE context_blocks, context_project_sync_map IN ACCESS SHARE MODE`); err != nil {
 			t.Fatal(err)
 		}
-		start := time.Now()
+		since, start := testdb.ServerClock(t, pool), time.Now()
 		err = store.RunMigrations(ctx, pool)
+		took, waited := time.Since(start), since()
 		var pgErr *pgconn.PgError
 		if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
 			t.Fatalf("beside the dump: %v; want 55P03", err)
 		}
-		if took := time.Since(start); took < 3*time.Second || took > 10*time.Second {
-			t.Errorf("it gave up after %s, want the 3 s of the lock_timeout", took)
+		if waited < m18xLockTimeout || took > 10*time.Second {
+			t.Errorf("it gave up after %s, %s by the server's clock, want about the %s of the lock_timeout and by that clock no less", took, waited, m18xLockTimeout)
 		}
 		var there bool
 		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'context_project_sync_map'::regclass AND attname = 'ahead')

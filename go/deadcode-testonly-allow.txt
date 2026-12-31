@@ -257,6 +257,7 @@ internal/testdb/maintenancehold.go	PrimaryKeyBuffers	# testdb: integration-getag
 internal/testdb/maintenancehold.go	settled	# testdb: integration-getaggte Testhelfer der Kosten-Pins (Sperre gegen Wartungsläufe während einer Messung, Bezugswerte über Primärschlüssel und Indexdefinition, PR #998), 0 Prod
 internal/testdb/planner.go	WithRandomPageCost	# testdb: integration-getaggter Pool mit random_page_cost 1.1/4 für die Kosten-Pins (issues #512, #513), 0 Prod
 internal/testdb/planner.go	WithSessionSettings	# testdb: integration-getaggter Pool mit Sitzungs-Settings für die Kosten-Pins (issues #512, #513), 0 Prod
+internal/testdb/serverclock.go	ServerClock	# testdb: integration-getaggte Messung einer Wartezeit an der Uhr des Datenbank-Servers, nach der er ein lock_timeout beendet, 0 Prod
 internal/testdb/session.go	ownSession	# testdb: integration-getaggtes Container-/Template-DB-Setup, eigene Testcontainers-Sitzung je Test-Binary, 0 Prod
 internal/testdb/setup.go	SetupSeededTestDB	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	SetupTestDB	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
