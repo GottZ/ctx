@@ -26,14 +26,17 @@
 -- has a restored dump. The cases, and those of a first boot that stops halfway
 -- or runs beside a second one, are those of migration 192 (its header).
 --
--- Restored over a database this release installed, without dropping it first, a
--- dump of an earlier release lacks this file in its history: the next boot
--- applies it again, and the UPDATE writes false over the true.
+-- Restored over a database this release installed, a dump of an earlier release
+-- counts as an upgrade only if its rows replace those of _migrations
+-- (pg_restore --clean, or every table emptied first): the next boot applies
+-- this file again and writes false. Otherwise the rows of _migrations and
+-- context_install stay, and so does the true.
 --
 -- DEFAULT false is for a row loaded from a dump without the column.
 --
 -- Cost and locks. ACCESS EXCLUSIVE on context_install, a table of one row that
--- only a booting ctxd reads.
+-- only a booting ctxd and a dump read. Beside a running pg_dump the file gives
+-- up after 3 s; the next start applies it.
 --
 -- Idempotent: ADD COLUMN IF NOT EXISTS; the UPDATE leaves the one row.
 --
