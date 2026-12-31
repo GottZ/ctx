@@ -78,10 +78,11 @@ func refused(t *testing.T, when string, err error, says ...string) {
 }
 
 // What a refusal says to do: restart, for a place that gives way then; use another path, for
-// one that does not; and see where its files are.
+// one that does not; have back what gives way to nothing; and see where its files are.
 const (
 	restartHelps = "it takes the place of that one when ctxd is started with it"
 	anotherPath  = "make an empty directory in it, of mode 0700, and start ctxd with that one"
+	staysThere   = "it gives way to no other, because it was a disk, or an older release entered it: have it back, or, if this one is right, copy ctxarc-store.json from there into this one"
 	whereFiles   = "The archive's files are there, another directory that was at this path before: have it back, or, if this is where they belong, copy everything that it holds, ctxarc-store.json included, into this one"
 )
 
@@ -379,8 +380,8 @@ func TestAPlaceWithoutAFileGivesWay(t *testing.T) {
 		t.Fatal("the same place")
 	}
 	swap(t, f.dir, disk)
-	refused(t, "packing, the disk is gone", pack(), anotherPath)
-	refused(t, "a start, the disk is gone", f.start(t, f.dir), "its ctxarc-store.json is that of another directory. Is the disk mounted?", anotherPath)
+	refused(t, "packing, the disk is gone", pack(), staysThere)
+	refused(t, "a start, the disk is gone", f.start(t, f.dir), "its ctxarc-store.json is that of another directory. Is the disk mounted?", staysThere)
 	if names := f.names(t); !slices.Equal(names, []string{markerName}) {
 		t.Fatalf("in the folder below the disk: %q", names)
 	}
@@ -435,9 +436,9 @@ func TestAStartWithoutTheDiskTakesNothing(t *testing.T) {
 			f := newPackFixture(t)
 			f.seed(t, 4)
 			f.alone(t)
-			disk := f.aDisk(t)
+			disk, says := f.aDisk(t), []string{"has no ctxarc-store.json", "Is the disk mounted? Nothing was written", staysThere}
 			if what != "a disk" {
-				f.disk = nil
+				f.disk, says[2] = nil, anotherPath
 			}
 			pack := func() error { _, err := Pack(ctx, f.options(testHooks{top: f.top}), packDay); return err }
 			swap(t, f.dir, disk)
@@ -447,9 +448,9 @@ func TestAStartWithoutTheDiskTakesNothing(t *testing.T) {
 			table, stores := f.table(t), f.ids(t, `SELECT id::text FROM context_call_archive_stores`)
 			swap(t, f.dir, disk)
 			for range 2 { // each run of the janitor's, until the disk is back
-				refused(t, "a start without the disk", f.start(t, f.dir), "has no ctxarc-store.json", "Is the disk mounted? Nothing was written", anotherPath)
+				refused(t, "a start without the disk", f.start(t, f.dir), says...)
 			}
-			refused(t, "packing without the disk", pack(), "has no ctxarc-store.json", "Is the disk mounted? Nothing was written", anotherPath)
+			refused(t, "packing without the disk", pack(), says...)
 			if names := f.names(t); len(names) != 0 || !slices.Equal(f.ids(t, `SELECT id::text FROM context_call_archive_stores`), stores) {
 				t.Fatalf("without the disk: %q in the folder below it, the places %q, they were %q", names, f.places(t), stores)
 			}
@@ -462,7 +463,7 @@ func TestAStartWithoutTheDiskTakesNothing(t *testing.T) {
 				if f.disk, err = os.Stat(f.dir); err != nil {
 					t.Fatal(err)
 				}
-				refused(t, "a start with another disk", f.start(t, f.dir), "has no ctxarc-store.json", "Is the disk mounted? Nothing was written", anotherPath)
+				refused(t, "a start with another disk", f.start(t, f.dir), says...)
 				f.disk = is
 			}
 			swap(t, f.dir, disk)
@@ -481,7 +482,7 @@ func TestAStartWithoutTheDiskTakesNothing(t *testing.T) {
 
 // TestAPlaceGivesWayToAnotherPath: a path that somebody mistyped was a directory that could be
 // opened. The right one takes the place, a disk or not, and so does a directory in the one
-// that was refused, as the refusal says.
+// that was refused, as the refusal says. Once the disk is the place, nothing does.
 func TestAPlaceGivesWayToAnotherPath(t *testing.T) {
 	f := newPackFixture(t)
 	f.seed(t, 1)
@@ -500,6 +501,63 @@ func TestAPlaceGivesWayToAnotherPath(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(f.dir, "right", markerName)); err != nil {
 		t.Error(err)
+	}
+	disk := f.aDisk(t)
+	if err := f.start(t, disk); err != nil || !slices.Equal(f.places(t), []string{"place " + disk}) {
+		t.Fatalf("the right one is a disk: %v, %q", err, f.places(t))
+	}
+	refused(t, "beside the disk", f.start(t, wrong), staysThere)
+}
+
+// TestADiskGivesWayToNoOtherPath: the place was a disk when it was entered, or a release before
+// this one entered it (the id says no more than that), and never had a file. ctxd is started
+// with another path, where the disk is not mounted. Neither the start nor a run that packs
+// takes the folder there, and each of the three things that the refusal names helps.
+func TestADiskGivesWayToNoOtherPath(t *testing.T) {
+	ctx := context.Background()
+	for _, helps := range []string{"the disk is mounted there", "the marker is copied there", "the place is retired"} {
+		t.Run(helps, func(t *testing.T) {
+			f := newPackFixture(t)
+			f.seed(t, 4)
+			old, disk := f.dir, f.aDisk(t)
+			swap(t, old, disk)
+			if err := f.start(t, old); err != nil {
+				t.Fatal(err)
+			}
+			swap(t, old, disk)
+			f.dir = subdir(t, old, "other")
+			pack := func() error { _, err := Pack(ctx, f.options(testHooks{top: f.top}), packDay); return err }
+			stores := func() []string {
+				return f.ids(t, `SELECT id::text FROM context_call_archive_stores WHERE retired_at IS NULL`)
+			}
+			table, before := f.table(t), stores()
+			says := []string{"has no ctxarc-store.json", "Is the disk mounted? Nothing was written", staysThere, store.RetireCommand(old)}
+			refused(t, "a start with another path", f.start(t, f.dir), says...)
+			refused(t, "packing", pack(), says...)
+			is := f.disk
+			f.disk = must(os.Stat(f.dir))
+			refused(t, "a start with another disk there", f.start(t, f.dir), says...)
+			f.disk = is
+			if names := f.names(t); len(names) != 0 || !slices.Equal(stores(), before) || f.table(t) != table {
+				t.Fatalf("something was written: %q, the places %q", names, f.places(t))
+			}
+			switch helps {
+			case "the disk is mounted there":
+				swap(t, f.dir, disk)
+			case "the marker is copied there":
+				if err := os.WriteFile(filepath.Join(f.dir, markerName), must(os.ReadFile(filepath.Join(disk, markerName))), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				must(store.RetireArchiveStore(ctx, f.pool, old))
+			}
+			if err := errors.Join(f.start(t, f.dir), pack()); err != nil {
+				t.Fatal(err)
+			}
+			if names := f.names(t); len(names) != 3 || slices.Equal(stores(), before) != (helps != "the place is retired") || f.table(t) != table {
+				t.Errorf("%q, the places %q", names, f.places(t))
+			}
+		})
 	}
 }
 

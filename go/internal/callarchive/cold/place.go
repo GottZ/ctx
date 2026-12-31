@@ -56,11 +56,11 @@ type place struct {
 // not do that at once. Once the catalog knows a place, only a directory with
 // the marker of that place is taken.
 //
-// But a place that never had a file gives way to the directory that ctxd is started with
-// (Options.first, places.giveWay): it can be the empty folder below a disk that was not
-// mounted at the first start, or a path that somebody mistyped. Nothing is looked for in it,
-// so nothing is lost with its entry. A run that is to write a file does not change places: it
-// would write it below a disk that has just gone.
+// But a place that was entered as a folder and never had a file gives way to the directory that
+// ctxd is started with (Options.first, places.giveWay): it can be the empty folder below a disk
+// that was not mounted at the first start, or a path that somebody mistyped. Nothing is looked
+// for in it, so nothing is lost with its entry. A run that is to write a file does not change
+// places: it would write it below a disk that has just gone.
 func openPlace(ctx context.Context, o Options) (*place, func(), error) {
 	var d directory
 	if err := o.life.call("open", o.Dir, func() (err error) { d, err = openDirectory(o.Dir); return err }); err != nil {
@@ -111,12 +111,13 @@ type places struct {
 }
 
 // giveWay: the places can go for the directory d, with which ctxd is started as dir. That is
-// so when none of them ever had a file, and d has another path, or is a disk that was mounted
-// over the folder that had this path. Otherwise d can be the folder below a disk that is not
-// mounted, and the place that disk: the catalog cannot tell, and nothing changes.
+// so when each was a folder when it was entered and never had a file, and d has another path,
+// or is a disk that was mounted over the folder that had this path. Otherwise d can be the
+// folder below a disk that is not mounted, and the place that disk, which had this path or
+// another one: the catalog cannot tell, and nothing changes.
 func (p places) giveWay(d directory, dir string) bool {
 	for i, at := range p.at {
-		if filepath.Clean(at) == filepath.Clean(dir) && (!p.folder[i] || !d.top) {
+		if !p.folder[i] || filepath.Clean(at) == filepath.Clean(dir) && !d.top {
 			return false
 		}
 	}
@@ -185,8 +186,10 @@ func (p places) refuse(d directory, dir, why string) error {
 	switch {
 	case p.giveWay(d, dir):
 		what = "The catalog never had a file there" + before + ": if this is the right directory, it takes the place of that one when ctxd is started with it and no other ctxd that has one is running"
-	case p.unused:
+	case p.unused && !slices.Contains(p.folder, false):
 		what = "The catalog never had a file there" + before + ": if this one is right all the same, make an empty directory in it, of mode 0700, and start ctxd with that one as archive.cold_dir and with no other ctxd that has one"
+	case p.unused:
+		what = "The catalog never had a file there" + before + ", but it gives way to no other, because it was a disk, or an older release entered it: have it back, or, if this one is right, copy " + markerName + " from there into this one while ctxd is stopped. If it is gone for good, unset CTX_ARCHIVE_COLD_DIR, restart ctxd, retire it (" + store.RetireCommand(p.at[0]) + "), and set this one again"
 	}
 	return refuse("%s %s. Is the disk mounted? Nothing was written. %s", dir, why, what)
 }
