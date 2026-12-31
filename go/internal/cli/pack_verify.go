@@ -17,16 +17,18 @@ import (
 )
 
 // packCmd groups the ctx-pack commands.
-func packCmd() *cobra.Command {
+func packCmd(getClient func() (*Client, error)) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "pack",
-		Short: "ctx-pack/1: check a pack directory",
+		Short: "ctx-pack/1: export a scope as a pack directory, check a pack directory",
 		Long: "A pack is a directory: pack.json, one Markdown file per block under\n" +
 			"blocks/<id>.md, and optionally links.jsonl. It travels through git and\n" +
-			"diffs as one file per changed block. `ctx pack verify` checks a directory\n" +
+			"diffs as one file per changed block. `ctx pack export` writes the blocks\n" +
+			"of one scope as such a directory; `ctx pack verify` checks a directory\n" +
 			"against the format without contacting a daemon.",
 	}
 	cmd.AddCommand(packVerifyCmd())
+	cmd.AddCommand(packExportCmd(getClient))
 	return cmd
 }
 

@@ -67,7 +67,7 @@ var readsByGet = []string{
 
 // readsByPost are the POST routes that only read, under the same rule. No
 // other route that is not a GET is mounted with handler.EndsWithAnswer.
-var readsByPost = []string{"/api/blob/fetch", "/api/blob/search", "/api/recent", "/api/search"}
+var readsByPost = []string{"/api/blob/fetch", "/api/blob/search", "/api/pack/export", "/api/recent", "/api/search"}
 
 // TestRoutesThatEndWithTheirAnswer: every GET route is named above, as bound
 // to its answer or as not bound, and mounted the way it is named; of the

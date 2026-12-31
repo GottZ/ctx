@@ -239,6 +239,7 @@ var outboundCalls = map[string]string{
 	"internal/cli/client.go:Client.Get":                   "the CLI's request to ctxd",
 	"internal/cli/client.go:Client.Post":                  "the CLI's request to ctxd",
 	"internal/cli/client.go:Client.send":                  "the CLI's request to ctxd (the key's transport)",
+	"internal/cli/client.go:Client.Stream":                "the CLI's request to ctxd (a pack export, read line by line)",
 	"internal/cli/ingest.go:postIngest":                   "the CLI's ingest request to ctxd",
 	"internal/cli/init.go:stepServer":                     "ctx init: ctxd's /health",
 	"internal/cli/init.go:stepDream":                      "ctx init: ctxd's /health",

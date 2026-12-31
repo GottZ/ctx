@@ -138,7 +138,10 @@ func TestSettingsNameNoOtherTenant(t *testing.T) {
 			same("PUT", field(t, rec, "value"), k.written)
 			same("PUT, the previous value", field(t, rec, "previous", "value"), k.mine)
 			same("GET of the own row", field(t, clean(t, get(f.admin), "GET of the own row"), "setting", "value"), k.written)
-			same("DELETE", field(t, clean(t, do(t, f.admin, http.MethodDelete, k.key, "", http.StatusOK), "DELETE"), "value"), k.mine)
+			if k.key == settings.ScopeFloorKey {
+				clean(t, do(t, f.admin, http.MethodDelete, k.key, "", http.StatusUnprocessableEntity), "the refused DELETE")
+			}
+			same("DELETE", field(t, clean(t, do(t, f.admin, http.MethodDelete, k.key+"?"+twConfirmed, "", http.StatusOK), "DELETE"), "value"), k.mine)
 		})
 	}
 
@@ -233,7 +236,7 @@ func TestSettingsNameNoOtherTenant(t *testing.T) {
 			if n, _ := field(t, rec, "audit").([]any); len(n) == 0 || strings.Contains(rec.Body.String(), secret) {
 				t.Errorf("%s: the guest's answer has %d entries and names %s: %s", c.key, len(n), secret, rec.Body.String())
 			}
-			do(t, otherAdmin, http.MethodDelete, c.key, "", http.StatusOK)
+			do(t, otherAdmin, http.MethodDelete, c.key+"?"+twConfirmed, "", http.StatusOK)
 		}
 	})
 

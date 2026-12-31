@@ -138,6 +138,7 @@ type Config struct {
 	Federation     FederationConfig
 	MCP            MCPServerConfig
 	Search         SearchConfig
+	Pack           PackConfig
 	Guard          GuardConfig
 	Archive        ArchiveConfig
 
@@ -1510,16 +1511,17 @@ type RoleList []string
 // PoolConfig holds the per-tenant POOL policy: the F3 trust-gating surface it
 // was born as, plus the blob write budget B2 added to it (settings-only, no env
 // source — these keys are born in F2, not migrated from env vars).
-// The sensitivity keys are guard:"sensitivity-downgrade": LOWERING them needs a
-// confirm flag in the settings write (one wrong F4 dropdown / CLI typo on
-// 'public' would silently mark ALL new unclassified blocks external-eligible
-// until the first failover — F3 §3.5).
+// The sensitivity keys are guard:"sensitivity-downgrade": LOWERING them, the
+// removal of a row included, needs a confirm flag in the settings write (one
+// wrong F4 dropdown / CLI typo on 'public' would silently mark ALL new
+// unclassified blocks external-eligible until the first failover — F3 §3.5; a
+// scope left out of the floor does the same to the blocks there).
 type PoolConfig struct {
 	// Per-tenant trust policy (§3.3-listed): a tenant sets its own default
 	// sensitivities and per-scope floor — affects only its own blocks' egress
-	// eligibility. The floor only RAISES (ScopeFloor.Apply is monotone) and the
-	// defaults stay guard:"sensitivity-downgrade" (lowering needs a confirm flag),
-	// so per-tenant override stays fail-closed within the tenant.
+	// eligibility. The floor only RAISES (ScopeFloor.Apply is monotone) and all
+	// four sensitivity keys are guard:"sensitivity-downgrade" (lowering needs a
+	// confirm flag), so per-tenant override stays fail-closed within the tenant.
 	//
 	// The four sensitivity keys are merge:"max" (issue #750, the owner's
 	// decision of 2026-12-19: _global is a compliance bound, no backend of a
@@ -1536,8 +1538,9 @@ type PoolConfig struct {
 	// of 2026-12-19): a tenant generation's floor is, per scope, the higher
 	// of the _global row's and the tenant row's level. A tenant raises the
 	// operator's floor for a scope, it cannot lower it or drop it by leaving
-	// the scope out of its map.
-	ScopeSensitivityFloor ScopeFloor `key:"pool.scope_sensitivity_floor" env:"-" default:"{}" mut:"hot" merge:"max" tenancy:"tenant-overridable"`
+	// the scope out of its map. The guard compares per scope: a write that
+	// lowers one scope or leaves one out is a lowering, whatever it raises.
+	ScopeSensitivityFloor ScopeFloor `key:"pool.scope_sensitivity_floor" env:"-" default:"{}" mut:"hot" guard:"sensitivity-downgrade" merge:"max" tenancy:"tenant-overridable"`
 	// LLMAuditMinSensitivity is the floor of the G41 audit verdict (design 04
 	// §4.5-c): the LLM classification may go HIGHER than this value, never
 	// lower. Composed with backends.MaxSensitivity, which is monotone — the
@@ -3219,6 +3222,21 @@ type MCPServerConfig struct {
 	// the default. global-only: the record is one table for every tenant, and
 	// its volume is the server's to bound.
 	ReadLogTypes []string `key:"mcp.read_log_types" env:"CTX_MCP_READ_LOG_TYPES" default:"checkpoint,insight" mut:"hot" tenancy:"global-only"`
+}
+
+// PackConfig is the export of knowledge packs (POST /api/pack/export, ctx pack
+// export).
+type PackConfig struct {
+	// ExportCeiling is the highest sensitivity level an export admits when the
+	// request names none: a block above it stays out of the pack. A request
+	// may name another level for that one export, up to credentials. The
+	// level is compared with a block's effective level, the higher of its own
+	// and its scope's floor (pool.scope_sensitivity_floor), as the ceiling of
+	// a search is.
+	//
+	// tenant-overridable: it is the default for exports of that tenant's own
+	// scopes, and an admin of the tenant can name any level per export anyway.
+	ExportCeiling backends.Sensitivity `key:"pack.export_ceiling" env:"-" default:"public" mut:"hot" tenancy:"tenant-overridable"`
 }
 
 // SearchConfig is the block search surface (REST /api/search, the MCP search

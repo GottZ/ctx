@@ -251,6 +251,10 @@ internal/testdb/explain.go	PlanCost.String	# testdb: integration-getaggter EXPLA
 internal/testdb/explain.go	parsePlanCost	# testdb: integration-getaggter EXPLAIN-Helfer der Kosten-Pins (issue #239), 0 Prod
 internal/testdb/explain.go	sqlLiteral	# testdb: integration-getaggter EXPLAIN-Helfer der Kosten-Pins (issue #239), 0 Prod
 internal/testdb/hangguard.go	HangGuard	# testdb: integration-getaggter Kontext für Aufrufe, die aufeinander warten, endet mit dem Test oder nach zwei Minuten Stillstand (issue #369), 0 Prod
+internal/testdb/maintenancehold.go	HoldMaintenance	# testdb: integration-getaggte Testhelfer der Kosten-Pins (Sperre gegen Wartungsläufe während einer Messung, Bezugswerte über Primärschlüssel und Indexdefinition, PR #998), 0 Prod
+internal/testdb/maintenancehold.go	IndexDefinitionBuffers	# testdb: integration-getaggte Testhelfer der Kosten-Pins (Sperre gegen Wartungsläufe während einer Messung, Bezugswerte über Primärschlüssel und Indexdefinition, PR #998), 0 Prod
+internal/testdb/maintenancehold.go	PrimaryKeyBuffers	# testdb: integration-getaggte Testhelfer der Kosten-Pins (Sperre gegen Wartungsläufe während einer Messung, Bezugswerte über Primärschlüssel und Indexdefinition, PR #998), 0 Prod
+internal/testdb/maintenancehold.go	settled	# testdb: integration-getaggte Testhelfer der Kosten-Pins (Sperre gegen Wartungsläufe während einer Messung, Bezugswerte über Primärschlüssel und Indexdefinition, PR #998), 0 Prod
 internal/testdb/planner.go	WithRandomPageCost	# testdb: integration-getaggter Pool mit random_page_cost 1.1/4 für die Kosten-Pins (issues #512, #513), 0 Prod
 internal/testdb/planner.go	WithSessionSettings	# testdb: integration-getaggter Pool mit Sitzungs-Settings für die Kosten-Pins (issues #512, #513), 0 Prod
 internal/testdb/session.go	ownSession	# testdb: integration-getaggtes Container-/Template-DB-Setup, eigene Testcontainers-Sitzung je Test-Binary, 0 Prod

@@ -160,11 +160,12 @@ func (f *tfrFixture) grantedReader(t *testing.T, scope string) *auth.AuthResult 
 }
 
 // setFloor writes pool.scope_sensitivity_floor through PUT /api/settings as
-// the tenant admin ar, and asserts the row landed at wantScope.
+// the tenant admin ar, with the confirm of a lowering, and asserts the row
+// landed at wantScope.
 func (f *tfrFixture) setFloor(t *testing.T, ar *auth.AuthResult, floor map[string]string, wantScope string) {
 	t.Helper()
 	inner, _ := json.Marshal(floor)
-	body, _ := json.Marshal(map[string]any{"value": string(inner)})
+	body, _ := json.Marshal(map[string]any{"value": string(inner), "confirm_sensitivity_downgrade": true})
 	rec := f.api.as(ar).do(t, http.MethodPut, "/api/settings/"+settings.ScopeFloorKey, string(body))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PUT floor as %s: status %d, body %s", ar.HomeScope, rec.Code, rec.Body.String())
