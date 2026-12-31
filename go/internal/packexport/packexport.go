@@ -141,9 +141,10 @@ type Pack struct {
 	// read, for a listing.
 	OnBlock   func(Block)
 	OnRefused func(Refusal)
-	// Alive, when set, is asked once the pack is verified, before it takes
-	// its place: its error ends Receive and nothing is left behind. A
-	// command passes the error of its context.
+	// Alive, when set, is asked while the written pack is verified, before
+	// every file of it, and once more before the pack takes its place: its
+	// error ends Receive and nothing is left behind. A command passes the
+	// error of its context.
 	Alive func() error
 }
 

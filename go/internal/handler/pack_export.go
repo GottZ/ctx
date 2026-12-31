@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -42,13 +43,13 @@ type PackExportHandler struct {
 	pool       *pgxpool.Pool
 	cfg        ConfigStore
 	blocktypes *blocktype.Registry
-	// slots holds one place for every export that may run at a time.
-	slots chan struct{}
+	// places holds one place for every export that may run at a time.
+	places *packExportPlaces
 }
 
 // NewPackExportHandler creates the handler.
 func NewPackExportHandler(pool *pgxpool.Pool, cfg ConfigStore, blocktypes *blocktype.Registry) *PackExportHandler {
-	return &PackExportHandler{pool: pool, cfg: cfg, blocktypes: blocktypes, slots: make(chan struct{}, packExportSlots(pool))}
+	return &PackExportHandler{pool: pool, cfg: cfg, blocktypes: blocktypes, places: newPackExportPlaces(packExportSlots(pool))}
 }
 
 // packExportSlots is how many exports run at a time. An export holds one
@@ -62,6 +63,92 @@ func packExportSlots(pool *pgxpool.Pool) int {
 		return 1
 	}
 	return max(1, int(pool.Config().MaxConns)/4)
+}
+
+// packExportPlaces are the places of packExportSlots, shared out by tenant:
+// the slow readers of one tenant would otherwise hold every place, and the
+// exports of every other tenant would be answered 429. One tenant holds at
+// most half of them, rounded up; an instance with a single place has nothing
+// to share out. The scopes no tenant owns count as one tenant.
+type packExportPlaces struct {
+	mu           sync.Mutex
+	total, share int
+	taken        int
+	by           map[string]int
+}
+
+func newPackExportPlaces(total int) *packExportPlaces {
+	return &packExportPlaces{total: total, share: (total + 1) / 2, by: map[string]int{}}
+}
+
+// take takes a place for an export of tenant. release is nil when there is
+// none, and ofTenant says whether it is the tenant's share that is used up
+// and not the instance's places.
+func (p *packExportPlaces) take(tenant string) (release func(), ofTenant bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.taken >= p.total {
+		return nil, false
+	}
+	if p.by[tenant] >= p.share {
+		return nil, true
+	}
+	p.taken++
+	p.by[tenant]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			p.taken--
+			if p.by[tenant]--; p.by[tenant] == 0 {
+				delete(p.by, tenant)
+			}
+		})
+	}, false
+}
+
+// packExportPace moves the write deadline of an export's answer. A line has
+// packExportWriteWindow to reach the client. While no line is being written
+// the export waits for the store, not for the client, and that wait is not
+// the client's: the deadline is moved on, so that a statement which runs
+// longer than the window does not end the answer it works for.
+type packExportPace struct {
+	mu     sync.Mutex
+	window time.Duration
+	set    func(time.Time)
+}
+
+// write runs one write to the client under a deadline of its own.
+func (p *packExportPace) write(f func() error) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.set(time.Now().Add(p.window))
+	return f()
+}
+
+// keep moves the deadline on every interval, except while a write runs: a
+// write that waits for its client keeps the deadline it started with. The
+// returned stop ends it and waits for it.
+func (p *packExportPace) keep(every time.Duration) (stop func()) {
+	done, ended := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(ended)
+		tick := time.NewTicker(every)
+		defer tick.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-tick.C:
+				if p.mu.TryLock() {
+					p.set(time.Now().Add(p.window))
+					p.mu.Unlock()
+				}
+			}
+		}
+	}()
+	return func() { close(done); <-ended }
 }
 
 // packExportBodyCap bounds the request: a name, a scope and a few filters.
@@ -116,30 +203,119 @@ func (h *PackExportHandler) HandleExport(w http.ResponseWriter, r *http.Request)
 		packExportRefuse(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
-	if !packfmt.ValidName(req.Name) {
-		packExportRefuse(w, http.StatusBadRequest, fmt.Sprintf("name must be lowercase [a-z0-9-], at most %d characters, no hyphen at either end", packfmt.MaxNameLen))
+	plan, refusal := h.plan(ctx, ar, cfgSnap, req)
+	if refusal != nil {
+		if refusal.err != nil {
+			internalError(w, ctx, refusal.text, refusal.err)
+			return
+		}
+		packExportRefuse(w, refusal.status, refusal.text)
 		return
 	}
-	ceiling := cfgSnap.Pack.ExportCeiling
+	ceiling := plan.q.Ceiling.Max
+
+	release, ofTenant := h.places.take(plan.id.Tenant)
+	if release == nil {
+		w.Header().Set("Retry-After", "30")
+		text := fmt.Sprintf("%d exports are running, which is as many as this instance runs at a time; try again when one has ended", h.places.total)
+		if ofTenant {
+			text = fmt.Sprintf("%d exports of this tenant are running, which is its share of the %d this instance runs at a time; try again when one has ended", h.places.share, h.places.total)
+		}
+		packExportRefuse(w, http.StatusTooManyRequests, text)
+		return
+	}
+	defer release()
+	// One row for the export, written before the answer: it is the trace of
+	// the export and what it spends of the read budget.
+	meta, _ := json.Marshal(map[string]any{"pack_export": map[string]any{
+		"name": req.Name, "scope": req.Scope, "ceiling": ceiling, "dry_run": req.DryRun,
+		"include_derived": req.IncludeDerived, "include_issues": req.IncludeIssues, "links_outward": req.LinksOutward,
+	}})
+	if err := store.BookPackExport(ctx, h.pool, ar.ApiKeyID, meta); err != nil {
+		// A key deleted since it authenticated gets the 401 of any such
+		// request (internalError answers it), and nothing is exported.
+		internalError(w, ctx, "pack export: book the export", err)
+		return
+	}
+
+	// From here on the answer is the stream: a failure is its error line.
+	w.Header().Set("Content-Type", packexport.ContentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	rc := http.NewResponseController(w)
+	pace := &packExportPace{window: packExportWriteWindow, set: func(t time.Time) { _ = rc.SetWriteDeadline(t) }}
+	defer pace.keep(packExportWriteWindow / 4)()
+	var end packexport.End
+	emit := func(line packexport.Line) error {
+		return pace.write(func() error {
+			if err := packexport.Encode(w, line); err != nil {
+				return err
+			}
+			switch line.Kind {
+			case packexport.KindHead:
+				// The status and the head reach the client before the first
+				// statement over the blocks runs, not when a buffer is full.
+				return rc.Flush()
+			case packexport.KindEnd:
+				end = *line.End
+			}
+			return nil
+		})
+	}
+	err := ExportPack(ctx, h.pool, plan.q, plan.id, emit)
+	if err != nil {
+		logRequestError(ctx, "pack export: failed", "error", err, "request_id", RequestIDFromContext(ctx))
+		_ = emit(packexport.Line{Kind: packexport.KindError, Error: "the export failed on the server; its log has the cause"})
+	} else {
+		slog.InfoContext(ctx, "pack export: answered", "api_key_id", ar.ApiKeyID, "scope", req.Scope, "name", req.Name,
+			"ceiling", string(ceiling), "dry_run", req.DryRun, "blocks", end.Blocks, "links", end.Links, "left_out", end.LeftOut,
+			"request_id", RequestIDFromContext(ctx))
+	}
+	_ = pace.write(rc.Flush)
+}
+
+// packExportPlan is an export that may run: what the statement selects and
+// what names the pack.
+type packExportPlan struct {
+	q  store.PackExportQuery
+	id packExportIdentity
+}
+
+// packExportRefusal is why a request is no export: a status and its text, or
+// with err a failure of the server, text then naming what failed for the log.
+type packExportRefusal struct {
+	status int
+	text   string
+	err    error
+}
+
+// plan holds every check of an export and every decision about what it may
+// hold: the name, the ceiling, who may export the scope, the floors, the
+// kinds of block that stay out. It is the one place they are made, so that
+// another surface than the route (cfg being the request's snapshot of the
+// settings) exports under the same rules.
+func (h *PackExportHandler) plan(ctx context.Context, ar *auth.AuthResult, cfg *config.Config, req packExportRequest) (packExportPlan, *packExportRefusal) {
+	if !packfmt.ValidName(req.Name) {
+		return packExportPlan{}, &packExportRefusal{status: http.StatusBadRequest, text: fmt.Sprintf("name must be lowercase [a-z0-9-], at most %d characters, no hyphen at either end", packfmt.MaxNameLen)}
+	}
+	ceiling := cfg.Pack.ExportCeiling
 	if req.Sensitivity != nil {
 		ceiling = backends.Sensitivity(*req.Sensitivity)
 	}
 	if !backends.ValidSensitivity(ceiling) {
-		packExportRefuse(w, http.StatusBadRequest, "sensitivity must be one of public, internal, personal, credentials")
-		return
+		return packExportPlan{}, &packExportRefusal{status: http.StatusBadRequest, text: "sensitivity must be one of public, internal, personal, credentials"}
 	}
-	tenant, ok := h.exportTenant(w, r, ar, req.Scope)
-	if !ok {
-		return
+	tenant, refusal := h.exportTenant(ctx, ar, req.Scope)
+	if refusal != nil {
+		return packExportPlan{}, refusal
 	}
 	// The floor of every read scope, as a search under a ceiling takes it. It
 	// is resolved under a ceiling of credentials as well: no block lies above
 	// that ceiling, but a block is written at the higher of its own level and
 	// the floor of its scope.
-	floor, err := searchCeilingFloor(ctx, h.cfg, h.pool, cfgSnap, ar.ReadScopes)
+	floor, err := searchCeilingFloor(ctx, h.cfg, h.pool, cfg, ar.ReadScopes)
 	if err != nil {
-		internalError(w, ctx, "pack export: sensitivity ceiling floor", err)
-		return
+		return packExportPlan{}, &packExportRefusal{text: "pack export: sensitivity ceiling floor", err: err}
 	}
 	q := store.PackExportQuery{
 		Scope: req.Scope, Ceiling: store.SearchSensitivityCeiling{Max: ceiling, Floor: floor},
@@ -166,88 +342,30 @@ func (h *PackExportHandler) HandleExport(w http.ResponseWriter, r *http.Request)
 	if !req.IncludeIssues {
 		q.IssueTypes = []string{store.IssueTypeName, store.CommentTypeName}
 	}
-
-	select {
-	case h.slots <- struct{}{}:
-		defer func() { <-h.slots }()
-	default:
-		w.Header().Set("Retry-After", "30")
-		packExportRefuse(w, http.StatusTooManyRequests, fmt.Sprintf("%d exports are running, which is as many as this instance runs at a time; try again when one has ended", cap(h.slots)))
-		return
-	}
-	// One row for the export, written before the answer: it is the trace of
-	// the export and what it spends of the read budget.
-	meta, _ := json.Marshal(map[string]any{"pack_export": map[string]any{
-		"name": req.Name, "scope": req.Scope, "ceiling": ceiling, "dry_run": req.DryRun,
-		"include_derived": req.IncludeDerived, "include_issues": req.IncludeIssues, "links_outward": req.LinksOutward,
-	}})
-	if err := store.BookPackExport(ctx, h.pool, ar.ApiKeyID, meta); err != nil {
-		if reject := requestKeyGoneReject(err); reject != nil {
-			writeJSONReject(w, reject)
-			return
-		}
-		internalError(w, ctx, "pack export: book the export", err)
-		return
-	}
-
-	// From here on the answer is the stream: a failure is its error line.
-	w.Header().Set("Content-Type", packexport.ContentType)
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(http.StatusOK)
-	rc := http.NewResponseController(w)
-	var end packexport.End
-	emit := func(line packexport.Line) error {
-		_ = rc.SetWriteDeadline(time.Now().Add(packExportWriteWindow))
-		if err := packexport.Encode(w, line); err != nil {
-			return err
-		}
-		switch line.Kind {
-		case packexport.KindHead:
-			// The status and the head reach the client before the first
-			// statement over the blocks runs, not when a buffer is full.
-			return rc.Flush()
-		case packexport.KindEnd:
-			end = *line.End
-		}
-		return nil
-	}
-	err = ExportPack(ctx, h.pool, q, packExportIdentity{Name: req.Name, Tenant: tenant, DryRun: req.DryRun, LinksOutward: req.LinksOutward}, emit)
-	if err != nil {
-		logRequestError(ctx, "pack export: failed", "error", err, "request_id", RequestIDFromContext(ctx))
-		_ = emit(packexport.Line{Kind: packexport.KindError, Error: "the export failed on the server; its log has the cause"})
-	} else {
-		slog.InfoContext(ctx, "pack export: answered", "api_key_id", ar.ApiKeyID, "scope", req.Scope, "name", req.Name,
-			"ceiling", string(ceiling), "dry_run", req.DryRun, "blocks", end.Blocks, "links", end.Links, "left_out", end.LeftOut,
-			"request_id", RequestIDFromContext(ctx))
-	}
-	_ = rc.Flush()
+	return packExportPlan{q: q, id: packExportIdentity{Name: req.Name, Tenant: tenant, DryRun: req.DryRun, LinksOutward: req.LinksOutward}}, nil
 }
 
 // exportTenant answers the tenant that owns scope when ar may export it: the
 // key reads the scope, and it is an admin of that tenant. A scope no tenant
-// owns is the server admin's. ok is false after a refusal was written.
-func (h *PackExportHandler) exportTenant(w http.ResponseWriter, r *http.Request, ar *auth.AuthResult, scope string) (tenant string, ok bool) {
+// owns is the server admin's.
+func (h *PackExportHandler) exportTenant(ctx context.Context, ar *auth.AuthResult, scope string) (tenant string, refusal *packExportRefusal) {
 	if scope == "" {
-		packExportRefuse(w, http.StatusBadRequest, "scope is required: a pack is taken from one scope")
-		return "", false
+		return "", &packExportRefusal{status: http.StatusBadRequest, text: "scope is required: a pack is taken from one scope"}
 	}
 	// One answer for a scope the key does not read and for one that does not
 	// exist: the route does not say which scopes there are.
-	const refused = "this key does not export that scope: it takes a key that reads the scope and is an admin of the tenant that owns it"
+	refused := &packExportRefusal{status: http.StatusForbidden, text: "this key does not export that scope: it takes a key that reads the scope and is an admin of the tenant that owns it"}
 	if !slices.Contains(ar.ReadScopes, scope) {
-		packExportRefuse(w, http.StatusForbidden, refused)
-		return "", false
+		return "", refused
 	}
-	tenant, _, owned, err := store.TenantOfScope(r.Context(), h.pool, scope)
+	tenant, _, owned, err := store.TenantOfScope(ctx, h.pool, scope)
 	if err != nil {
-		internalError(w, r.Context(), "pack export: tenant of the scope", err)
-		return "", false
+		return "", &packExportRefusal{text: "pack export: tenant of the scope", err: err}
 	}
 	if owned && !ar.IsTenantAdminOf(tenant) || !owned && !ar.IsServerAdmin() {
-		packExportRefuse(w, http.StatusForbidden, refused)
-		return "", false
+		return "", refused
 	}
-	return tenant, true
+	return tenant, nil
 }
 
 // packExportIdentity is what names a pack beside its selection.

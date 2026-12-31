@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -511,62 +512,138 @@ func TestPackExportRefusals_Integration(t *testing.T) {
 }
 
 // An export holds a connection of the pool until its client has read it, so
-// only so many run at a time; the next is answered 429. Each one books a row
-// that the read budget counts.
+// only so many run at a time, and of those a tenant holds its share; the next
+// is answered 429 and told when to come back. Each one books a row that the
+// read budget counts and that names who exported.
 func TestPackExportBoundAndBooking_Integration(t *testing.T) {
 	f := newPackFixture(t)
 	cfg := &config.Config{Pack: config.PackConfig{ExportCeiling: backends.SensPublic}, Query: config.QueryConfig{RateLimitRead: 2}}
 	h := NewPackExportHandler(f.pool, staticConfigStore{cfg: cfg}, blocktype.NewRegistry())
-	if want := max(1, int(f.pool.Config().MaxConns)/4); cap(h.slots) != want {
-		t.Fatalf("%d exports at a time, want a quarter of the pool's %d connections", cap(h.slots), f.pool.Config().MaxConns)
+	if want := max(1, int(f.pool.Config().MaxConns)/4); h.places.total != want {
+		t.Fatalf("%d exports at a time, want a quarter of the pool's %d connections", h.places.total, f.pool.Config().MaxConns)
 	}
-	call := func() (int, string) {
+	call := func(ar *auth.AuthResult) *httptest.ResponseRecorder {
 		raw, _ := json.Marshal(map[string]any{"name": "runbooks", "scope": packScope, "sensitivity": "internal", "dry_run": true})
 		req := httptest.NewRequest(http.MethodPost, "/api/pack/export", bytes.NewReader(raw))
-		req = req.WithContext(context.WithValue(req.Context(), authResultKey, packAdmin()))
+		req = req.WithContext(context.WithValue(req.Context(), authResultKey, ar))
 		rec := httptest.NewRecorder()
 		h.HandleExport(rec, req)
-		return rec.Code, rec.Body.String()
+		return rec
 	}
 	booked := func() (n int) {
 		t.Helper()
-		if err := f.pool.QueryRow(context.Background(), `SELECT count(*) FROM context_access_log
-			WHERE api_key_id = $1::uuid AND action = 'query' AND block_id IS NULL
-			  AND metadata->'pack_export'->>'scope' = $2 AND metadata->'pack_export'->>'ceiling' = 'internal'`, packAdminKey, packScope).Scan(&n); err != nil {
+		// The row carries the principal of the key, as every row of the log
+		// does that a reader attributes to a person.
+		if err := f.pool.QueryRow(context.Background(), `SELECT count(*) FROM context_access_log l
+			WHERE l.api_key_id = $1::uuid AND l.action = 'query' AND l.block_id IS NULL
+			  AND l.metadata->'pack_export'->>'scope' = $2 AND l.metadata->'pack_export'->>'ceiling' = 'internal'
+			  AND l.principal_id = (SELECT k.principal_id FROM context_api_keys k WHERE k.id = $1::uuid)`, packAdminKey, packScope).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		return n
 	}
+	tenant, _, _, err := store.TenantOfScope(context.Background(), f.pool, packScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := func(what, wantText string, held []func()) {
+		t.Helper()
+		rec := call(packAdmin())
+		if rec.Code != http.StatusTooManyRequests || strings.Contains(rec.Body.String(), `"kind"`) || !strings.Contains(rec.Body.String(), wantText) {
+			t.Fatalf("%s: %d %s", what, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Retry-After"); got != "30" {
+			t.Errorf("%s: Retry-After %q, want 30", what, got)
+		}
+		if n := booked(); n != 0 {
+			t.Fatalf("%s: a refused export booked %d rows", what, n)
+		}
+		for _, release := range held {
+			release()
+		}
+	}
 
-	// Every place taken: the export is refused and books nothing.
-	for range cap(h.slots) {
-		h.slots <- struct{}{}
+	// Every place taken, by tenants other than the scope's: refused, and
+	// nothing booked.
+	var held []func()
+	for i := range h.places.total {
+		release, _ := h.places.take(fmt.Sprintf("other-%d", i))
+		if release == nil {
+			t.Fatalf("place %d of %d not given", i+1, h.places.total)
+		}
+		held = append(held, release)
 	}
-	if code, body := call(); code != http.StatusTooManyRequests || strings.Contains(body, `"kind"`) {
-		t.Fatalf("with every place taken: %d %s", code, body)
-	}
-	if n := booked(); n != 0 {
-		t.Fatalf("a refused export booked %d rows", n)
-	}
-	for range cap(h.slots) {
-		<-h.slots
+	refused("with every place taken", "as many as this instance runs", held)
+
+	// The tenant's share taken by its own exports, places left: refused as
+	// well, and told that it is the tenant's share.
+	if h.places.share < h.places.total {
+		held = nil
+		for range h.places.share {
+			release, _ := h.places.take(tenant)
+			held = append(held, release)
+		}
+		refused("with the tenant's share taken", "exports of this tenant", held)
 	}
 
 	// Two exports are the key's read budget of two; the third is refused, and
 	// every place is free again.
 	for i := range 2 {
-		if code, body := call(); code != http.StatusOK {
-			t.Fatalf("export %d: %d %s", i+1, code, body)
+		if rec := call(packAdmin()); rec.Code != http.StatusOK {
+			t.Fatalf("export %d: %d %s", i+1, rec.Code, rec.Body.String())
 		}
 	}
 	if n := booked(); n != 2 {
-		t.Errorf("two exports booked %d rows", n)
+		t.Errorf("two exports booked %d rows with the key's principal", n)
 	}
-	if code, body := call(); code != http.StatusTooManyRequests {
-		t.Errorf("past the read budget: %d %s", code, body)
+	if rec := call(packAdmin()); rec.Code != http.StatusTooManyRequests {
+		t.Errorf("past the read budget: %d %s", rec.Code, rec.Body.String())
 	}
-	if len(h.slots) != 0 {
-		t.Errorf("%d places still taken after the exports ended", len(h.slots))
+	if h.places.taken != 0 || len(h.places.by) != 0 {
+		t.Errorf("%d places still taken after the exports ended (%v)", h.places.taken, h.places.by)
+	}
+
+	// A key deleted since it authenticated: the booking finds no key, the
+	// answer is the 401 of any such request, and no line of an export.
+	gone := packAdmin()
+	gone.ApiKeyID = "0198c0de-0000-7000-8000-0000000000ff"
+	if rec := call(gone); rec.Code != http.StatusUnauthorized || strings.Contains(rec.Body.String(), `"kind"`) {
+		t.Errorf("a key deleted meanwhile: %d %s", rec.Code, rec.Body.String())
+	}
+	if h.places.taken != 0 {
+		t.Errorf("%d places still taken after the refused key", h.places.taken)
+	}
+}
+
+// flushRecorder records what had been written at each flush.
+type flushRecorder struct {
+	*httptest.ResponseRecorder
+	atFlush []string
+}
+
+func (r *flushRecorder) Flush() { r.atFlush = append(r.atFlush, r.Body.String()) }
+
+func (r *flushRecorder) SetWriteDeadline(time.Time) error { return nil }
+
+// The head line reaches the client before the blocks are read: the first
+// flush carries the head and nothing else.
+func TestPackExportFlushesItsHead_Integration(t *testing.T) {
+	f := newPackFixture(t)
+	h := NewPackExportHandler(f.pool, staticConfigStore{cfg: &config.Config{Pack: config.PackConfig{ExportCeiling: backends.SensPublic}}}, blocktype.NewRegistry())
+	raw, _ := json.Marshal(map[string]any{"name": "runbooks", "scope": packScope})
+	req := httptest.NewRequest(http.MethodPost, "/api/pack/export", bytes.NewReader(raw))
+	req = req.WithContext(context.WithValue(req.Context(), authResultKey, packAdmin()))
+	rec := &flushRecorder{ResponseRecorder: httptest.NewRecorder()}
+	h.HandleExport(rec, req)
+	if rec.Code != http.StatusOK || len(rec.atFlush) < 2 {
+		t.Fatalf("status %d, %d flushes: want the head's and the end's", rec.Code, len(rec.atFlush))
+	}
+	first := rec.atFlush[0]
+	if strings.Count(first, "\n") != 1 || !strings.Contains(first, `"kind":"head"`) {
+		t.Errorf("at the first flush the answer held %q, want the head line alone", first)
+	}
+	if last := rec.atFlush[len(rec.atFlush)-1]; last != rec.Body.String() || !strings.Contains(last, `"kind":"end"`) {
+		t.Errorf("the last flush did not carry the whole answer")
 	}
 }
 
