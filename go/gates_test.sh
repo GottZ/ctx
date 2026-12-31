@@ -345,6 +345,30 @@ same "ci.yml of this tree sets both, the nightly limit no shorter" "$([ -n "$pus
 # shellcheck disable=SC2016 # the text of ci.yml, not an expansion
 same "ci.yml of this tree passes them to go test" "$(grep -c -e 'PKG_TIMEOUT="$PKG_TIMEOUT_PUSH"$' -e 'PKG_TIMEOUT="$PKG_TIMEOUT_NIGHTLY"$' "$REPO/.github/workflows/ci.yml")" 2
 
+echo "== the web step installs the packages itself (fake bun: a run finds only what an install put there)"
+mkdir -p "$T/webbin" "$T/webgo/web"
+cat > "$T/webbin/bun" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE_BUN_CALLS"
+case "$1" in
+  install) mkdir -p node_modules; [ -z "${FAKE_BUN_OFFLINE:-}" ] || exit 1; touch node_modules/installed ;;
+  run) [ -e node_modules/installed ] || exit 127 ;;
+esac
+EOF
+chmod +x "$T/webbin/bun"
+web() { # step_web on the fake tree: its rc, then the calls bun got
+  : > "$T/web.calls"
+  GO_DIR="$T/webgo" PATH="$T/webbin:$PATH" FAKE_BUN_CALLS="$T/web.calls" step_web >/dev/null 2>&1
+  echo "rc=$? $(tr '\n' ',' < "$T/web.calls")"
+}
+all="install --frozen-lockfile,run check,run test,"
+same "no node_modules: installed from the lockfile, then check and test" "$(web)" "rc=0 $all"
+rm -rf "$T/webgo/web/node_modules"
+same "an install that fails is red, nothing runs after it" "$(FAKE_BUN_OFFLINE=1 web)" "rc=1 install --frozen-lockfile,"
+same "the empty node_modules it leaves does not count as installed" "$(web)" "rc=0 $all"
+out=$(GO_DIR="$T/webgo" PATH="$T/none" step_web 2>&1); r=$?
+same "no bun: red, and said" "$r $out" "1 bun not on PATH"
+
 echo
 echo "gates_test: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
