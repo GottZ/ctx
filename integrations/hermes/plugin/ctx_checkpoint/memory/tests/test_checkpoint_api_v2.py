@@ -7,7 +7,7 @@ import logging
 import threading
 
 import pytest
-from agent.memory_manager import MemoryManager, _accepts_require_checkpoint
+from agent.memory_manager import MemoryManager
 from agent.memory_provider import PRE_COMPRESS_CHECKPOINT_API_VERSION
 from conftest import FakeClient, join_writes
 
@@ -20,6 +20,11 @@ from ctx_plugin.checkpoint import (
 from ctx_plugin.client import CtxApiError
 from ctx_plugin.config import load_ctx_config
 from ctx_plugin.provider import CtxMemoryProvider
+
+try:
+    from agent.memory_manager.manager import _accepts_require_checkpoint
+except ImportError:  # a Hermes whose memory manager is one module; one that has it nowhere fails here
+    from agent.memory_manager import _accepts_require_checkpoint
 
 EVIDENCE_FACT = "Der Reverse-Proxy auf HOST-WWW terminiert TLS fuer alle oeffentlichen Dienste mit Traefik v3."
 RAW_ONLY_FACT = "Tool-Ausgabe: der Container nginx-legacy lief mit Image-Version 1.2.3 und Port 8443 offen."
