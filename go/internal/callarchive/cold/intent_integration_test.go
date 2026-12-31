@@ -503,6 +503,33 @@ func TestAPlaceGivesWayToAnotherPath(t *testing.T) {
 	}
 }
 
+// TestAPlaceWithAFileStays: a day was packed into the folder below a disk that was not
+// mounted. Neither the disk nor another path takes the place then, and the refusal says where
+// the files are.
+func TestAPlaceWithAFileStays(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	f.seed(t, 4)
+	table, disk := f.table(t), f.aDisk(t)
+	if err := f.start(t, f.dir); err != nil {
+		t.Fatal(err)
+	}
+	must(Pack(ctx, f.options(testHooks{top: f.top}), packDay))
+	stores := f.places(t)
+	swap(t, f.dir, disk)
+	open := func(dir string) error {
+		o := f.options(testHooks{top: f.top})
+		o.Dir, o.first = dir, true
+		_, _, err := openPlace(ctx, o)
+		return err
+	}
+	refused(t, "the disk", open(f.dir), "Is the disk mounted? Nothing was written", whereFiles)
+	refused(t, "another path", open(subdir(t, disk, "other")), "Is the disk mounted? Nothing was written", "The archive's files are there: have it back")
+	if names := f.names(t); len(names) != 0 || !slices.Equal(f.places(t), stores) || f.table(t) != table {
+		t.Errorf("on the disk: %q, the places %q", names, f.places(t))
+	}
+}
+
 // TestNoOtherDatabasesDirectoryIsTaken: a place that gives way does so to a directory of
 // this database, or to one that is nobody's.
 func TestNoOtherDatabasesDirectoryIsTaken(t *testing.T) {

@@ -373,7 +373,15 @@ func TestTheStartEntersTheDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	mount()
-	if _, err := o.Tidy(ctx); err != nil || entry("place") != first {
+	// The place has another path, so it gives way, but at a start alone.
+	if _, err := pool.Exec(ctx, `UPDATE context_call_archive_stores SET place = place || '-before'`); err != nil {
+		t.Fatal(err)
+	}
+	var before string
+	if _, err := o.Tidy(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT id::text FROM context_call_archive_stores WHERE retired_at IS NULL`).Scan(&before); err != nil || before != first {
 		t.Fatalf("a run in the middle changes the place (%v)", err)
 	}
 	if _, err := server().Tidy(ctx); err != nil || entry("place") == first {
