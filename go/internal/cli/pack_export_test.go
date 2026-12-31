@@ -205,6 +205,8 @@ func TestPackExportCommandUsage(t *testing.T) {
 		"a title of two lines":    {"--name", "demo", "--scope", "main", "--out", "x", "--title", "a\nb"},
 		"a description with bidi": {"--name", "demo", "--scope", "main", "--out", "x", "--description", "a\u202eb"},
 		"no license":              {"--name", "demo", "--scope", "main", "--out", "x", "--license", ""},
+		"a blank license":         {"--name", "demo", "--scope", "main", "--out", "x", "--license", " \t"},
+		"a blank title":           {"--name", "demo", "--scope", "main", "--out", "x", "--title", " "},
 	} {
 		t.Run(strings.ReplaceAll(name, " ", "_"), func(t *testing.T) {
 			s := &packExportServer{lines: packExportLines(false)}

@@ -104,7 +104,11 @@ func packExportUsage(f *packExportFlags) error {
 		return exitErr(1, "pack export: --out is required (or --dry-run)")
 	case f.version < 1 || f.version > packfmt.MaxVersion:
 		return exitErr(1, "pack export: --version %d: want 1 to %d", f.version, packfmt.MaxVersion)
-	case f.license == "":
+	// The verifier wants text in both; without this check a whole export
+	// would be received before it says so.
+	case strings.TrimSpace(f.title) == "":
+		return exitErr(1, "pack export: --title is blank")
+	case strings.TrimSpace(f.license) == "":
 		return exitErr(1, "pack export: --license is empty")
 	}
 	for flag, text := range map[string]string{"--title": f.title, "--description": f.description, "--license": f.license} {
