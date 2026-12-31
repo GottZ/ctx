@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -19,9 +20,11 @@ import (
 // record, directory). A directory that is not mounted, or that an instance is not given any
 // more, changes nothing about that: only RetireArchiveStore does.
 
-// RetireCommand takes the place out of the catalog.
+// RetireCommand takes the place out of the catalog. The JSON stands between single quotes
+// of the shell, so one in the place is written as JSON can say it without.
 func RetireCommand(place string) string {
-	return fmt.Sprintf(`ctx manage call-archive-store-retire '' '{"place":%q}'`, place)
+	name, _ := json.Marshal(place) // fails for no string
+	return `ctx manage call-archive-store-retire '' '{"place":` + strings.ReplaceAll(string(name), "'", `\u0027`) + `}'`
 }
 
 // ArchiveStoreFile is a file that keeps its place from being retired.
