@@ -185,9 +185,10 @@ func (w *Worker) Apply(ctx context.Context, q ApplyRequest) (*Applied, error) {
 }
 
 // Tidy clears what stopped runs left, as Pack packs: the file of one is read whole
-// before it goes. Without anything left, which is nearly always, it starts nothing.
+// before it goes. Without anything left, which is nearly always, it starts nothing, once
+// the catalog knows a place for files.
 func (w *Worker) Tidy(ctx context.Context, pool *pgxpool.Pool) (map[string]callarchive.KeptFile, error) {
-	left, err := stoppedAttempts(ctx, pool)
+	left, err := toTidy(ctx, pool)
 	if err != nil {
 		return nil, err
 	}

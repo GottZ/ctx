@@ -39,6 +39,13 @@ func IsCosineScale(key string) bool {
 	return ok && e.Scale == ScaleCosine
 }
 
+// EnvSets reports whether the environment has a value for key, for whoever has to
+// know before the configuration is read. An empty one is none, as everywhere.
+func EnvSets(key string) bool {
+	e, ok := entryByKey()[key]
+	return ok && e.EnvVar != "-" && strings.TrimSpace(os.Getenv(e.EnvVar)) != ""
+}
+
 // CosineEnvOverrides returns, in registry order, the environment variables
 // that set a cosine-scale key to a value other than its default: such a
 // value is bound to no model and would apply to whichever serves. A value the

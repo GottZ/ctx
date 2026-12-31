@@ -67,7 +67,7 @@ func (r *Recorder) janitorOnce(ctx context.Context) {
 				r.jmu.Unlock()
 			}
 			if err != nil && !errors.Is(err, ErrSilent) { // that has been said when it fell silent
-				slog.Warn("call archive: what a stopped packing run left is still there, the next run tries again", "error", err)
+				slog.Warn("call archive: its directory could not be looked after, so what a stopped packing run left, if anything, is still there; the next run tries again", "error", err)
 			}
 		}
 		err = r.Janitor(ctx)
@@ -142,7 +142,8 @@ const presentSQL = `SELECT to_regclass('context_call_archive') IS NOT NULL, to_r
 // budget at the admission — drop the oldest chunk while the archive holds
 // more than archive.max_bytes (never the newest chunk); count the strata
 // whose last row went with a dropped chunk. How a day is dropped follows from
-// what the archive has of it in a file (dropDay).
+// what the archive has of it in a file, and from whether it has a directory for
+// files at all (dropDay).
 //
 // A chunk is a day of every tenant's rows, so an eviction is decided on what
 // the table holds and on nothing else: the running sum counts a row twice
@@ -166,7 +167,7 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 	if !present {
 		return nil
 	}
-	if err := r.findOwed(ctx, pool, catalog); err != nil {
+	if err := r.lookAround(ctx, pool, catalog); err != nil {
 		return err
 	}
 	held := false                  // something holds the archive: no more drops in this run
@@ -201,14 +202,14 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 		if !over(stored) {
 			break
 		}
-		days, err := archiveDays(ctx, pool, catalog)
+		days, err := r.archiveDays(ctx, pool, catalog)
 		if err != nil {
 			return err
 		}
 		// The oldest day but the newest, and none whose rows came after its file:
 		// they are few, in no file, and nothing packs them yet. A packed day that
-		// has to stay ends the run, and one that is owed a file: the next one in turn
-		// may be in no file.
+		// has to stay ends the run, and so does one that is owed a file, or that no file
+		// has where there is a directory: the next one in turn may be in no file.
 		i := slices.IndexFunc(days, func(d archiveDay) bool { return d.file != fileLate })
 		if i < 0 || i >= len(days)-1 {
 			i = len(days) - 1
@@ -219,7 +220,7 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 		if i == len(days)-1 {
 			break
 		}
-		lost, err := strataBefore(ctx, pool, days[i].end)
+		lost, err := strataOf(ctx, pool, days[i:i+1])
 		if err != nil {
 			return err
 		}
@@ -243,6 +244,15 @@ func (r *Recorder) Janitor(ctx context.Context) error {
 	}
 	r.jmu.Unlock()
 	return nil
+}
+
+// lookAround reads what the days of a run are held against: whether the archive has a
+// directory for its files (r.dir), and the days that are owed one.
+func (r *Recorder) lookAround(ctx context.Context, pool *pgxpool.Pool, catalog bool) (err error) {
+	if r.dir, err = r.directory(ctx, pool, catalog); err != nil {
+		return fmt.Errorf("call archive: janitor: %w", err)
+	}
+	return r.findOwed(ctx, pool, catalog)
 }
 
 // findOwed reads the days that were to be packed and have no file (r.owed). Each is
