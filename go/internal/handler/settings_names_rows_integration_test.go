@@ -15,13 +15,17 @@ import (
 	"github.com/GottZ/ctx/internal/store"
 )
 
+// snConfirm is a value a PUT sends with the confirm of a lowering.
+type snConfirm string
+
 // snDo sends a settings request as who that has to answer want, and decodes
 // the answer without what differs from run to run.
 func snDo(t *testing.T, f *tfrFixture, who *auth.AuthResult, method, path string, value any, want int) map[string]any {
 	t.Helper()
 	body := ""
 	if value != nil {
-		b, _ := json.Marshal(map[string]any{"value": value})
+		_, confirm := value.(snConfirm)
+		b, _ := json.Marshal(map[string]any{"value": value, "confirm_sensitivity_downgrade": confirm})
 		body = string(b)
 	}
 	rec := f.api.as(who).do(t, method, "/api/settings"+path, body)
@@ -111,10 +115,18 @@ func TestSettingsFloorIsNoOracle(t *testing.T) {
 			}
 		}
 
-		ask(owner, http.MethodPut, key+"?scope="+tfrHome, `{"`+tfrOther+`":"internal"}`)
-		ask(owner, http.MethodDelete, key+"?scope="+tfrHome, nil)
+		// Nor whether a write needs the confirm, nor what the refusal says.
+		for _, value := range []any{nil, `{"` + tfrFirst + `":"personal","` + tfrHome + `":"personal"}`, `{"` + snFree + `":"internal","` + tfrOther + `":"public","` + tfrHome + `":"personal"}`} {
+			method := http.MethodPut
+			if value == nil {
+				method = http.MethodDelete
+			}
+			answers = append(answers, snDo(t, f, first, method, key, value, http.StatusUnprocessableEntity))
+		}
+		ask(owner, http.MethodPut, key+"?scope="+tfrHome, snConfirm(`{"`+tfrOther+`":"internal"}`))
+		ask(owner, http.MethodDelete, key+"?scope="+tfrHome+"&"+twConfirmed, nil)
 		all()
-		ask(first, http.MethodDelete, key, nil)
+		ask(first, http.MethodDelete, key+"?"+twConfirmed, nil)
 		all()
 		// A row that names nothing but a scope of others: in_effect is about
 		// that level alone.
