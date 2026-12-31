@@ -232,6 +232,49 @@ func TestADirectoryIsWantedWhileADayGoes(t *testing.T) {
 	}
 }
 
+// TestADayWaitsForADirectoryThatIsBeingEntered: the entry of a directory is written and not
+// committed when a janitor without one comes to the last look before a day goes. It waits
+// for that entry, and the day stays.
+func TestADayWaitsForADirectoryThatIsBeingEntered(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	f.seed(t, 4)
+	f.alone(t)
+	table := f.table(t)
+	if err := store.IntendArchiveStore(ctx, f.pool, "/nowhere"); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(t, `UPDATE context_call_archive_stores SET retired_at = now()`)
+	tx := must(f.pool.Begin(ctx))
+	defer func() { _ = tx.Rollback(ctx) }()
+	must(tx.Exec(ctx, `UPDATE context_call_archive_stores SET retired_at = NULL`))
+	done := make(chan record.Stats, 1)
+	go func() { done <- f.janitor(t, false, due(t)["by age"]) }()
+	until(t, "the janitor waits for the entry, or is done", func() bool {
+		return len(done) > 0 || len(f.ids(t, `SELECT pid::text FROM pg_locks WHERE NOT granted AND relation = 'context_call_archive_stores'::regclass`)) > 0
+	})
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if s := <-done; s.DaysKept != 1 || f.table(t) != table {
+		t.Errorf("%+v", s)
+	}
+}
+
+// TestTheEntryWaitsNoLongerThanADrop: ctxd enters its directory before it serves, so a lock
+// that somebody holds on the places does not hold up the start for good.
+func TestTheEntryWaitsNoLongerThanADrop(t *testing.T) {
+	ctx, stop := context.WithTimeout(context.Background(), 4*record.LockWait)
+	defer stop()
+	f := newPackFixture(t)
+	tx := must(f.pool.Begin(ctx))
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	must(tx.Exec(ctx, `LOCK TABLE context_call_archive_stores IN ROW EXCLUSIVE MODE`))
+	if err := store.IntendArchiveStore(ctx, f.pool, "/nowhere"); !record.Waited(err) {
+		t.Errorf("behind somebody who holds the places: %v", err)
+	}
+}
+
 // TestADirectoryIsWantedWhileThePlaceIsRetired: the place is being retired when a ctxd is
 // started with a directory. That one waits for it, and the days have it to stay for.
 func TestADirectoryIsWantedWhileThePlaceIsRetired(t *testing.T) {
@@ -512,6 +555,15 @@ func TestAPlaceGivesWayToNoneBesideAnotherCtxd(t *testing.T) {
 		until(t, "its session is gone", func() bool {
 			return len(f.ids(t, `SELECT pid::text FROM pg_stat_activity WHERE datname = current_database() AND application_name = $1 AND $1 <> ''`, name)) == 0
 		})
+	}
+	// One of a release that does not name its sessions: its listener waits.
+	older := must(pgx.ConnectConfig(ctx, f.pool.Config().ConnConfig.Copy()))
+	must(older.Exec(ctx, `listen "ctx_events"`))
+	if got, err := w.first(ctx, f.pool); err != nil || got {
+		t.Errorf("beside a ctxd without a name: %v, %v", got, err)
+	}
+	if err := older.Close(ctx); err != nil {
+		t.Fatal(err)
 	}
 	w.opened.Store(true)
 	if got, err := w.first(ctx, f.pool); err != nil || got {
