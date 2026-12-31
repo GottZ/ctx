@@ -1,7 +1,8 @@
 # What test-parts.sh cuts the shards by: shard, test, seconds. Written by
 # `test-parts.sh record` (docs/development.md, "A package in parts"), which keeps
 # these lines. A test without a row counts as much as the row `*` of its shard,
-# the average of the tests that have none.
+# the average of the tests that have none. The row `Slowest` is how many times
+# these seconds the slowest runner took, and a new record never lowers it.
 events * 0.152
 events TestArchivePipelineDistillNamesEveryBlockItsInputsHold 4.2
 events TestArchivePipelineEmbedBackfill 4.4
@@ -72,6 +73,7 @@ events TestW053ZeroRowStatementSilent 1.6
 events TestW9BatchDeleteCoalesced 1.7
 events TestW9TwoTenantAbsence 1.2
 events TestWaitJoinsTheArmsOfRun 2.1
+events Slowest 1.05
 guard * 0.582
 guard TestConcurrentGuardRuns_FreeRunning 7.0
 guard TestConcurrentGuardRuns_FreeRunningAcrossTypes 7.4
@@ -90,6 +92,7 @@ guard TestIJRecallFilteredANN 130.8
 guard TestPendingStatsCostFollowsTheWaitingBlocks 25.3
 guard TestPrepareChecksWindowReachesTheFunction 9.4
 guard TestT7ExplainGuardPendingIndex 85.0
+guard Slowest 1.36
 handler * 0.086
 handler TestADeletionSaysWhatItsTimeLeft 1.0
 handler TestAWebhookSecretWriteAndATenantDeleteEndWithoutADeadlock 1.1
@@ -309,6 +312,7 @@ handler TestWriteOutcomeFatalAfterTheCommitRecord 3.2
 handler TestWriteOutcomeLockTimeout 16.6
 handler TestWriteOutcomeTimeout 16.6
 handler TestWriterAnswersNonClientContextErrorsOnTheWire 0.8
+handler Slowest 1.20
 oai * 0.043
 oai TestArchiveGatewayForcedRowCarriesTheCallID 4.1
 oai TestArchiveGatewayWiresAreByteEqual 3.9
@@ -386,6 +390,7 @@ oai TestWatcherAliasGoneEndsRequest 0.6
 oai TestWatcherGrantReadDeadlineDB 4.3
 oai TestWatcherNeverWaitsBehindAGrantRead 2.6
 oai TestWatcherTickReadUnderTheDeadline 1.5
+oai Slowest 1.03
 production-events * 0.115
 production-events TestArchivePipelineDistillNamesEveryBlockItsInputsHold 4.0
 production-events TestArmTurnsARecordInTheFuture 5.4
@@ -963,3 +968,4 @@ store TestW6Explain_Integration 20.8
 store TestW7LegacyProbeUsesIndexes 1.8
 store TestWriteBookingCarriesTheBookingTime 1.6
 store TestWriteBudgetCountsTheWindowWhenItCounts 4.2
+store Slowest 1.65
