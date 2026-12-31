@@ -31,7 +31,7 @@ func MeasureWait(t *testing.T, timeout time.Duration, measure func() (took, serv
 		}
 		t.Logf("the clocks disagree on whether the wait lasted %s: %s, %s by the server's clock", timeout, took, server)
 	}
-	t.Fatalf("the clocks disagreed twice on whether the wait lasted %s: the server's clock was stepped while it was measured, or the wait ended just short of it", timeout)
+	t.Fatalf("no verdict on the timeout of %s: in both measurements one clock says that the wait lasted that long and the other that it did not, at last %s and %s by the server's clock. Far apart, they show that the server's clock was stepped meanwhile, which says nothing about the code under test: run the test again. Only milliseconds apart, they show a wait that ended just short of its timeout, which is the code's fault", timeout, took, server)
 	return took, server
 }
 
