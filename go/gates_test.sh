@@ -345,6 +345,69 @@ same "ci.yml of this tree sets both, the nightly limit no shorter" "$([ -n "$pus
 # shellcheck disable=SC2016 # the text of ci.yml, not an expansion
 same "ci.yml of this tree passes them to go test" "$(grep -c -e 'PKG_TIMEOUT="$PKG_TIMEOUT_PUSH"$' -e 'PKG_TIMEOUT="$PKG_TIMEOUT_NIGHTLY"$' "$REPO/.github/workflows/ci.yml")" 2
 
+echo "== the web step installs the packages itself (fake bun: a run finds only what an install put there)"
+mkdir -p "$T/webbin" "$T/webgo/web"
+cat > "$T/webbin/bun" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE_BUN_CALLS"
+case "$1" in
+  install) mkdir -p node_modules; [ -z "${FAKE_BUN_OFFLINE:-}" ] || exit 1; touch node_modules/installed ;;
+  run) [ -e node_modules/installed ] || exit 127 ;;
+esac
+EOF
+chmod +x "$T/webbin/bun"
+web() { # step_web on the fake tree: its rc, then the calls bun got
+  : > "$T/web.calls"
+  GO_DIR="$T/webgo" PATH="$T/webbin:$PATH" FAKE_BUN_CALLS="$T/web.calls" step_web >/dev/null 2>&1
+  echo "rc=$? $(tr '\n' ',' < "$T/web.calls")"
+}
+all="install --frozen-lockfile,run check,run test,"
+same "no node_modules: installed from the lockfile, then check and test" "$(web)" "rc=0 $all"
+rm -rf "$T/webgo/web/node_modules"
+same "an install that fails is red, nothing runs after it" "$(FAKE_BUN_OFFLINE=1 web)" "rc=1 install --frozen-lockfile,"
+same "the empty node_modules it leaves does not count as installed" "$(web)" "rc=0 $all"
+out=$(GO_DIR="$T/webgo" PATH="$T/none" step_web 2>&1); r=$?
+same "no bun: red, and said" "$r $out" "1 bun not on PATH"
+
+echo "== a tool that is missing: the step is red and names it, and nothing is selected without the tools of the selection"
+mkdir -p "$T/tools" "$T/fakes" "$T/fakerepo" "$T/fakego"
+for t in bash $SELECT_TOOLS; do ln -s "$(command -v "$t")" "$T/tools/$t"; done # no deadcode, uv, shellcheck, seq
+printf '#!/usr/bin/env bash\necho "deadcode.sh ran $*"\n' > "$T/fakerepo/deadcode.sh"
+for t in deadcode uv shellcheck; do printf '#!/usr/bin/env bash\n' > "$T/fakes/$t"; chmod +x "$T/fakes/$t"; done
+for m in "" testonly; do
+  out=$(CI="" PATH="$T/tools" step_deadcode $m 2>&1); r=$?
+  same "deadcode.sh ${m:-with-tests} without deadcode: red" "$r $(tail -1 <<<"$out")" "1 deadcode not on PATH"
+  expect "deadcode.sh ${m:-with-tests} without deadcode: how to install it" "$out" "go install golang.org/x/tools/cmd/deadcode@"
+  out=$(REPO="$T/fakerepo" PATH="$T/fakes:$T/tools" step_deadcode $m 2>&1); r=$?
+  same "deadcode.sh ${m:-with-tests} with deadcode: its own result" "$r $out" "0 deadcode.sh ran $m"
+done
+printf 'exit 1\n' > "$T/fakerepo/deadcode.sh"
+REPO="$T/fakerepo" PATH="$T/fakes:$T/tools" step_deadcode; same "a red deadcode.sh stays red" "$?" 1
+export FAKE_TRACE="$T/python.trace" FAKE_SLEEP=0; : > "$FAKE_TRACE"
+out=$(PATH="$T/tools" step_python -run '^TestConformancePython' 2>&1); r=$?
+same "the Python half without uv: red, no go test" "$r $out $(wc -l < "$FAKE_TRACE" | tr -d ' ')" "1 uv not on PATH 0"
+PATH="$T/fakes:$PATH" step_python -run '^TestConformancePython' >/dev/null 2>&1; r=$?
+same "the Python half with uv: its go test" "$r $(grep -o 'ARGV=.*' "$FAKE_TRACE")" "0 ARGV=test -tags=pyconformance -count=1 -v -run ^TestConformancePython ./internal/oai/"
+echo 'echo "self-test ran"' | tee "$T/fakego/gates.sh" > "$T/fakego/gates_test.sh" # not this file: it would start itself
+out=$(GO_DIR="$T/fakego" PATH="$T/tools" step_self 2>&1); r=$?
+same "the self-check without shellcheck: red, no self-test" "$r $out" "1 shellcheck not on PATH"
+out=$(GO_DIR="$T/fakego" PATH="$T/fakes:$T/tools" step_self 2>&1); r=$?
+same "the self-check with shellcheck: the self-test's result" "$r $out" "0 self-test ran"
+RUN_DIR="$T/streamheap"; mkdir -p "$RUN_DIR/bin" "$T/fakego/internal/oai"
+printf '#!/usr/bin/env bash\necho "--- PASS: TestStream"\n' > "$RUN_DIR/bin/oai.test"; chmod +x "$RUN_DIR/bin/oai.test"
+build_bin() { :; } # the test binary above is already there
+out=$(GO_DIR="$T/fakego" PATH="$T/tools" step_streamheap final 2>&1); r=$?
+same "the stream heap gates without seq: red, no run" "$r $out" "1 seq not on PATH"
+out=$(GO_DIR="$T/fakego" step_streamheap final 2>&1); r=$?
+same "the stream heap gates with seq: three runs in the long form" "$r $(grep -c '^stream heap run [123]: rc=0 pass=1 ' <<<"$out")" "0 3"
+out=$(PATH="$T/tools" select_tools 2>&1); r=$?
+same "every tool of the selection is there: silent" "$r $out" "0 "
+for t in awk cat mv sort xargs; do
+  rm "$T/tools/$t"; out=$(PATH="$T/tools" bash "$GATES" quick 2>&1); r=$?
+  same "no $t: usage error 64 before anything is selected" "$r $out" "64 gates: not on PATH: $t"
+  ln -s "$(command -v "$t")" "$T/tools/$t"
+done
+
 echo
 echo "gates_test: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

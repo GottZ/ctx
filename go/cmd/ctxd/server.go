@@ -157,6 +157,7 @@ func buildRouter(ctx context.Context, pool *pgxpool.Pool, cfgStore *config.Store
 	storeH := handler.NewStoreHandler(pool, cfgStore, blocktypeReg)
 	searchH := handler.NewSearchHandler(pool, cfgStore, blocktypeReg)
 	recentH := handler.NewRecentHandler(pool, cfgStore, blocktypeReg)
+	packExportH := handler.NewPackExportHandler(pool, cfgStore, blocktypeReg)
 	graphH := handler.NewGraphHandler(pool, cfgStore, blocktypeReg)
 	// W05.5: the ego cache arm reads the snapshot through the scheduler's state
 	// gate (Fresh only, design/05 §4.6). Wiring it does NOT switch anything on —
@@ -340,6 +341,10 @@ func buildRouter(ctx context.Context, pool *pgxpool.Pool, cfgStore *config.Store
 		// Recent — newest visible blocks (no LLM, no FTS). Same store read as
 		// the MCP recent tool (T03-8b): one statement, two surfaces.
 		r.With(handler.EndsWithAnswer).Post("/api/recent", recentH.HandleRecent)
+		// Pack export — the blocks and links of one scope as the lines a pack
+		// is written from (ctx pack export). It reads only and moves its own
+		// write deadline with every line, so a pack of any size ends.
+		r.With(handler.EndsWithAnswer).Post("/api/pack/export", packExportH.HandleExport)
 		// Graph — scope-filtered k-hop ego subgraph (read-only, no LLM)
 		r.With(handler.EndsWithAnswer).Get("/api/graph/ego", graphH.HandleEgo)
 		// Graph load-all — flat visible-corpus seed (SPA "load all" button)

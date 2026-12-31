@@ -335,7 +335,7 @@ func TestGlobalFloorIsALowerBound(t *testing.T) {
 			t.Errorf("GET answers %v from %q, want the effective tfr:x internal from tenant", get.Setting.Value, get.Setting.Source)
 		}
 		// Control: a value at or above the operator's gets no warning.
-		inner, _ = json.Marshal(map[string]string{tfrFloored: string(backends.SensCredentials)})
+		inner, _ = json.Marshal(map[string]string{tfrFloored: string(backends.SensCredentials), "tfr:y": string(backends.SensPersonal)})
 		body, _ = json.Marshal(map[string]any{"value": string(inner)})
 		rec = f.api.as(f.admin).do(t, http.MethodPut, "/api/settings/"+settings.ScopeFloorKey, string(body))
 		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "stays") {

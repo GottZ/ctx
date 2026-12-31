@@ -449,6 +449,9 @@ func TestRegistryEnvNamespace(t *testing.T) {
 		"archive.rows_per_minute": true,
 		"archive.max_sensitivity": true,
 		"archive.headers":         true, // #697: which headers a row keeps — settings-only like every archive.* key
+		// Packs: settings-only on purpose, like the trust levels of pool.* —
+		// raising what an export admits leaves an audit row.
+		"pack.export_ceiling": true,
 	}
 	seen := map[string]string{}
 	for _, e := range registry() {
@@ -539,6 +542,9 @@ func TestRegistryTenancySet(t *testing.T) {
 		// tenant's OWN full-text searches answer, not their shape, and the
 		// clients that still need the old answer are per installation.
 		"search.leave_out_never_ranked": true,
+		// Packs: the default ceiling of exports of the tenant's OWN scopes; an
+		// admin of the tenant can name any level for one export anyway.
+		"pack.export_ceiling": true,
 		// per-tenant scope resolution (consumer MUST intersect with entitlements — T38)
 		"scheduler.read_scopes": true, "scheduler.home_scope": true,
 		// per-tenant trust policy
@@ -610,8 +616,8 @@ func TestRegistryTenancySet(t *testing.T) {
 			t.Errorf("%s: non-overridable key must be %q, got %q", e.Key, TenancyGlobalOnly, e.Tenancy)
 		}
 	}
-	if got := len(overridable); got != 76 {
-		t.Errorf("tenant-overridable allowlist has %d keys, expected 76 (change it with intent)", got)
+	if got := len(overridable); got != 77 {
+		t.Errorf("tenant-overridable allowlist has %d keys, expected 77 (change it with intent)", got)
 	}
 	// The NAMED global-only keys (design 03 §3.3) — the R-SCALE6 invariant: a
 	// tenant override here would flush the process-wide embed cache / flip the

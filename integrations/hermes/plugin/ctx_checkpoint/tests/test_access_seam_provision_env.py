@@ -15,6 +15,7 @@ import hermes_cli.auth as hermes_auth
 import hermes_cli.config as hermes_config
 import hermes_constants
 import pytest
+from agent.secret_scope import load_env_file
 from fakes import access_host as ah
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
@@ -131,24 +132,22 @@ def test_a_new_env_is_0600_and_an_existing_one_keeps_its_lines_and_mode(ctx, tmp
 
 
 def test_a_variable_set_twice_in_the_env_is_named_and_the_run_can_be_repeated(ctx, tmp_path, monkeypatch, capsys):
-    """Hermes' writer replaces the first line that sets the variable; a later line would still win when the
-    profile reads the file. A second line that appears while ctx answers (one set twice beforehand sends
-    nothing, test_access_review_r4c) is named after the write, the run counts as stopped, its repeat sends
+    """The last line that sets a variable wins when the profile reads its ``.env``. ``provision`` reads the file
+    back after Hermes' writer: a second line that stands there then (an editor saved its copy; one set twice
+    beforehand sends nothing, test_access_review_r4c) is named, the run counts as stopped, its repeat sends
     nothing while both lines stay, and once one is left the repeat retires the key the run made."""
     home = _home(tmp_path)
     (home / ".env").write_text(f"{VAR}=\nKEEP=1\n", encoding="utf-8")
-    real = cli._manage_once
+    real = hermes_config.save_env_value
 
-    def edited_meanwhile(url, key, payload):
-        answer = real(url, key, payload)
-        if payload.get("action") == "keyset-provision":
-            with (home / ".env").open("a", encoding="utf-8") as handle:
-                handle.write(f"{VAR}=\n")
-        return answer
+    def edited_after_the_write(name, value):
+        real(name, value)
+        with (home / ".env").open("a", encoding="utf-8") as handle:
+            handle.write(f"{VAR}=\n")
 
-    monkeypatch.setattr(cli, "_manage_once", edited_meanwhile)
+    monkeypatch.setattr(hermes_config, "save_env_value", edited_after_the_write)
     rc = _provision(home)
-    monkeypatch.setattr(cli, "_manage_once", real)
+    monkeypatch.setattr(hermes_config, "save_env_value", real)
     out = capsys.readouterr().out
     assert rc == 1 and VAR in out and f"remove every line that sets {VAR}" in out and "again" in out, out
     (made,) = _active(ctx)
@@ -159,6 +158,35 @@ def test_a_variable_set_twice_in_the_env_is_named_and_the_run_can_be_repeated(ct
     assert _provision(home) == 0
     (active,) = _active(ctx)
     assert active is not made and cli._env_values(str(home)) == {"KEEP": "1", VAR: active.secret}
+
+
+@pytest.mark.parametrize("line", [f"{VAR}=", f"export {VAR} = ctx_hand_set_value_1234567890"], ids=["empty", "a value"])
+def test_a_run_succeeds_exactly_when_the_profile_reads_the_new_key(ctx, tmp_path, monkeypatch, capsys, line):
+    """A second line that appears while ctx answers stands in the file before Hermes' writer does its work. What
+    the profile reads from the file afterwards decides the run: exit code 0 and nothing left to repeat when it is
+    the new key; any other value stops the run, and the variable is named."""
+    home = _home(tmp_path)
+    (home / ".env").write_text(f"{VAR}=\nKEEP=1\n", encoding="utf-8")
+    real = cli._manage_once
+
+    def edited_meanwhile(url, key, payload):
+        answer = real(url, key, payload)
+        if payload.get("action") == "keyset-provision":
+            with (home / ".env").open("a", encoding="utf-8") as handle:
+                handle.write(f"{line}\n")
+        return answer
+
+    monkeypatch.setattr(cli, "_manage_once", edited_meanwhile)
+    rc = _provision(home)
+    out = capsys.readouterr().out
+    (made,) = _active(ctx)
+    values = load_env_file(home / ".env")  # Hermes' reader itself, not the plugin's read-back
+    assert values["KEEP"] == "1"
+    if values[VAR] == made.secret:
+        assert rc == 0 and not cli._stopped_runs(str(home)), out
+    else:
+        assert rc == 1 and f"remove every line that sets {VAR}" in out and "again" in out, out
+        assert _note(home).get("id") == made.id
 
 
 def test_a_variable_hermes_does_not_let_the_profile_set_creates_no_key(ctx, tmp_path, monkeypatch, capsys):

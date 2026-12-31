@@ -59,9 +59,9 @@ func TestScopeFloorApplyOnlyRaises(t *testing.T) {
 	}
 }
 
-// TestPoolKeysGuardAndDefaults pins the F3-P3 registry surface: both default
-// keys carry the sensitivity-downgrade guard and the fail-closed defaults
-// (block: credentials per E1; query: personal per E2).
+// TestPoolKeysGuardAndDefaults pins the F3-P3 registry surface: the four
+// sensitivity keys carry the sensitivity-downgrade guard and the two defaults
+// their fail-closed values (block: credentials per E1; query: personal per E2).
 func TestPoolKeysGuardAndDefaults(t *testing.T) {
 	cases := map[string]struct {
 		guard string
@@ -69,7 +69,7 @@ func TestPoolKeysGuardAndDefaults(t *testing.T) {
 	}{
 		"pool.default_query_sensitivity": {"sensitivity-downgrade", "personal"},
 		"pool.default_block_sensitivity": {"sensitivity-downgrade", "credentials"},
-		"pool.scope_sensitivity_floor":   {"", nil},
+		"pool.scope_sensitivity_floor":   {"sensitivity-downgrade", nil},
 		// D4 §4.5-c: the G41 audit verdict floor carries the SAME downgrade
 		// guard as its two default siblings — lowering it widens what a model
 		// verdict may mark external-eligible, which is the identical border.
@@ -81,6 +81,13 @@ func TestPoolKeysGuardAndDefaults(t *testing.T) {
 		// birth and a default that must stay POSITIVE — 0 would hand the
 		// fallback to query.rate_limit_write for every fresh install.
 		"pool.blob_rate_limit_write": {"", 10},
+	}
+	// A key of which every row counts is a bound: none is lowered without the
+	// confirm.
+	for _, key := range MergeMaxKeys() {
+		if info, _ := KeyByName(key); info.Guard != "sensitivity-downgrade" {
+			t.Errorf("%s: merge:\"max\" without the downgrade guard (%q)", key, info.Guard)
+		}
 	}
 	for key, want := range cases {
 		info, ok := KeyByName(key)

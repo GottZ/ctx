@@ -85,6 +85,19 @@ func discard(ctx context.Context, pool *pgxpool.Pool, d disk, a attempt) (publis
 	return published, err
 }
 
+// toTidy: stoppedAttempts, or the catalog knows no place for files yet, and the directory
+// is to be entered as one: then no instance drops a day that no file has (record,
+// directory), also while this one is down.
+func toTidy(ctx context.Context, pool *pgxpool.Pool) (some bool, err error) {
+	if some, err = stoppedAttempts(ctx, pool); err != nil || some {
+		return some, err
+	}
+	if err := pool.QueryRow(ctx, `SELECT NOT EXISTS (SELECT 1 FROM context_call_archive_stores WHERE retired_at IS NULL)`).Scan(&some); err != nil {
+		return false, fmt.Errorf("call archive: the places of the files: %w", err)
+	}
+	return some, nil
+}
+
 // stoppedAttempts: the catalog has attempts whose run has not ended them, or a
 // file that a later generation has replaced and that is still to go.
 func stoppedAttempts(ctx context.Context, pool *pgxpool.Pool) (some bool, err error) {
@@ -97,13 +110,14 @@ func stoppedAttempts(ctx context.Context, pool *pgxpool.Pool) (some bool, err er
 
 // Tidy removes what stopped attempts left in o.Dir, and the files that a rewrite
 // has replaced and did not get to remove, as the next run would: for the time
-// until there is one. It applies no order. A run in progress, here or on another instance,
+// until there is one. A directory that is no place of the catalog yet becomes one, by
+// being opened (openPlace). It applies no order. A run in progress, here or on another instance,
 // has done it, and an attempt that it has open is its own: Tidy leaves it.
 //
 // It returns the finished files that stay, by their attempts; nil when it did not come
 // to look at every one. An error about something else comes beside them.
 func Tidy(ctx context.Context, o Options) (map[string]callarchive.KeptFile, error) {
-	left, err := stoppedAttempts(ctx, o.Pool)
+	left, err := toTidy(ctx, o.Pool)
 	if err != nil {
 		return nil, err
 	}

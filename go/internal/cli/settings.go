@@ -284,7 +284,7 @@ func settingsCmd(getClient func() (*Client, error)) *cobra.Command {
 		},
 	}
 	setCmd.Flags().BoolVar(&confirmDowngrade, "confirm-sensitivity-downgrade", false,
-		"Confirm LOWERING a guarded pool.default_*_sensitivity key (F3 §3.5)")
+		"Confirm LOWERING a guarded sensitivity (pool.scope_sensitivity_floor for any scope, pool.llm_audit_min_sensitivity, pool.default_*_sensitivity)")
 	addScope(setCmd)
 	cmd.AddCommand(setCmd)
 	var confirmRemoval bool
@@ -297,7 +297,7 @@ func settingsCmd(getClient func() (*Client, error)) *cobra.Command {
 		},
 	}
 	unsetCmd.Flags().BoolVar(&confirmRemoval, "confirm-sensitivity-downgrade", false,
-		"Confirm removing a row that LOWERS a guarded sensitivity (pool.default_*_sensitivity, pool.llm_audit_min_sensitivity)")
+		"Confirm removing a row that LOWERS a guarded sensitivity (pool.scope_sensitivity_floor, pool.llm_audit_min_sensitivity, pool.default_*_sensitivity)")
 	addScope(unsetCmd)
 	cmd.AddCommand(unsetCmd)
 	return cmd

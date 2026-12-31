@@ -591,7 +591,7 @@ func main() {
 	//
 	// The sessions get their name first: another instance's confirm or naming
 	// reads from it what this process is (issue #651, points 5 and 7).
-	instances.NameSessions(migrations.Latest(), config.CosineEnvOverrides())
+	instances.NameSessions(migrations.Latest(), config.CosineEnvOverrides(), config.EnvSets("archive.cold_dir"))
 	var issues []config.Issue
 	sess, ok := toolboot.Open(ctx, func(found []config.Issue, aborting bool) {
 		issues = found
@@ -666,10 +666,11 @@ func main() {
 	// fatal). Boot-only — the NOTIFY reload path stays read-only by contract.
 	settings.ReencryptSweep(ctx, pool)
 
-	// Issue #492: the installation's defaults (migration 192) — read after the
-	// migrations that record them and before the first config generation that
-	// serves. A database installed with Dream on re-parses the env layer, so
-	// dream.enabled reports the source "install" from here on.
+	// Issues #492 and #342: the installation's defaults (migrations 192 and
+	// 218) — read after the migrations that record them and before the first
+	// config generation that serves. A database installed with one of them on
+	// re-parses the env layer, so its key reports the source "install" from
+	// here on.
 	cc, issues = bootInstallDefaults(ctx, pool, cc, issues)
 
 	// F2-W4, §2.1 steps 4–7: overlay the context_settings overrides (DB >
@@ -683,6 +684,7 @@ func main() {
 	cfgStore := config.NewStore(effCfg)
 	slog.Info("config: effective", config.BootDumpArgs(cfgStore.Snapshot(), effIssues)...) //nolint:forbidigo // MT 06 BLIND: boot-time effective-config dump — the _global generation, no tenant exists at boot.
 	logDreamInstallDefault(effCfg)
+	logSearchDefaultUnchosen(effCfg)
 
 	// A06-A1 / K4 (design/06 §3.4 + §3.5): the retirement's own boot channel,
 	// both halves side by side — env vars the loader no longer sees, and

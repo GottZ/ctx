@@ -58,7 +58,7 @@ func TestCallArchiveApply(t *testing.T) {
 		{IsValid: true, HomeScope: "car-a", TenantID: "t"},
 		{IsValid: true, HomeScope: "car-a", TenantID: "t", TenantRole: auth.RoleAdmin},
 	} {
-		for _, action := range []string{"call-archive-apply", "call-archive-offline"} {
+		for _, action := range []string{"call-archive-apply", "call-archive-offline", "call-archive-store-retire"} {
 			if code, _ := call(ar, action, `{"day":"2026-12-10","note":"tape"}`); code != http.StatusForbidden {
 				t.Errorf("%s with a key that is no server admin's: %d, want 403", action, code)
 			}
@@ -72,6 +72,11 @@ func TestCallArchiveApply(t *testing.T) {
 	}
 	for _, data := range []string{`null`, `{}`, `{"note":"tape"}`, `{"day":"2026-12-10"}`, `{"day":"2026-12-10","note":" "}`, `{"day":"2026-12-10","archive_id":"` + id + `","note":"tape"}`, `{"day":"2026-12-10","note":"tape","x":1}`} {
 		if code, body := call(server, "call-archive-offline", data); code != http.StatusBadRequest || body["error"] != callArchiveOfflineHelp {
+			t.Errorf("%s: %d %v, want 400 with the help", data, code, body)
+		}
+	}
+	for _, data := range []string{`null`, `{}`, `{"place":""}`, `{"place":"/archive","force":true}`, `{"place":1}`} {
+		if code, body := call(server, "call-archive-store-retire", data); code != http.StatusBadRequest || body["error"] != callArchiveStoreRetireHelp {
 			t.Errorf("%s: %d %v, want 400 with the help", data, code, body)
 		}
 	}

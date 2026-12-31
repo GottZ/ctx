@@ -28,14 +28,16 @@ import (
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/testdb"
 )
 
 // costRecorder is the database under backfillPicker: it runs every pick and
 // keeps its statement for the cost reading.
 type costRecorder struct {
-	pool  *pgxpool.Pool
-	stmts []costStmt
+	pool   *pgxpool.Pool
+	stmts  []costStmt
+	picked string // the id of the block every pick returns
 }
 
 type costStmt struct {
@@ -48,13 +50,41 @@ func (r *costRecorder) QueryRow(ctx context.Context, sql string, args ...any) pg
 	return r.pool.QueryRow(ctx, sql, args...)
 }
 
-// pickBufferCap bounds the buffers of one pick statement of the fixture: it
-// has at most sixteen branches (the caller's two scopes times four
-// sensitivities, each for the unembedded and the stale set), each an index
-// descent plus a heap page or two, and the gates of the stale branches; a
-// pick that walks rows it does not return reads hundreds at the smaller
-// size.
-const pickBufferCap = 200
+// plans returns what s costs on its generic and on its custom plan, and fails
+// the test when one costs more than a reference in the same state. A pick has to
+// ask for every level but credentials, of one scope or of all, in the unembedded
+// and in the stale set: that is the fixture's, whatever the statement was sent
+// with. Each may cost the block the request picked, read by primary key, with
+// what decides on it: its memo, the rows of its type in the registry, the tenant
+// of its scope. On top, the definitions of the two indexes the stale set waits
+// for. The pick of the blocks that overran starts at the memos, of which there
+// are none: one such read. Maintenance beside a statement is not of its cost.
+func (r *costRecorder) plans(t *testing.T, s costStmt) (generic, custom testdb.PlanCost) {
+	t.Helper()
+	defer testdb.HoldMaintenance(t, r.pool)()
+	// A connection of its own: the first, unmeasured run leaves it what the
+	// second needs cached, the plan of ctx_block_type_never_embedded included.
+	pool := testdb.WithSessionSettings(t, r.pool, map[string]string{"plan_cache_mode": "force_generic_plan"})
+	second := func(explain func(*testing.T, *pgxpool.Pool, string, ...any) testdb.PlanCost, sql string, args ...any) testdb.PlanCost {
+		explain(t, pool, sql, args...)
+		return explain(t, pool, sql, args...)
+	}
+	read := second(testdb.ExplainCustom, `SELECT b.id, EXISTS (SELECT 1 FROM context_embed_failures f WHERE f.block_id = b.id),
+		       (SELECT count(*) FROM context_block_types t WHERE t.name = b.type_name),
+		       (SELECT count(*) FROM context_tenant_scopes s WHERE s.scope = b.scope)
+		  FROM context_blocks b WHERE b.id = $1::uuid`, r.picked).Buffers
+	limit := read
+	if s.sql == backfillPickNewest || s.sql == backfillPickOldest {
+		limit = 2*int64(len(backends.SensitivityLevels)-1)*read +
+			testdb.IndexDefinitionBuffers(t, pool, store.StaleSensIndex) + testdb.IndexDefinitionBuffers(t, pool, store.StaleScopeSensIndex)
+	}
+	t.Logf("limit %d, one read %d", limit, read)
+	generic, custom = second(testdb.ExplainGeneric, s.sql, s.args...), second(testdb.ExplainCustom, s.sql, s.args...)
+	if max(generic.Buffers, custom.Buffers) > limit {
+		t.Errorf("generic %v, custom %v, more than %d buffers — the pick reads rows it does not return", generic, custom, limit)
+	}
+	return generic, custom
+}
 
 const (
 	costCaller  = "bpc-caller"
@@ -134,14 +164,14 @@ func pickCostVariant(t *testing.T, pool *pgxpool.Pool, armRuns bool, attempts in
 		if row.title != "bpc servable" {
 			t.Fatalf("pick %d returned %q (%s, %s), want the servable block", attempt, row.title, row.scope, row.sens)
 		}
+		rec.picked = row.id
 	}
 	// Generic and custom plan of each statement, in that order: the first
 	// five executions of a driver-cached statement run custom plans, and the
 	// plan cache keeps them while they look cheaper than the generic one.
 	costs := make([]testdb.PlanCost, 0, 2*len(rec.stmts))
 	for i, s := range rec.stmts {
-		generic := testdb.ExplainGeneric(t, pool, s.sql, s.args...)
-		custom := testdb.ExplainCustom(t, pool, s.sql, s.args...)
+		generic, custom := rec.plans(t, s)
 		t.Logf("statement %d: generic %v, custom %v", i+1, generic, custom)
 		costs = append(costs, generic, custom)
 	}
@@ -178,13 +208,6 @@ func TestBackfillPickCost(t *testing.T) {
 			t.Fatalf("%s: %d statements at %d rows, %d at %d", v.name, len(small), sizes[0], len(large), sizes[1])
 		}
 		for i := range small {
-			// And small: one index descent and a heap page or two per branch.
-			for _, c := range []testdb.PlanCost{small[i], large[i]} {
-				if c.Buffers > pickBufferCap {
-					t.Errorf("statement %d (%s plan): %d buffers, more than %d — the pick reads rows it does not return",
-						i/2+1, [2]string{"generic", "custom"}[i%2], c.Buffers, pickBufferCap)
-				}
-			}
 			// Constant: ten times the rows may deepen an index by a level,
 			// which adds a buffer per descent; anything that walks the rows
 			// adds thousands.

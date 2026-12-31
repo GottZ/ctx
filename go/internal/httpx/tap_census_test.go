@@ -33,7 +33,7 @@ var postExempt = map[string]struct {
 	n   int
 	why string
 }{
-	"internal/cli/client.go":       {1, "the ctx CLI calling ctxd's API, not a model"},
+	"internal/cli/client.go":       {2, "the ctx CLI calling ctxd's API (Post, and Stream for a pack export), not a model"},
 	"internal/cli/ingest.go":       {1, "the ctx CLI calling ctxd's ingest API, not a model"},
 	"internal/goldset/generate.go": {1, "an operator's bench tool (ctx-goldset) outside ctxd, with its own recording"},
 	"internal/goldbench/client.go": {1, "an operator's bench tool (ctx-goldbench) outside ctxd, with its own -dump-outputs"},

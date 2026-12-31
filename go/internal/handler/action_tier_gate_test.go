@@ -54,6 +54,7 @@ func TestActionTier_Classification(t *testing.T) {
 		{"call-archive-offload", "", tierServerAdmin},
 		{"call-archive-apply", "", tierServerAdmin},
 		{"call-archive-offline", "", tierServerAdmin},
+		{"call-archive-store-retire", "", tierServerAdmin},
 		// call-archive-report (#698): the index of a file names every tenant
 		// whose calls are in it.
 		{"call-archive-report", "", tierServerAdmin},
