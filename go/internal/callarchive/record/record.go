@@ -112,7 +112,7 @@ type Options struct {
 	JanitorEvery  time.Duration // janitor interval (DefaultJanitorEvery)
 
 	// Directory is archive.cold_dir, the directory for the archive's files; "": this
-	// instance has none. With one, here or at another instance, no day leaves the table
+	// instance has none. With one, here or at another running instance, no day leaves the table
 	// unless a file has it.
 	Directory string
 	// Tidy runs before each run of the janitor, the first one at the start:
