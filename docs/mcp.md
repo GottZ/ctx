@@ -292,14 +292,14 @@ of the query's start carries the text of the question, and each block the search
 answer gets a row in `context_access_log` with that text, also where the answer does not name the
 block as a source.
 
-This differs from `POST /api/query`, whose field of the same name replaces the default, up
-or down ([api](api.md)). An empty string is the argument left out. Any other value that is
-not one of the four levels is refused with the code `invalid_sensitivity`, before the query
-runs. A raised level can leave a step without a backend: without one for the embedding or
-the synthesis the call answers `no_eligible_backend`, without one for the translation, the
-temporal check or the rerank that step is skipped. A server from before the argument
-answers a call that carries it with a schema error that names it as an unexpected
-additional property.
+This differs from `POST /api/query`, whose field of the same name replaces the tenant's
+default, up or down to the key's `_global` value ([api](api.md)). An empty string is the
+argument left out. Any other value that is not one of the four levels is refused with the
+code `invalid_sensitivity`, before the query runs. A raised level can leave a step without a
+backend: without one for the embedding or the synthesis the call answers
+`no_eligible_backend`, without one for the translation, the temporal check or the rerank
+that step is skipped. A server from before the argument answers a call that carries it with
+a schema error that names it as an unexpected additional property.
 
 ### search
 
@@ -324,7 +324,7 @@ Lightweight search without an LLM call. Read-only.
 `types` takes every type of the key's registry, including the types that `query` never
 ranks (`checkpoint`, `system-meta`): the tool returns their blocks without a type filter,
 so naming one narrows the answer to them. With the server's settings key
-`search.leave_out_never_ranked` on (default off), a search with a `query` and without
+`search.leave_out_never_ranked` on (the default of a new installation), a search with a `query` and without
 `types` leaves out every type `query` never ranks (`checkpoint`, `system-meta` and the
 derived layers `insight` and `catalog` on a stock registry); naming the type is then the
 only way to find such blocks by text. The answer of such a search says so in its text,

@@ -88,6 +88,17 @@ func lbStore(t *testing.T, f *tfrFixture, armOn bool) *config.Store {
 	return cs
 }
 
+// lbPublicQuestions is publicQuestions for lbStore, with the default of a key
+// at home in tfr, in tfo or in lbUnowned at credentials: a step that takes it in
+// place of the request's level does not run at public.
+func (f *tfrFixture) lbPublicQuestions(t *testing.T) {
+	t.Helper()
+	f.publicQuestions(t)
+	for _, home := range []string{tfrFirst, tfrHome, tfrFloored, tfrOther, lbUnowned} {
+		qlSetDefault(t, f.pool, home, backends.SensCredentials)
+	}
+}
+
 // lbStage is the level at which the query path sends a public block of scope
 // on for the key ar (backfillFloor over its read scopes, the caller's floor
 // from its own configuration), or the fold's error.
@@ -116,6 +127,7 @@ func lbRequestFloor(t *testing.T, f *tfrFixture, ar *auth.AuthResult, scope stri
 // and, when synth is set, a public-only synthesis backend, both on rec.
 func lbQuery(t *testing.T, f *tfrFixture, rec *ownfRecorder, ar *auth.AuthResult, armOn, synth bool, q string) string {
 	t.Helper()
+	f.lbPublicQuestions(t)
 	rows := []backends.Backend{
 		{ID: "e", Name: "lb-embed", Host: rec.srv.URL, Protocol: backends.ProtocolOllama,
 			Model: "test-embed", Trust: backends.TrustPublic, Enabled: true, Priority: 1,

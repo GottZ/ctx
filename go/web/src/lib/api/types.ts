@@ -84,7 +84,8 @@ export interface WhoamiResponse {
 }
 
 /** Effective-value provenance (handler/settings.go apiSource). `install`: the
- * installation's default, which only dream.enabled carries (migration 192). */
+ * installation's default, which dream.enabled (migration 192) and
+ * search.leave_out_never_ranked (migration 218) carry. */
 export type SettingSource = 'default' | 'env' | 'db' | 'install'
 
 // Source: go/internal/handler/settings.go (settingView). `type` is the

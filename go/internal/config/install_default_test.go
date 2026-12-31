@@ -4,7 +4,9 @@ package config
 // handed over by cmd/ctxd through SetDreamInstallDefault) applies only where
 // the environment left CTX_DREAM_ENABLED unset, in every generation the
 // process builds — the env layer, a reload's Build and a tenant overlay's —
-// and an explicit value decides in both directions.
+// and an explicit value decides in both directions. Issue #342: the same for
+// search.leave_out_never_ranked (migration 218, SetSearchInstallDefault), over
+// which settings rows are laid as over any hot key.
 
 import "testing"
 
@@ -87,5 +89,69 @@ func TestDefaultsCarryNoInstallDefault(t *testing.T) {
 	if d := Defaults(); d.Dream.Enabled || d.Source("dream.enabled") != "default" {
 		t.Errorf("Defaults(): dream.enabled = %v (source %q), want false (source \"default\")",
 			d.Dream.Enabled, d.Source("dream.enabled"))
+	}
+}
+
+// setSearchInstallDefault is setDreamInstallDefault for
+// search.leave_out_never_ranked.
+func setSearchInstallDefault(t *testing.T, on bool) {
+	t.Helper()
+	prev := searchInstallDefault.Load()
+	SetSearchInstallDefault(on)
+	t.Cleanup(func() { SetSearchInstallDefault(prev) })
+}
+
+// TestSearchInstallDefault: the installation's default holds where nobody set
+// search.leave_out_never_ranked, and a value set by the environment, by a
+// settings row or by a tenant's own row keeps deciding, in both directions and
+// with its own source, on a new installation and on an upgraded one.
+func TestSearchInstallDefault(t *testing.T) {
+	const key = "search.leave_out_never_ranked"
+	row := func(value, source string) []Override {
+		return []Override{{Key: key, Value: value, Source: source}}
+	}
+	for _, c := range []struct {
+		name       string
+		install    bool
+		env        string // "" = unset
+		rows       []Override
+		wantOn     bool
+		wantSource string
+	}{
+		{"new", true, "", nil, true, SourceInstall},
+		{"new_row_of_another_key", true, "", []Override{{Key: "rerank.blend_weight", Value: "0.4"}}, true, SourceInstall},
+		{"new_env_false", true, "false", nil, false, "env"},
+		{"new_env_true", true, "true", nil, true, "env"},
+		{"new_row_false", true, "", row("false", ""), false, SourceSettings},
+		{"new_row_true", true, "", row("true", ""), true, SourceSettings},
+		{"new_tenant_row_false", true, "", row("false", SourceTenant), false, SourceTenant},
+		{"upgraded", false, "", nil, false, "default"},
+		{"upgraded_env_true", false, "true", nil, true, "env"},
+		{"upgraded_env_false", false, "false", nil, false, "env"},
+		{"upgraded_row_true", false, "", row("true", ""), true, SourceSettings},
+		{"upgraded_row_false", false, "", row("false", ""), false, SourceSettings},
+		{"upgraded_tenant_row_true", false, "", row("true", SourceTenant), true, SourceTenant},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			resetBuildEnv(t)
+			setSearchInstallDefault(t, c.install)
+			t.Setenv("CTX_SEARCH_LEAVE_OUT_NEVER_RANKED", c.env)
+
+			got, issues := Build(c.rows, nil)
+			if HasErrors(issues) {
+				t.Fatalf("Build: %v", issues)
+			}
+			if got.Search.LeaveOutNeverRanked != c.wantOn || got.Source(key) != c.wantSource {
+				t.Errorf("%s = %v (source %q), want %v (source %q)", key, got.Search.LeaveOutNeverRanked, got.Source(key), c.wantOn, c.wantSource)
+			}
+			// The two installation defaults are separate keys of one row.
+			if got.Dream.Enabled || got.Source("dream.enabled") != "default" {
+				t.Errorf("dream.enabled = %v (source %q) beside it, want false (source \"default\")", got.Dream.Enabled, got.Source("dream.enabled"))
+			}
+		})
+	}
+	setSearchInstallDefault(t, true)
+	if d := Defaults(); d.Search.LeaveOutNeverRanked || d.Source(key) != "default" {
+		t.Errorf("Defaults(): %s = %v (source %q), want the built-in false (source \"default\")", key, d.Search.LeaveOutNeverRanked, d.Source(key))
 	}
 }

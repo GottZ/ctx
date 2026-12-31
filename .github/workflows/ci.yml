@@ -863,6 +863,11 @@ jobs:
             packages: "./internal/store/..."
             pkg_timeout: 15m
             job_timeout: 25
+          - shard: store-5
+            part: true
+            packages: "./internal/store/..."
+            pkg_timeout: 15m
+            job_timeout: 25
           - shard: guard-1
             part: true
             packages: "./internal/guard/..."

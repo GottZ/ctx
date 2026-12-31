@@ -19,10 +19,10 @@ from pathlib import Path
 
 import pytest
 
-from ctx_handover.engine import jobs, surfaces
+from ctx_handover.engine import jobs, policy, surfaces
 from ctx_handover.engine.model import Mode, Options, PlanHints, SessionRef
 from ctx_handover.tests.fakes.repo_builder import RepoBuilder
-from ctx_handover.tests.integration._int3_helpers import arrival, run_job
+from ctx_handover.tests.integration._int3_helpers import arrival, run_job, surface
 from ctx_handover.tests.integration.conftest import builder
 
 KEY = (
@@ -387,3 +387,58 @@ def test_int_scn_a_credential_folder_that_is_a_link_to_the_home(link, to, online
     # a file of the project is named with the folder of the project, everything else with its path
     listed = {laptop.home / str(e.get("path")): e.get("why") for e in _status(laptop, res.job_id)["exclusions"]}
     assert {listed.get(p) for p in held} == {"hermes" if link == ".hermes-home" else "secret"}, listed
+
+
+@pytest.mark.parametrize("git", [True, False], ids=["git", "no git"])
+@pytest.mark.parametrize("link", ["", ".kube", ".hermes-home"], ids=["no link", "a link", "a link of Hermes"])
+def test_int_scn_the_first_message_says_what_stays(link, git, online, monkeypatch, capsys):
+    """★ Scenario 8i: while a credential folder is a link to a home that is larger than the check reads, every file the
+    plugin opens stays, and the message before anything is sent names the link; the final one names the files. The new
+    and the changed file of a git project that a link deep in a credential folder leads to, or that has a second name,
+    stay."""
+    server, laptop, _listener, peer = online
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 400)
+    root = laptop.home.parent / "disk" / "proj-i"
+    marks = {n: b"\x00ctxh-int3-i-" + n.encode() for n in ("new", "changed", "led", "read", "plain", "key")}
+    read, key = laptop.home / "x" / "t.json", laptop.home / ".aws" / "a" / "b" / "k"
+    crowd = [laptop.home / "voll" / f"{n}.txt" for n in range(500 if link else 5)]
+    for path in (*crowd, read, key, root / "a.txt"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    read.write_bytes(marks["read"])
+    if git:
+        r = RepoBuilder.init(root)
+        r.add_all()
+        r.commit("first")
+    (root / "led.db").write_bytes(marks["led"])
+    (root / "plain.db").write_bytes(marks["plain"])
+    (root / ".env").write_bytes(marks["key"])
+    key.write_bytes(marks["new"] + marks["changed"])
+    (root / "a.txt").unlink()
+    for name in ("a.txt", "n.db"):
+        os.link(key, root / name)
+    os.symlink(root / "led.db", key.parent / "l")
+    if link:
+        at = laptop.hermes_home / "home" if link == ".hermes-home" else laptop.home / link
+        os.symlink(laptop.home, at)
+    b = builder(laptop)
+    sid = b.create(title="Secrets i", cwd=str(root))
+    b.user(sid, "look at this")
+    b.assistant(sid, "reading", tool_calls=[b.tool_call("read_file", {"path": str(read)}, call_id="c0")])
+    b.tool(sid, "c0", "contents", name="read_file")
+    b.assistant(sid, "done")
+    laptop.write_settings({"refine": "off", "extra_paths": "auto"})
+    capsys.readouterr()
+    call, _plugin = surface(laptop, f"to {peer.name} --session {sid} --yes", answers=None)
+    assert call.exit_code == 0, call.out
+    status = _status(laptop, call.data["job_id"])
+    said = capsys.readouterr()
+    first = next(line for line in (said.out + said.err).splitlines() if "secret files left out" in line)
+    there = {n for n, mark in marks.items() if _files_with(server.root, mark)}
+    assert there == ({"plain"} if git else set()) | ({"read"} if not link else set()) | (
+        {"plain"} if not link else set()
+    )
+    named = {str(e.get("path")).rsplit("/", 1)[-1] for e in status["exclusions"]}
+    assert named >= {"led.db", "n.db", "a.txt", ".env"} | ({"t.json"} if link else set())
+    for says in ("leads to a home folder, and the plugin did not read all of it", "remove the link to take them along"):
+        assert (says in first) == bool(link), first
