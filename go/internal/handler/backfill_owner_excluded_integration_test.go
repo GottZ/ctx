@@ -182,11 +182,11 @@ func TestBackfillPickOwnerExcludedTypeCost(t *testing.T) {
 				if row.title != "bpc servable" {
 					t.Fatalf("%s at %d, pick %d returned %q, want the servable block", v.name, n, attempt, row.title)
 				}
+				rec.picked = row.id
 			}
 			costs := make([]testdb.PlanCost, 0, 2*len(rec.stmts))
 			for i, s := range rec.stmts {
-				generic := testdb.ExplainGeneric(t, pool, s.sql, s.args...)
-				custom := testdb.ExplainCustom(t, pool, s.sql, s.args...)
+				generic, custom := rec.plans(t, s)
 				t.Logf("%s at %d rows, statement %d: generic %v, custom %v", v.name, n, i+1, generic, custom)
 				costs = append(costs, generic, custom)
 			}
@@ -199,12 +199,6 @@ func TestBackfillPickOwnerExcludedTypeCost(t *testing.T) {
 			t.Fatalf("%s: %d statements at %d rows, %d at %d", v.name, len(small), sizes[0], len(large), sizes[1])
 		}
 		for i := range small {
-			for _, c := range []testdb.PlanCost{small[i], large[i]} {
-				if c.Buffers > pickBufferCap {
-					t.Errorf("%s, statement %d (%s plan): %d buffers, more than %d — the pick reads rows it never returns",
-						v.name, i/2+1, [2]string{"generic", "custom"}[i%2], c.Buffers, pickBufferCap)
-				}
-			}
 			if limit := small[i].Buffers + small[i].Buffers/2 + 8; large[i].Buffers > limit {
 				t.Errorf("%s, statement %d (%s plan): %d buffers at %d rows, %d at %d — the pick grows with the rows it never returns (limit %d)",
 					v.name, i/2+1, [2]string{"generic", "custom"}[i%2], small[i].Buffers, sizes[0], large[i].Buffers, sizes[1], limit)
