@@ -3,8 +3,9 @@ the broker is gone, however it went (``kill -9`` included). Standard library onl
 
 Standard input: one line of JSON, what to start; then ``stop`` (ask, wait, end) or ``kill`` (end now). Its end means the
 broker is gone and counts as ``stop``: the kernel closes the pipe of a killed process. Standard output: one line of JSON
-per event: ``{"pid": …}``, ``{"limits": …}``, ``{"too_much": …}`` (why this process ended it; with ``"folder"`` where its
-folder grew too large), ``{"exit": …}``, or ``{"error": …}`` where nothing was started.
+per event: ``{"pid": …}``, ``{"limits": …}``, ``{"not_told": …}`` (a folder of its own in which :func:`only_as_written` does
+not hold; once), ``{"too_much": …}`` (why this process ended it; with ``"folder"`` where its folder grew too large),
+``{"exit": …}``, or ``{"error": …}`` where nothing was started.
 
 Processes are ended by what the kernel says about them, never by a name: the second Hermes is this process' own child
 and leads a process group of its own; what left that group and lost its parent becomes this process' child (it is a
@@ -44,6 +45,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -67,6 +69,12 @@ WEIGH = 5.0                                                         # the free s
 OTHERS_FIRST = 8                                                    # looks: see Room
 BLOCK = 4096                                                        # the least a file with something in it takes
 GIVEN_OUT = "/proc/sys/net/ipv4/ip_local_port_range"                # the first and the last port of those (Linux)
+_ATTRIBUTES = struct.Struct("=5I8s")                                # Linux' ``fsxattr``: flags, the size asked for, others
+_SAYS, _TAKES, _HANDS_ON = 0x801C581F, 0x401C5820, 0x1000           # FS_IOC_FS…XATTR: get, set; FS_XFLAG_EXTSZINHERIT
+# What a file system answers that does not know these, or not this use of them. Any other error is about the one folder,
+# or about that moment: it is another user's, say, or the disk is full.
+_NOT_THERE = errno.ENOTTY, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS
+_STAYS: "dict[int, bool]" = {}                                      # file system (st_dev): see only_as_written
 
 
 def say(**event) -> None:
@@ -232,6 +240,7 @@ class Keeper:
         In the folder for sockets (:func:`short_folder`) one that is of use is an open file of some process: more than it
         may have of those cannot be, and as much room as if each of them were a file with something in it."""
         places, sockets = self.orders["places"], int(self.orders["open_files"])
+        to_say = iter(places)                                       # each once, whatever comes of it
         most, most_entries = self.disk.may
         due, left, free = 0.0, most, None
         while not self.gone.wait(LOOK):
@@ -251,6 +260,9 @@ class Keeper:
                 # somebody closes it again and again, which may be another profile.
                 deep = exc.errno in TOO_DEEP                        # its path is too long to be read by anybody
                 return self._too_much(f"its folder cannot be looked through: {exc.strerror if deep else exc}", folder=deep)
+            for place in to_say:
+                if POSIX and not only_as_written(place, place):     # elsewhere nothing but a file's length is weighed
+                    say(not_told=place)
             if used > most or entries > most_entries:
                 what = f"{most >> 20} MiB it may (member_folder_mb)" if used > most \
                     else f"{most_entries} files it may (member_folder_files)"
@@ -436,13 +448,65 @@ def regain(place: str, *, folder: bool = True, at: "int | None" = None, below: s
         fd = os.open(place, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=at)     # opens nothing, needs no right
         try:
             info, itself = os.fstat(fd), f"/proc/{os.getpid()}/fd/{fd}"
-            if kind(info.st_mode) and stat.S_IMODE(info.st_mode) != mode and (
-                    not below or f"{os.readlink(itself)}/".startswith(f"{os.path.realpath(below)}/")):
+            if kind(info.st_mode) and stat.S_IMODE(info.st_mode) != mode and (not below or _lies_in(itself, below)):
                 os.chmod(itself, mode)
         finally:
             os.close(fd)
     except (OSError, NotImplementedError):
         pass
+
+
+def _lies_in(itself: str, place: str) -> bool:
+    """``itself``: an open file, as the link to it in ``/proc``."""
+    return f"{os.readlink(itself)}/".startswith(f"{os.path.realpath(place)}/")
+
+
+def only_as_written(folder: str, place: str) -> bool:
+    """Have the file system set no room aside behind the end of the files in this folder as they grow. XFS does: up to
+    twice as much as was written, for as long as somebody goes on writing and some minutes more. A second Hermes would be
+    ended for room it did not fill. The scales cannot leave that room out: the disk has that much less, and one that
+    writes a byte now and then keeps it so. Told to give out one block at a time, the file system sets none aside. A
+    folder hands this on to all that is made in it; a file that had something in it before stays as it was made. Nothing
+    outside of ``place``, as with :func:`regain`.
+
+    False where that does not hold. Most file systems have no need to; one that sets room aside and cannot be told has it
+    weighed with the rest. Some do not know the call, and some take it and leave the folder as it was, as ext4 does. Each
+    one taken writes to the folder, so it is looked at whether it stayed, and that counts for the whole file system for as
+    long as this process runs: where it did not stay, or is not known, nothing there is told or asked again. An error that
+    is one folder's own says nothing about the others."""
+    if not hasattr(os, "O_PATH"):                                   # not Linux
+        return False
+    try:
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:                                                 # gone, or closed: opened when it is listed
+        return True
+    disk = None
+    try:
+        disk = os.fstat(fd).st_dev                                  # need not be the one of the folder it lies in
+        if not _STAYS.get(disk, True):
+            return False
+        told, attributes = _told(fd)
+        if not told:
+            if not _lies_in(f"/proc/{os.getpid()}/fd/{fd}", place):
+                return True
+            fcntl.ioctl(fd, _TAKES, attributes)
+            told, _ = _told(fd)
+        _STAYS.setdefault(disk, told)
+        return told
+    except OSError as exc:
+        if exc.errno in _NOT_THERE:
+            _STAYS.setdefault(disk, False)
+        return False
+    finally:
+        os.close(fd)
+
+
+def _told(fd: int) -> "tuple[bool, bytes]":
+    """Whether files in this open folder are given one block at a time, and the attributes with which they would be."""
+    fcntl.ioctl(fd, _SAYS, said := bytearray(_ATTRIBUTES.size))
+    flags, size, *others = _ATTRIBUTES.unpack(said)
+    block = os.fstatvfs(fd).f_bsize
+    return bool(flags & _HANDS_ON) and size == block, _ATTRIBUTES.pack(flags | _HANDS_ON, block, *others)
 
 
 def _confine():
@@ -488,14 +552,16 @@ class Log:
 
 def weigh(places, most: float = math.inf, most_entries: float = math.inf, beside: int = 1) -> "tuple[int, int]":
     """The bytes on disk of everything below ``places``, and how many files and folders those are; counted no further
-    than ``most`` of either. A file with two names counts twice. A folder closed to its owner is opened. Raises
-    ``OSError`` where one cannot be read all the same, or lies too deep (``TOO_DEEP``). Remembers nothing but the way down
-    to where it is, however much there is. Each folder on that way is an open file, and half of those this process may
-    have are for that, shared by the ``beside`` that weigh at a time: one folder that goes on and on down is too deep then,
-    and takes none from the others."""
+    than ``most`` of either. A file with two names counts twice, and room behind the end of a file counts like any other:
+    so the file system is told to set none aside there (:func:`only_as_written`). A folder closed to its owner is opened.
+    Raises ``OSError`` where one cannot be read all the same, or lies too deep (``TOO_DEEP``). Remembers nothing but the
+    way down to where it is, however much there is. Each folder on that way is an open file, and half of those this
+    process may have are for that, shared by the ``beside`` that weigh at a time: one folder that goes on and on down is
+    too deep then, and takes none from the others."""
     total, count, way, down = 0, 0, [], _open_files() / (2 * beside)
     try:
         for place in places:
+            only_as_written(place, place)
             way.append(_entries(place, place))
             while way and total <= most and count <= most_entries:
                 entry = next(way[-1], None)
@@ -509,6 +575,8 @@ def weigh(places, most: float = math.inf, most_entries: float = math.inf, beside
                 if stat.S_ISDIR(info.st_mode):
                     if len(way) >= down:
                         raise OSError(errno.ENAMETOOLONG, "too many folders, one in the other", place)
+                    if _STAYS.get(info.st_dev, True):               # else it is not even opened for that: there can be many
+                        only_as_written(entry.path, place)
                     way.append(_entries(entry.path, place))
     finally:
         for left in way:

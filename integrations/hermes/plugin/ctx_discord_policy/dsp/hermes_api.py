@@ -37,7 +37,7 @@ profile's plugins, which Hermes' gateway does with the same call),
 ``tools.transcription_common.BUILTIN_STT_PROVIDERS`` and ``tools.tts_tool.BUILTIN_TTS_PROVIDERS``
 (:func:`builtin_speech_providers`: Hermes' own speech providers), and ``hermes_cli.left_core_migration.LEFT_CORE``,
 ``hermes_cli.left_core_migration.feature_in_use`` and ``hermes_cli.left_core_migration.retired_platform_keys``
-(:func:`left_core_installs`, :func:`platform_names`, :func:`platform_env_names`: the features that left Hermes' core,
+(:func:`left_core_installs`, :func:`left_core_platforms`, :func:`platform_env_names`: the features that left Hermes' core,
 which Hermes installs into a home that uses one, and the platforms among them), and
 ``hermes_cli.left_core_migration.migrate`` (on 0.23.2 the module above: its ``_read_config``, ``_marked``,
 ``_predates_split``, ``_INSTALLED_KEY``, ``_DEFAULT_INSTALLED_KEY`` and the names ``_pending``'s code refers to;
@@ -1460,14 +1460,23 @@ def bundled_platforms() -> tuple[frozenset[str], dict[str, str]]:
     return frozenset(dirs), aliases
 
 
-def _left_core_platform_names() -> set[str]:
-    """The platforms of Hermes' left-core rows and the keys they were configured under while bundled."""
-    names: set[str] = set()
+def left_core_platforms() -> Optional[frozenset[str]]:
+    """The platforms that left the running Hermes' core for a catalog plugin
+    (``hermes_cli.left_core_migration.LEFT_CORE``, ``platform`` of each row: empty for a feature that is no platform). Empty
+    where this Hermes has no such table (or no Hermes), None where it has one and cannot say: also where a row has no field
+    of that name, which says nothing about its platform."""
     try:
         from hermes_cli.left_core_migration import LEFT_CORE
-        names |= {str(f.platform) for f in LEFT_CORE if getattr(f, "platform", "")}
+        return frozenset(str(row.platform) for row in LEFT_CORE if row.platform)
+    except ModuleNotFoundError as exc:
+        return frozenset() if exc.name in ("hermes_cli", "hermes_cli.left_core_migration") else None
     except Exception:
-        pass
+        return None
+
+
+def _left_core_platform_names() -> set[str]:
+    """The platforms of Hermes' left-core rows and the keys they were configured under while bundled."""
+    names = set(left_core_platforms() or ())
     try:
         from hermes_cli.left_core_migration import retired_platform_keys
         for key, value in retired_platform_keys().items():

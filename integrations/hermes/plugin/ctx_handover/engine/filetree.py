@@ -364,7 +364,7 @@ def scan(
                     continue
                 entries.append(entry)
             elif is_dir or stat.S_ISREG(st.st_mode):
-                verdict = check_source_file(path, cfg, explicit=False, item_root=root, cache=policy_cache)
+                verdict = check_source_file(path, cfg, explicit=False, item_root=root, cache=policy_cache, opened=True)
                 if not verdict.allowed:
                     leave(rel, verdict.reason or "special")
                     continue
@@ -1425,7 +1425,7 @@ def _put_there(state: TreeApplyState, final: Path, temp: Path, new: _Meta | None
     if named and _identity(temp) == _identity(final):
         return True
     if named:
-        known = state.record is None or rel in (exchange.claimed(os.fsencode(state.record)) or ())
+        known = state.record is None or rel in _claimed(state)
         return log and known and exchange.same(temp, final)
     if _dropped(state):
         return False
@@ -1507,13 +1507,24 @@ def _part(state: TreeApplyState, final: Path, slot: Path, was: companions.Stamp 
     return exchange.Part(_rel(state, final), os.fsencode(final), os.fsencode(slot), was)
 
 
+def _claimed(state: TreeApplyState) -> Collection[bytes]:
+    """``exchange.claimed`` of the step. When that is damaged, nobody goes on: the message says too where all lies that
+    is from before."""
+    try:
+        return exchange.claimed(os.fsencode(state.record)) or () if state.record is not None else ()
+    except ConflictError as exc:
+        whole = _whole(_in_backup(state))
+        told = "; ".join([exc.message, *([_from_before(whole)] if whole else [])])
+        raise ConflictError(told, details=exc.details) from exc
+
+
 def _tidy(state: TreeApplyState) -> list[Path]:
     """``exchange.tidy``, before anybody looks at the slots. Not where nothing of ``dest`` can lie (``_taken``). Returns
     what is left, under names that no slot has."""
     taken = _taken(state)
     names = [*state.backups, *((final, temp) for temp, final in state.staged)]
     names += [(final, name) for final, *both in state.held for name in both]
-    mine = None if state.record is None else exchange.claimed(os.fsencode(state.record)) or ()
+    mine = None if state.record is None else _claimed(state)
     left = exchange.tidy((_part(state, final, slot) for final, slot in names if final not in taken), mine)
     return [Path(os.fsdecode(name)) for name in left]
 

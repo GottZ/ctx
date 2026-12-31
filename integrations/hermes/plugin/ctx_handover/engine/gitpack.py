@@ -142,12 +142,17 @@ def _lifted(cfg: PolicyConfig, path: Path) -> bool:
 
 
 def _scan_untracked(
-    git: Git, root: Path, cfg: PolicyConfig, include: frozenset[str], out: _Scan, cancelled: Callable[[], bool]
+    git: Git,
+    root: Path,
+    cfg: PolicyConfig,
+    include: frozenset[str],
+    out: _Scan,
+    cancelled: Callable[[], bool],
+    policy_cache: SourceCheckCache,
 ) -> None:
     spec = GitEnvSpec(profile="source", ceiling=root.parent)
     count = 0
     per_dir: Counter[str] = Counter()
-    policy_cache = SourceCheckCache()  # one scan, one cache (never across scans)
     for rec in git.iter_z(["ls-files", "-o", "--exclude-standard", "-z"], cwd=root, spec=spec, cancelled=cancelled):
         if not rec:
             continue
@@ -283,7 +288,14 @@ def _blob_id(data: bytes, like: bytes) -> bytes:
     return hashlib.new(name, b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest().encode()
 
 
-def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled: Callable[[], bool]) -> None:
+def _scan_tracked(
+    git: Git,
+    root: Path,
+    cfg: PolicyConfig,
+    out: _Scan,
+    cancelled: Callable[[], bool],
+    policy_cache: SourceCheckCache,
+) -> None:
     """Tracked files that must not leave as they are now: a denied name, a changed file the policy refuses for what it
     is — a private key, or a second name (hard link) of a credential file —, and a private key that only the index still
     holds, because the file was changed or deleted after ``git add`` or git was told not to look at it. Changed means
@@ -310,7 +322,6 @@ def _scan_tracked(git: Git, root: Path, cfg: PolicyConfig, out: _Scan, cancelled
     edited = {r for r in dirty.stdout.split(b"\x00") if r}
     index = ["diff-index", "--cached", "-z", "--no-renames", "--no-ext-diff", head or _empty_tree(git, root)]
     staged = {path: oid for oid, path in _entries(git.run(index, cwd=root, spec=spec, cancelled=cancelled).stdout)}
-    policy_cache = SourceCheckCache()
     hidden = [r for r in staged if r in edited or r in unwatched]  # what the work tree shows is not what is staged
     keys = _secret_blobs(git, root, (staged[r] for r in hidden))
     denied.update((r, "secret") for r in hidden if staged[r] in keys and not _lifted(cfg, _abs(root, r)))
@@ -384,9 +395,11 @@ def _ignored(git: Git, root: Path, cancelled: Callable[[], bool]) -> dict[bytes,
 
 
 def _scan_all(git: Git, root: Path, cfg: PolicyConfig, include: frozenset[str], cancelled: Callable[[], bool]) -> _Scan:
-    out = _Scan()
-    _scan_untracked(git, root, cfg, include, out, cancelled)
-    _scan_tracked(git, root, cfg, out, cancelled)
+    """One look at the repository, with one look at the credential places for both lists. ``pack_repo`` looks a second
+    time after git has read the files, and that has to read the places anew: a link can have come in between."""
+    out, cache = _Scan(), SourceCheckCache()
+    _scan_untracked(git, root, cfg, include, out, cancelled, cache)
+    _scan_tracked(git, root, cfg, out, cancelled, cache)
     return out
 
 
@@ -778,11 +791,11 @@ def _cache_key(state: GitState, refs: dict, stash: list[dict], basis: Sequence[s
 def _load_cache(workdir: Path, key: str, store: BlockSink) -> dict | None:
     try:
         data = json.loads((workdir / _CACHE_FILE).read_text("utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict) or data.get("key") != key:
         return None
-    if not all(k in data for k in _CACHE_KEYS):
+    if not all(k in data for k in _CACHE_KEYS) or not _as_saved(data):
         return None
     # a hit needs the blocks of every object it names, known and present (an unknown list is not "nothing")
     needed: list[str] = []
@@ -796,6 +809,18 @@ def _load_cache(workdir: Path, key: str, store: BlockSink) -> dict | None:
     if needed and store.missing(needed):
         return None
     return data
+
+
+def _as_saved(data: dict) -> bool:
+    """Is each field of the kind ``_save_cache`` was given? One that somebody has changed is no cache."""
+    lists = [data["lfs_files"], data["lfs_warnings"], data.get("blocks") or [], data.get("lfs_blocks") or []]
+    if not all(isinstance(some, list) for some in lists):
+        return False
+    if not all(isinstance(pair, list) and len(pair) == 2 for pair in lists[0]):
+        return False
+    texts = [data["index_commit"], data["worktree_commit"], data["pack_object"] or "", data["lfs_manifest"] or ""]
+    texts += [text for some in (*lists[0], *lists[1:]) for text in some]
+    return all(isinstance(text, str) for text in texts)
 
 
 _CACHE_KEYS = ("index_commit", "worktree_commit", "pack_object", "lfs_manifest", "lfs_files", "lfs_warnings")

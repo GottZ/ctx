@@ -8,17 +8,21 @@ into the checkout that hosts pytest's basetemp.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import stat as stat_mod
 from pathlib import Path
 
-from ctx_handover.engine import collector, plan
+import pytest
+
+from ctx_handover.engine import collector, plan, policy
 from ctx_handover.engine.model import (
     GitInfo,
     HermesPaths,
     Include,
     ItemKind,
+    ItemRole,
     Options,
     Origin,
     PlanHints,
@@ -300,6 +304,98 @@ def test_collector_classifies_after_realpath(transcript, lay):
     assert str(aws / "credentials") not in sources
     assert (str(aws / "credentials"), "secret") in {(n.path, n.why) for n in resource_plan.not_transferred}
     assert sources[str(elsewhere / "a.txt")].include is Include.YES
+
+
+def test_collector_a_listed_folder_that_is_a_link(transcript, lay, monkeypatch):
+    """★ ``~/.codex`` is on the list of the running Hermes and leads to another folder. The conversation read a file
+    through it, which the collector knows by its realpath: the plan leaves it out and names it, however many files lie
+    beside it. With ``--include-secret`` on that path it is planned."""
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 5)
+    store = lay.home / "store"
+    for n in range(20):
+        write(store / f"{n}.jsonl")
+    (lay.home / ".codex").symlink_to(store)
+    t = transcript(lay.project)
+    for n in range(20):
+        t.tool("read_file", {"path": str(lay.home / ".codex" / f"{n}.jsonl")}, {"content": "…"})
+    cands = _collect(t, lay)
+    files = {str(store / f"{n}.jsonl") for n in range(20)}
+    assert files <= {c.path for c in cands}
+    options = Options(extra_paths="auto")
+    before = _plan(cands, lay, options=options)
+    assert {i.source_path for i in before.items if i.include is Include.YES} >= files
+    cfg = lay.cfg(options=options, credential_dirs=(".codex",))
+    now = _plan(cands, lay, options=options, cfg=cfg)
+    assert files & {i.source_path for i in now.items} == set()
+    assert {(f, "secret") for f in files} <= {(n.path, n.why) for n in now.not_transferred}
+    one = str(store / "3.jsonl")
+    lifted = _plan(cands, lay, options=options, cfg=dataclasses.replace(cfg, include_secret=frozenset({one})))
+    assert files & {i.source_path for i in lifted.items} == {one}
+
+
+def test_collector_a_folder_of_the_own_list_that_is_a_link(transcript, lay, monkeypatch):
+    """★ The same for ``~/.aws``, which the plugin lists itself, and when the conversation read the file by the path the
+    link leads to. A session that works in that folder: the plan leaves the folder out and names it."""
+    monkeypatch.setattr(policy, "LINKED_SCAN_MAX", 5)
+    store = lay.home / "store"
+    for n in range(20):
+        write(store / f"{n}.jsonl")
+    (lay.home / ".aws").symlink_to(store)
+    t = transcript(lay.project)
+    t.tool("read_file", {"path": str(lay.home / ".aws" / "3.jsonl")}, {"content": "…"})
+    t.tool("read_file", {"path": str(store / "4.jsonl")}, {"content": "…"})
+    options = Options(extra_paths="auto")
+    now = _plan(_collect(t, lay), lay, options=options)
+    assert [i.source_path for i in now.items] == [str(lay.project)]
+    named = {(n.path, n.why) for n in now.not_transferred}
+    assert (str(store / "4.jsonl"), "secret") in named
+    assert {why for path, why in named if path.endswith("3.jsonl")} == {"secret"}
+    there = _plan(_collect(transcript(store), lay), lay, options=options)
+    assert [i.include for i in there.items] in ([], [Include.NO])
+    assert (str(store), "secret") in {(n.path, n.why) for n in there.not_transferred}
+
+
+@pytest.mark.parametrize("git", [True, False], ids=["git", "no git"])
+def test_collector_a_project_where_a_folder_of_a_store_leads(git, transcript, lay, monkeypatch):
+    """★ ``~/.ssh/x`` leads to the folder above the project: the plan leaves the project out and names it, and a yes to
+    everything does not confirm that. What the conversation read there is named, and the credential places are
+    looked at once for the whole plan."""
+    src = lay.home / "work"
+    root = src / "app"
+    read = [write(root / f"{n}.dat") for n in range(5)]
+    if git:
+        git_init(root)
+    (lay.home / ".ssh").mkdir()
+    (lay.home / ".ssh" / "x").symlink_to(src)
+    walks = []
+    real = policy._credential_identities
+    monkeypatch.setattr(policy, "_credential_identities", lambda *a: walks.append(1) or real(*a))
+    options = Options(extra_paths="auto", yes=True)
+    there = _plan(_collect(transcript(root), lay), lay, options=options)
+    assert (str(root), "secret") in {(n.path, n.why) for n in there.not_transferred}
+    assert plan.workspace_excluded(there) == {"path": str(root), "reason": "secret", "why": "secret"}
+    assert plan.CONFIRM_WORKSPACE_EXCLUDED in plan.YES_EXEMPT
+    walks.clear()
+    t = transcript(lay.project)
+    for path in read:
+        t.tool("read_file", {"path": str(path)}, {"content": "…"})
+    beside = _plan(_collect(t, lay), lay, options=options)
+    left = {str(root)} if git else {str(p) for p in read}  # a repository is one thing the conversation worked in
+    assert left <= {n.path for n in beside.not_transferred if n.why == "secret"}
+    assert [i.source_path for i in beside.items] == [str(lay.project)]
+    assert len(walks) == 1
+
+
+def test_collector_a_secret_named_by_its_link_is_named_once(transcript, lay):
+    """★ ``--include-secret ~/.netrc``: the file it leads to comes along. Where that may not leave, the plan names the
+    link, and not the file beside it as if the user had asked for two."""
+    here, elsewhere = write(lay.home / "dots" / "netrc"), write(lay.home.parent / "disk" / "npmrc")
+    (lay.home / ".netrc").symlink_to(here)
+    (lay.home / ".npmrc").symlink_to(elsewhere)
+    cfg = lay.cfg(include_secret=("~/.netrc", "~/.npmrc"))
+    made = _plan(_collect(transcript(lay.project), lay), lay, cfg=cfg)
+    assert [(i.source_path, i.include) for i in made.items if i.role is ItemRole.EXTRA] == [(str(here), Include.YES)]
+    assert [n.path for n in made.not_transferred if n.path.endswith("npmrc")] == [str(lay.home / ".npmrc")]
 
 
 def test_collector_hermes_files_via_discover(transcript, lay):

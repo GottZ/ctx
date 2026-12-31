@@ -46,7 +46,7 @@ commit; the per-key reasoning is in the four classification reports of the 4.1.0
 ``tests/contract/test_config_keys.py`` checks that every key of the tested Hermes' ``DEFAULT_CONFIG`` (and every
 subkey of a mixed block) is classified here, and that every key and default value of it, at any depth, is one this
 classification was checked against (``tests/contract/hermes_defaults.json`` names each Hermes, ``refs``: 0.23.2, 1.0.4 to
-1.0.6, 1.0.8, 1.1.0 to 1.1.2 and main up to be67ceb3adc1).
+1.0.6, 1.0.8, 1.1.0 to 1.1.2 and main up to 6cc1b6f55310).
 """
 
 from __future__ import annotations
@@ -113,9 +113,10 @@ class Context:
     speech providers (``stt_providers``, ``tts_providers``: None where Hermes cannot say, then the plugin's reviewed
     lists alone count), Hermes' ``DEFAULT_CONFIG`` (``defaults``, for what an empty value at a deliberately
     unclassified key leaves standing, :func:`_as_absent`, and for the settings not every Hermes has,
-    ``Required.where_known``; empty without Hermes, None where Hermes cannot say), and what
+    ``Required.where_known``; empty without Hermes, None where Hermes cannot say), what
     says why the folder ``browser.user_data_dir`` names is refused (``browser_folder``: ``restricted.browser_folder_problem``
-    for the profile's home; None: the folder is not looked at)."""
+    for the profile's home; None: the folder is not looked at), and the platforms that left this Hermes' core
+    (``left_core``, for :data:`LEFT_CORE_LATER`; None where it is not known: then each of those names counts)."""
     workspace: Optional[str] = None
     platform_plugins: frozenset[str] = frozenset()
     platforms: frozenset[str] = frozenset()
@@ -129,6 +130,7 @@ class Context:
     plugins_disabled: frozenset[str] = frozenset()
     defaults: Optional[Mapping[str, Any]] = field(default_factory=dict, compare=False, repr=False)
     browser_folder: Optional[Callable[[Any], Optional[str]]] = field(default=None, compare=False, repr=False)
+    left_core: Optional[frozenset[str]] = None
 
 
 # ── value tests ──────────────────────────────────────────────────────────────────────────────────────
@@ -301,13 +303,17 @@ _INSTALLS = ("Hermes counts that as use of a feature that left its core and inst
              "itself at the next agent or gateway start (hermes_cli/left_core_migration), code and tools no operator "
              "moved there")
 # Toolsets whose selection Hermes counts as use (``spotify_in_use``, ``homeassistant_in_use``, ``platform_in_use``'s
-# ``toolsets``, main 6e1207a8890; 0.23.2 and 1.0.4 to 1.0.6 a subset): selected in a row of ``platform_toolsets`` or in
+# ``toolsets``, main 6cc1b6f55310; 0.23.2 to 1.1.2 a subset): selected in a row of ``platform_toolsets`` or in
 # the top-level ``toolsets`` list. Name -> the platform whose own row Hermes does not count ("" for none:
 # ``_toolset_listed(own_platform=...)``).
 LEFT_CORE_TOOLSETS: dict[str, str] = {
     "spotify": "", "homeassistant": "homeassistant", "hermes-homeassistant": "homeassistant",
     "yuanbao": "yuanbao", "hermes-yuanbao": "yuanbao", "hermes-qqbot": "qqbot", "hermes-dingtalk": "dingtalk",
-    "feishu_doc": "feishu", "feishu_drive": "feishu", "hermes-feishu": "feishu"}
+    "feishu_doc": "feishu", "feishu_drive": "feishu", "hermes-feishu": "feishu",
+    "hermes-raft": "raft", "hermes-simplex": "simplex", "hermes-sms": "sms"}
+# Those of platforms that left core after 1.1.2 (main 2f7ebc8b332e, ``_labs_platform``). Where the running Hermes' core still
+# ships the platform the name is a toolset of its own and passes: counted only where its rows name it (``Context.left_core``).
+LEFT_CORE_LATER = frozenset({"hermes-raft", "hermes-simplex", "hermes-sms"})
 _NAME_PART = re.compile(r"[A-Za-z0-9_.-]+")
 
 
@@ -338,7 +344,7 @@ def _toolset_names(value: Any) -> Optional[list[str]]:
     return names
 
 
-def _left_core_toolsets(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
+def _left_core_toolsets(path: Path_, value: Any, ctx: Context) -> Optional[str]:
     # hermes_cli/left_core_migration/homes.py:_toolset_listed; feature_use.py:spotify_in_use;
     # platform_use.py:homeassistant_in_use, platform_in_use
     row = path[1] if len(path) > 1 and path[0] == "platform_toolsets" else None
@@ -347,7 +353,8 @@ def _left_core_toolsets(path: Path_, value: Any, _ctx: Context) -> Optional[str]
         return ("is text Hermes' toolset parser cannot take apart (a list literal it fails on): whether it names a "
                 "toolset of a feature that left Hermes' core, whose plugin Hermes then installs into the profile by "
                 "itself, cannot be known; write it as a YAML list")
-    hit = sorted({n for n in (_text(v) for v in names) if n in LEFT_CORE_TOOLSETS and LEFT_CORE_TOOLSETS[n] != row})
+    hit = sorted({n for n in (_text(v) for v in names) if n in LEFT_CORE_TOOLSETS and LEFT_CORE_TOOLSETS[n] != row
+                  and (n not in LEFT_CORE_LATER or ctx.left_core is None or LEFT_CORE_TOOLSETS[n] in ctx.left_core)})
     return f"names {', '.join(hit)}: {_INSTALLS}" if hit else None
 
 
@@ -600,6 +607,17 @@ def _tool_rule(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
             "read today, and a newer Hermes may read it")
 
 
+_SWITCH_TEXTS = frozenset({"true", "yes", "on", "1", "false", "no", "off", "0"})
+
+
+def _switch(path: Path_, value: Any, _ctx: Context) -> Optional[str]:
+    # approval/context.py:448-453 (main f1b2c07f9c24): on is true or one of the texts true, yes, on and 1; a list, a mapping, a
+    # number and any other text are off there
+    if isinstance(value, bool) or (isinstance(value, str) and _text(value) in _SWITCH_TEXTS):
+        return None
+    return "only a switch passes there: write true or false, or take the line out"
+
+
 # The four keys Hermes main added after 1.0.8 that decide approvals, account detail in chats and the Webapp's listener
 # (#765; lines at main 77ab3783930, hermes_cli/config_defaults.py:975,1047,1628-1632). The rule of each is the decision
 # for it, made here and nowhere else; the CHANGELOG of 4.2.6 names the more open alternative of each. Hermes' default
@@ -620,6 +638,21 @@ RULES += _rules(ALLOWED, "approvals.shared_chat_always",
 RULES += _rules(ALLOWED, "approvals.tools",
                 f"{_N} for deny and ask: they only narrow the member's tools; every other rule is refused",
                 "approval/tool_policy.py:49-50,170-213,290-315", refuse=_tool_rule, refuse_empty=True)
+# - approvals.ask_in_local_turns (Hermes main 63e85f945084, after 1.1.2; lines at f1b2c07f9c24): one switch for execute_code and
+#   one for browser_exec, both off by default. On, a turn somebody typed into a local session (command line, terminal client,
+#   Desktop app, editor) asks for the whole script, as a turn from a chat does whatever stands here. It is read only there
+#   (approval/gate.py:1890-1899,1959): a turn from Discord has no launch policy of a local session (gateway/session_policy.py:
+#   policy_for_source), and nobody submitted it as such a session's viewer. A member's turn has neither tool besides. So on only
+#   narrows, and off, which is what Hermes does without the key, opens nothing: both pass, and a profile without the block does.
+#   Nothing else does: the block is read key by key, so a tool Hermes adds to it is a finding until it is read, and a value that
+#   is no switch is refused, so that one a newer Hermes gives a meaning finds none in a member profile (as approvals.tools).
+#   tests/contract/test_member_profile_reach.py pins that a member's turn reads nothing of it; should it turn red, only what asks
+#   may pass here.
+RULES += _block("approvals.ask_in_local_turns", f"{_N}: read in a local session's own turns only",
+                "approval/context.py:448-453; approval/gate.py:1890-1899,1959 (main f1b2c07f9c24)")
+RULES += _rules(ALLOWED, _under("approvals.ask_in_local_turns", "execute_code browser_exec"),
+                f"{_N} as a switch: whether a turn typed into a local session asks for the whole script, which only narrows",
+                "approval/context.py:448-453; approval/gate.py:1890-1899,1959 (main f1b2c07f9c24)", refuse=_switch)
 # - privacy.private_account_usage (default false): true, or any value that is no boolean, keeps account plan, spend
 #   and resets out of /usage and /billing outside the owner's private chat (gateway/slash_commands_status.py:909-941).
 #   Under the admin list the plugin writes, a member runs neither unless the operator's user_allowed_commands names it

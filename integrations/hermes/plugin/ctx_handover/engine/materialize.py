@@ -44,6 +44,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import time
@@ -520,6 +521,26 @@ def _drop_path(path: Path) -> None:
         os.unlink(path)
 
 
+_PATH_IN = {"staged:": "dest", "partial:": "path", "c3:": "target", "c3dir:": "dir"}
+"""The path a record of that name has to have."""
+
+
+def _whole(record: object) -> bool:
+    """Has it what ``_StepLog.put`` was given, each field of its kind? Somebody can have changed it."""
+    if not isinstance(record, dict) or not isinstance(name := record.get("name"), str):
+        return False
+    paths, parents = [record.get(_PATH_IN[at]) for at in _PATH_IN if name.startswith(at)], record.get("parents")
+    if not isinstance(parents, list | None) or not isinstance(record.get("told", ""), str):
+        return False
+    paths += [record["at"]] if "at" in record else []
+    if any(type(record.get(number)) not in (int, type(None)) for number in ("dev", "ino")):
+        return False
+    try:
+        return all("\0" not in dec_path(path) for path in [*paths, *(parents or ())])
+    except (TypeError, AttributeError, ValueError):
+        return False
+
+
 class _StepLog:
     """Durable records of the transaction under ``staging/ws-steps/`` (0700 directory, 0600 files, fsynced): a
     marker per git update/return step written before its first change, one record per session file before it is
@@ -549,22 +570,22 @@ class _StepLog:
         exchange.fsync_dir(self.root)
 
     def _read(self, path: Path) -> dict | None:
-        """The record at ``path``; None only when it does not exist. A record that exists but cannot be read is no
-        "step never began" (a git step would rerun without its resume check): ``ConflictError`` with
+        """The record at ``path``; None only when it does not exist. A record that exists but cannot be read, or is
+        damaged, is no "step never began" (a git step would rerun without its resume check): ``ConflictError`` with
         ``needs_attention``."""
         try:
             with open(path, "rb") as fh:
                 data = json.loads(fh.read(1024 * 1024))
         except FileNotFoundError:
             return None
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             raise ConflictError(
                 f"unreadable workspace step record {path}: {exc}",
                 kind="step_record",
                 needs_attention=True,
                 path=str(path),
             ) from exc
-        if not isinstance(data, dict) or not isinstance(data.get("name"), str):
+        if not _whole(data):
             raise ConflictError(
                 f"malformed workspace step record {path}", kind="step_record", needs_attention=True, path=str(path)
             )
@@ -1120,9 +1141,9 @@ class WorkspaceTxn:
             final: Path | None = None
             if p.kind in ("git", "tree") and p.mode in _NEW_FOLDER:
                 partial = getattr(p.state, "partial", None)
-                if p.ident is not None and partial is not None and not companions.there(partial):
+                if p.ident is not None and partial is not None:
                     final = self._fresh_landed(p)  # resumed: the rename happened in a process that died
-                    if final is None:
+                    if final is None and not companions.there(partial):
                         raise ConflictError(
                             "the copy the handover had prepared is gone", kind="partial_missing", path=str(partial)
                         )
@@ -1256,6 +1277,34 @@ class WorkspaceTxn:
         """Has the new folder left its place already (an undo that died after that)?"""
         partial = getattr(p.state, "partial", None)
         return partial is not None and (companions.there(partial) or companions.there(newfolder.going(partial)))
+
+    def _stands(self, p: _Prepared) -> bool:
+        """Is what this step did still there? A snapshot can be from before the undo, and the new folder be aside."""
+        with contextlib.suppress(PermissionError):
+            return p.committed and not self._put_aside(p)
+        return p.committed
+
+    def aside(self, said: str = "", *, waits: bool = False) -> list[str]:
+        """The new folders that are not at their places now, under the hidden names they were prepared with
+        (``newfolder.aside``), but for those that ``said`` names. For the end of a handover that does not drop them."""
+        told = []
+        for p in self.items:
+            partial = getattr(p.state, "partial", None) if p.mode in _NEW_FOLDER else None
+            if partial is None:
+                continue
+            names = [partial, newfolder.going(partial)]
+            found, sure = [], True
+            for at in names:
+                try:
+                    found += [[at]] if companions.there(at) else []
+                except PermissionError:  # one whose step stands is at its place, as far as anybody knows
+                    if at == partial and not p.committed:
+                        found, sure = [names if p.final is not None else [partial]], False
+                    break
+            for at in found:
+                if not re.search(re.escape(str(at[0])) + r"(?![\w.-])", said):
+                    told.append(newfolder.aside(p.final or p.dest, *at, waits=waits, sure=sure))
+        return told
 
     # -- HERMES files (c3) --------------------------------------------------------------------------------
 
@@ -1457,15 +1506,16 @@ class WorkspaceTxn:
         what a PREPARE that was cut short left without a snapshot naming it (``_drop_recorded``). ``ConflictError``
         (``needs_attention``) while the staging holds the only copy of a file of the destination: the caller keeps
         it. When permissions keep it from looking, the error says so (``reason`` ``permissions``), and the caller tries
-        again. A new folder that has something of somebody's goes back to its place, and ``warnings`` names it."""
-        stays: list[str | None] = []
+        again. A new folder that has something of somebody's goes back to its place, and ``warnings`` names it, and one
+        that could not be deleted."""
         for p in reversed(self.items):
-            if p.committed:
+            if self._stands(p):
                 continue
             if p.kind == "git" and self._steps.get(self._half_done(p)) is not None:
                 raise gitapply.half_done(p.state)
             if p.kind in ("git", "tree") and p.mode in _NEW_FOLDER:
-                stays.append(self._drop_new_folder(p))
+                told = self._drop_new_folder(p)
+                self.warnings.extend([told] if told else [])
             elif p.kind == "git":
                 gitapply.discard(self.git, p.state)
             elif p.kind == "tree":
@@ -1477,7 +1527,7 @@ class WorkspaceTxn:
         with filetree.kept_out(self.staging):
             folders = [p for p in self.items if p.kind in ("git", "tree") and p.mode in _NEW_FOLDER]
             self._drop_recorded({p.state.partial for p in folders if p.final is not None})
-        self.warnings.extend(told for told in stays if told)
+        self.warnings.extend(self.aside("; ".join(self.warnings)))
         for sub in ("quarantine", "git-tmp", "tree-backup", STEP_DIR):
             shutil.rmtree(self.staging / sub, ignore_errors=True)
         self.journal("done", "discard", {})
@@ -1492,19 +1542,29 @@ class WorkspaceTxn:
                 filetree.discard(p.state)
             return None
 
-        def tell(text: str) -> None:
+        def tell(text: str, at: Path) -> None:
             with contextlib.suppress(OSError):  # a full disk does not keep the folder from its place
-                self._steps.put(f"stays:{p.item_id}", {"told": text})
+                self._steps.put(f"stays:{p.item_id}", {"told": text, "at": enc_path(str(at))})
 
         state = replace(p.state, dest=p.final)
         if p.kind == "git":
             told = gitapply.discard_landed(self.git, state, tell)
         else:
             told = filetree.discard_landed(state, tell)
-        if told is None:
-            with contextlib.suppress(ConflictError):
-                told = (self._steps.get(f"stays:{p.item_id}") or {}).get("told")  # a process that died has put it back
+        if told is None:  # a process that died can have put it back
+            try:
+                told = self._noted(p)
+            except ConflictError:  # it has, and what it wrote down is damaged
+                told = newfolder.unknown(p.final) if os.path.lexists(p.final) else None
         return told
+
+    def _noted(self, p: _Prepared) -> str | None:
+        """What a process that died has written down of the new folder, as long as something is where that says."""
+        note = self._steps.get(f"stays:{p.item_id}") or {}
+        with contextlib.suppress(PermissionError):
+            if "at" in note and not companions.there(Path(dec_path(note["at"]))):  # 0.1.22 wrote down no place
+                return None
+        return note.get("told")
 
     def dests(self) -> list[tuple[str, str, DestMode]]:
         """``(item_id, destination, mode)`` per prepared item (the final path after commit)."""

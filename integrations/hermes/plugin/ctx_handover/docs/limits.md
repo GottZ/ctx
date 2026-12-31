@@ -92,15 +92,56 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   turn there by hand, `hermes chat --resume <id>` (or open the session there and send a message). `/handover
   doctor` says per process what it could check ("not checked" where it could not, and whether a continuation
   started there is refused).
-- **Secret names are matched broadly, on purpose.** The secrets list counts wherever a name lies, also inside a
-  project: a folder named like a secret file (`credentials`, for instance a Go package of that name) and every
-  credential folder name (`.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`, `.azure` and the others of
-  `policy.SOURCE_DENY_DIRS`) with everything below it. In a workspace without git such a folder stays here as a
-  whole, and you learn it from the final message ("Secrets left out") and the note, not from the summary before the
-  handover. In a git workspace a folder named like a secret file travels like any other, and the tracked files below
-  a credential folder name are listed before the handover ("Tracked files on the secrets list", see **Unredacted**).
-  To send such a folder anyway, name it with `--include-secret <path>` — below a credential folder name each file as
-  well.
+- **Secret names are matched broadly, on purpose.** The secrets list counts wherever a name lies, also inside a project:
+  a folder named like a secret file (`credentials`, for instance a Go package of that name) and every credential folder
+  name (`.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`, `.azure` and the others of `policy.SOURCE_DENY_DIRS`) with
+  everything below it. In a workspace without git such a folder stays here as a whole, and you learn it from the final
+  message ("Secrets left out") and the note, not from the summary before the handover. In a git workspace a folder named
+  like a secret file travels like any other, and the tracked files below a credential folder name are listed before the
+  handover ("Tracked files on the secrets list", see **Unredacted**). To send such a folder anyway, name it with
+  `--include-secret <path>` — below a credential folder name each file as well. A folder that only the running Hermes
+  lists counts below your home and below a Hermes home, and nowhere else: `~/.codex`, when it is on that list, stays
+  here with everything in it, a project in it too; the `.codex` of a project travels.
+- **A link counts by where it leads.** A credential folder of your home (`~/.aws`), a folder or a file in one
+  (`~/.ssh/config.d`, `~/.config/gh/hosts.yml`) and a secret file at the top of your home or in `~/.config` (`~/.netrc`)
+  can be links. What they lead to stays here and is named, in a project with git and in one without, and
+  `--include-secret` releases it file by file. A project that lies where such a folder leads stays here as a whole; the
+  plugin asks before it hands the session over without it. The same goes for a credential file or folder of a Hermes
+  home that is a link, and for a file in such a folder; nothing releases those. A folder in one that is a link itself
+  (`mcp-tokens/x`) does not count. You can name such a file by the link or by where it lies. A credential folder that is
+  a link to your home, or to a folder above it, is read there: files the conversation read, and those of a project
+  without git, stay here then, ordinary ones too, and so do the session files of a Hermes home there. When there is more
+  than the check compares (see below), that goes for every file the plugin reads itself, wherever it lies, the session
+  files, too, and the first message of the handover names the link. The summary before the handover does not count those
+  of a project without git; the final message names them. `--include-secret` releases them file by file (naming the
+  folder is not enough), unless the link lies in a Hermes home. A git project travels, but for new and changed files
+  with a second name (hard link). For a credential folder of a Hermes home, a link to a Hermes home or above it is the
+  same. In short: while a credential folder such as `~/.kube` is a link to your home, a handover takes the conversation
+  and git projects, and little else. Notes, downloads and folders without git stay here. To take them along, remove the
+  link first. Remove the link, and what lies there counts by its own name, content and place. A folder in a credential
+  folder that is such a link (`~/.ssh/x`) does not count. Three things travel all the same. What git has stored of such
+  a file goes with the project: committed, stashed, or in the index when the file itself is gone; of a file git tracks,
+  the version of the last commit travels and your changes stay. A folder in `~/.codex` that is a link
+  (`~/.codex/skills/x`) says nothing about the project it leads to; a file in there that is one counts. And a link has
+  to be seen: the plugin reads the credential folders of your home and of every Hermes profile to their end for links,
+  with the folders that links in those of your home lead to, but only folders Hermes may read and whose path the system
+  can open (4096 characters on Linux). With hundreds of thousands of files in there that can take a while the first time
+  after the machine has started; the progress line says so and counts the folders, in a chat only while the files are
+  packed. It says so between two folders, and a cancel while the files are packed is seen there, too: a single folder
+  with very many files is read to its end first. Which file is which it asks for at most 4096 entries of these places,
+  the top of your home and `~/.config` among them, and not more than eight levels deep (see **Unredacted**). When one of
+  these folders is a link to your home or to a folder above it, what is there counts toward the 4096, too, once for each
+  such link. When 4096 entries are not enough for all of these places, a file with a second name (hard link) that the
+  check cannot compare stays here and the final message names it, an ordinary one, too; `--include-secret` releases it
+  once all of Hermes' places were compared. When they are not enough, a changed file that git tracks travels, and the
+  final message names it with a warning, unless a credential folder is a link to a home that was not read to its end:
+  then it stays, too. The folders that links in your home's credential folders lead to, and those that only the running
+  Hermes lists, are compared after that, with 4096 entries of their own and as many again for each further round of
+  folders that was found past a bound. When these are not enough, a file with a second name of something in there that
+  the check did not come to travels, and nothing names it, unless one of these folders is a link to a home that was not
+  read to its end: then it stays. When you have such a link, let git ignore the file, or hand the session over with
+  `--no-workspace`. Ignoring does not take back what git has stored: drop the stash entry (`git stash drop`) or unstage
+  the file (`git rm --cached <path>`) first.
 - **A pairing code is all a pairing needs.** Redeeming a code does not prove that the device holds the private key of
   the public key it registers: whoever has a valid, unused pairing code can pair a public key that is not theirs
   (public keys are no secret — every bundle names its exporter's). That pairing gets no access, because every later
@@ -337,14 +378,21 @@ Everything this version does not do, or does only partly. Words such as *dialer*
     and that unlocks the session. When that is the machine that sends, `/handover cancel <job> --force` ends it there at
     once, also with the folder closed.
   An undo of files that had all arrived is not tried again, and neither are files that could not be put in place and not
-  be put back. The same goes for a handover that cannot read its own notes in the staging folder, and for a file that
-  seemed to be changed or could not be read because its folder was closed at that moment. The handover ends then, says
-  which folder or file it was and where the files from before are, and needs you.
-  Two things can stay without a word. What the handover had only prepared (`.notes.txt.ctxh-…`, or a hidden folder
-  `.ctxh-…` beside the new one) does when it is dropped while its folder may be read and not changed, or, for a new
-  folder, not be entered. And a new file of a return does when it cannot be read for a moment while the return is dropped
-  or taken back. Delete them if you do not want them. In a repository that was there before, git works on the files and
-  says itself what it could not do, and taking a return back there can still end with the error of the system.
+  be put back. The same goes for a handover that cannot read its own notes in the staging folder, or finds a damaged
+  field in them (for the list of what it had put into a new folder see the next point), and for a file that seemed to
+  be changed or could not be read because its folder was closed at that moment. The handover ends then, says which
+  folder or file it was and where the files from before are, and needs you.
+  What the handover had only prepared for a new folder (a hidden folder `.ctxh-…` beside its place) can stay when it is
+  dropped while the folder it is in may not be changed or entered. The message says where it is. It says that too when
+  something else holds the end of the handover up, or when the handover ends and needs you: until then, or until you
+  delete it, a new folder that was taken back is under that name, or under `.ctxh-….gone` when its deletion had begun.
+  While Hermes may not enter the folder it is in, nobody can look which it is: then the message names both, and says
+  that it can be back at its place or beside it. While a handover waits because Hermes may not use a folder, the message
+  can leave out a new folder that could not be put back. Two other things can stay without a word. A single prepared
+  file (`.notes.txt.ctxh-…`) does when it is dropped while its folder may be read and not changed. And a new file of a
+  return does when it cannot be read for a moment while the return is dropped or taken back. Delete them if you do not
+  want them. In a repository that was there before, git works on the files and says itself what it could not do, and
+  taking a return back there can still end with the error of the system.
   The undo reads what came before it takes it from its place, and once more when the files from before are back. A file
   somebody has changed in between is kept, also when its size and its time are the same, and so is one that cannot be
   read by then. The message says where it lies, at every try: move it away and try again.
@@ -359,11 +407,10 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   a setting or something you staged. Nothing in it is deleted then, the handover ends, the session is free where it came
   from, and the message names the folder and up to five things that are not as they were. The same when Hermes may not
   read or change something in it, and when another folder lies in its place. To have looked at it is no change, and
-  neither is another time of a file or a `git status` (on Windows one that writes the index anew is: the folder stays
-  then, and is named). The next handover of the project goes to a new folder beside it. Delete the one you do not want.
-  A project that has an entry of its own named `.ctxh-gone` stays there too, and the message names that entry. Only when
-  that entry is an empty folder and Hermes was stopped while the new folder was being removed, the new folder can go
-  at the next start after all, like one in which nothing was changed.
+  neither is another time of a file or a `git status`. Git gives `.git/index` the permissions of the program that
+  asked (its umask) when it writes that file anew. So other permissions of that one file do not keep the folder when
+  it was written anew since, also when they are yours: nothing shows whose they are. The next handover of the project
+  goes to a new folder beside it. Delete the one you do not want.
   A folder that you moved or renamed as a whole stays where it is now, and nothing is said about it. When you have put a
   link or another folder in its place, that stays too, and the message names it.
   Each file is read once more right before it is deleted. When a program that is in the folder puts something there in
@@ -373,12 +420,27 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   when somebody moves a folder out of the new one in that moment and puts a link in its place, nothing behind the link is
   touched, and what he has moved loses one file at most, the one that is deleted just then. What cannot be
   deleted stays, and the message says where. On a disk that cannot give a file two names, a file that is made in the
-  very moment in which another one gets its name back can be replaced. On Windows the plugin goes by the path there, and
-  can follow a link that is put in place in that very moment. None of this has ever run on Windows.
-  The folder stays too when nothing shows any more what the handover had put there: it was prepared by 0.1.21 or older,
-  or the notes about it in the staging folder are gone, damaged or cannot be read. (Notes that somebody changed by hand
-  so that a number in them is too large for the system end the undo with the error of the system until they are
-  repaired or removed; the folder stays then too.) A copy that was only prepared and never was at its place (`.ctxh-…` beside it) is deleted without a look, as before.
+  very moment in which another one gets its name back can be replaced. On Windows the plugin goes by the path there.
+  It asks for a link at every folder on the way before it goes through a folder, and once more before it deletes a
+  file, and can follow a link that is put in place between that question and the step. None of this has ever run on
+  Windows; on Linux it was tested with the other separator and without the calls that Windows lacks.
+  While it is deleted, the plugin has a folder of its own in it: `.ctxh-gone-…`, with a mark that is drawn for every new
+  folder. When Hermes is stopped then, the next try deletes that one when it is empty. The plugin knows it by its name:
+  an empty folder that you make with just that name can go too. An empty folder of another name that did not come with
+  the project is yours, also `.ctxh-gone`: it stays, and what is left goes back to its place with it. An empty folder
+  that you make beside that place, under the hidden name the new folder has while it is taken back (`.ctxh-…` or
+  `.ctxh-….gone`), stays too, and the message names it. Not when the new folder stays at its place because it was
+  changed, or never was there: then what lies under `.ctxh-…` is deleted by its name, with what is in it, and nothing is
+  said. When yours has the first of these names before the new folder is taken back, that one stays at its place. The
+  plugin tells yours from the new folder by the inode and by the time it was made. Where the file system does not say
+  that time and gives the same inode again, it cannot. When 0.1.22 had prepared the new folder, none of that is written
+  down: then an empty `.ctxh-gone` that only its owner may enter counts for the plugin's, and an empty `.ctxh-….gone`
+  for the new folder.
+  The folder stays too when nothing shows any more what the handover had put there: it was prepared by 0.1.21 or
+  older, or the notes about it in the staging folder are gone, cannot be read, or are damaged in a way the plugin can
+  tell (also a single number in them). Damage that still reads like a right value is not noticed: the folder goes only
+  when everything in it is as the list says. A copy that was only prepared and never was at its place (`.ctxh-…` beside it) is deleted without a look, as
+  before.
   Reading takes time. In our test a folder of 10 000 files needed about a second and a half longer to go away.
 - **Single files beside the project, and files of the Hermes folder,** need a disk that can give a file two names. On
   another one the handover fails there with the error of the system (for example `PermissionError`), and replaces nothing.
@@ -433,8 +495,10 @@ Everything this version does not do, or does only partly. Words such as *dialer*
   takes the files away. One you marked there by hand and deleted looks the same: it is not named, and uncommitted
   changes to it on the machine that gets the project back are lost.
 - **A session folder that is a link to another folder of the Hermes home** (`cache/spillover` to a shared folder there)
-  counts as Hermes' own: its files stay behind, are named, and no option releases them. A link to another disk, or to
-  the folder of the same name in another profile, is followed.
+  counts as Hermes' own: its files stay behind, are named, and no option releases them. A link to another disk, or to a
+  folder whose path ends in the same names (`cache/spillover`), in this or another profile, is followed. When that
+  folder lies in a credential folder of a Hermes home, one of the plugin's list or one that only the running Hermes
+  lists, its files stay behind, too, and no option releases them.
 - **Your own git filters run without your environment.** git runs with a small fixed set of environment variables
   (see **Commands** under [Disclosure](security.md#disclosure)). A clean filter from your own git configuration that takes its keys from
   environment variables (for example an encryption filter for sops) runs without them while the plugin packs a

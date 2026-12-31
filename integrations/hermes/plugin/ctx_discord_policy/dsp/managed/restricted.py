@@ -372,7 +372,7 @@ def context(home: Optional[Path], platform_plugins: Optional[Iterable[str]] = No
     put there (:func:`defaults_to_turn_off`) may stay in ``plugins.enabled`` while ``plugins.disabled`` names them;
     a speech provider counts only where this Hermes ships it as its own (``hermes_api.builtin_speech_providers``);
     ``defaults``: Hermes' own (``hermes_api.default_config``); ``browser_folder``: :func:`browser_folder_problem` for
-    ``home``."""
+    ``home``; ``left_core``: the platforms that left this Hermes' core (``hermes_api.left_core_platforms``)."""
     quiet, off = _split_defaults(_installed_defaults(home))
     defaults = frozenset(quiet)
     stt, tts = hermes_api.builtin_speech_providers()
@@ -385,7 +385,8 @@ def context(home: Optional[Path], platform_plugins: Optional[Iterable[str]] = No
         defaults_off=off,
         stt_providers=stt, tts_providers=tts,
         defaults=hermes_api.default_config(),
-        browser_folder=partial(browser_folder_problem, home) if home is not None else None)
+        browser_folder=partial(browser_folder_problem, home) if home is not None else None,
+        left_core=hermes_api.left_core_platforms())
 
 
 def _resolver_view(config: Optional[dict[str, Any]]) -> dict[str, Any]:

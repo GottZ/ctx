@@ -539,6 +539,48 @@ def test_deaths_from_outside_say_nothing_about_the_folder(make, which):
     assert world.ask("two")["text"] == "heard 2" and "new folder" not in world.log()
 
 
+@pytest.mark.parametrize("how, exit", [("abort", -6), ("crash", -11), ("error", 1)])
+def test_one_that_breaks_off_with_its_memory_full_is_counted(make, how, exit):
+    """However it does: a library that gets none aborts the process, a stack that cannot grow ends it, and so does an error nobody
+    caught. What a member reads is what one reads whenever it ends. Something in its folder may be what fills it: after so many in a
+    row that answered nobody a new one is tried, where the operator allows that, as after any other end of its own."""
+    world = make({"member_lives_before_new_folder": 3, "member_memory_mb": 1024})
+    world.broker.start()
+    assert world.until("up", 20)["out_of_memory"] == 0
+    for ends in range(1, 4):
+        assert "trying a new folder" not in world.log()
+        said = world.ask(f"BREAK {how} full", f"s{ends}")
+        assert "interrupted" in said["text"] and said["done"]
+        status = world.until("up", 20, starts=ends + 1)
+        assert status["out_of_memory"] == ends, world.log()
+        assert world.log().count(f"is gone: it ended by itself (exit {exit}); its memory (member_memory_mb) had been full") == ends
+    assert "3 in a row answered nobody; trying a new folder" in world.log()
+    assert world.ask("next", "after")["text"] == "heard 1" and len(world.aside()) == 1
+
+
+@pytest.mark.parametrize("what", ["abort never", "abort was", "error never", "wait full"])
+def test_an_end_that_is_not_for_want_of_memory_is_not_counted(make, what):
+    """One that never had too little, or not for longer than an end takes; and one that a signal of somebody else ends while it is full."""
+    world = make({"member_memory_mb": 1024})
+    world.broker.start()
+    pid = world.until("up", 20)["pid"]
+    asked = world.ask_meanwhile(f"BREAK {what}", "s1")
+    if what == "wait full":
+        for number in (signal.SIGTERM, signal.SIGKILL):
+            until = time.monotonic() + 5
+            while not (world.home / "full").exists() and time.monotonic() < until:
+                time.sleep(0.02)
+            (world.home / "full").unlink()
+            time.sleep(0.3)                             # it is looked at in the meantime
+            os.kill(pid, number)
+            assert "interrupted" in asked.answer(5)["text"]
+            pid = world.until("up", 20, starts=2 if number == signal.SIGTERM else 3)["pid"]
+            asked = world.ask_meanwhile(f"BREAK {what}" if number == signal.SIGTERM else "next", "s1")
+    assert asked.answer(10)["done"]
+    status = world.until("up", 20, starts=3 if what == "wait full" else 2)
+    assert status["out_of_memory"] == 0 and "had been full" not in world.log(), world.log()
+
+
 def test_the_runs_go_with_the_folder_they_are_in(make):
     world = make({"member_lives_before_new_folder": 1}, start="exit")
     left = {"runs": {"k": {"session": "s9", "by": "m", "run_id": "run_of_the_old_folder"}}, "names": {}}

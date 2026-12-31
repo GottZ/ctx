@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import subprocess
 import time
 
 import pytest
 
-from ctx_handover.engine import gitops, gitpack
+from ctx_handover.engine import gitops, gitpack, policy
 from ctx_handover.engine.errors import PolicyDenied
 from ctx_handover.tests.fakes.repo_builder import RepoBuilder, dir_fingerprint
 from ctx_handover.tests.unit.E._support import AT, apply_fresh, build_mixed, make_cfg, pack
@@ -135,6 +136,102 @@ def test_pack_denied_untracked_staged_and_stash_secret(git, user_home, staging, 
     probe = git.run(["cat-file", "-e", secret_stash], cwd=dest, spec=gitops.RECEIVED, check=False)
     assert probe.returncode != 0
     assert not (dest / ".env").exists() and not (dest / ".env.local").exists()
+
+
+def test_pack_what_a_credential_folder_of_the_home_leads_to(git, user_home, staging, cfg, store):
+    """★ ``~/.aws`` is a link into the repository: the untracked file there stays and is named, and so do the changes of
+    the one git tracks, whose committed version travels, as in a folder of that name."""
+    r = RepoBuilder.init(user_home / "dots")
+    r.write("README", "x\n")
+    r.write("aws/tracked.db", "committed\n")
+    r.write("aws/changed.db", "committed\n")
+    r.commit_all("c1")
+    r.write("aws/changed.db", "changed\n")
+    r.write("aws/untracked.db", "new\n")
+    r.write("other.txt", "new\n")
+    os.symlink(r.root / "aws", user_home / ".aws")
+    res, item = pack(git, r.root, staging, cfg, store)
+    assert {(n.path, n.why) for n in res.excluded} == {("aws/changed.db", "secret"), ("aws/untracked.db", "secret")}
+    assert any(w.startswith("aws/changed.db looks like a secret file, but git tracks it") for w in res.warnings)
+    dest = apply_fresh(git, store, item, user_home / "there" / "dots", cfg)
+    here = {p.name: p.read_text() for p in (dest / "aws").iterdir()}
+    assert here == {"tracked.db": "committed\n", "changed.db": "committed\n"}
+    assert (dest / "other.txt").read_text() == "new\n"
+
+
+@pytest.mark.parametrize(
+    ("link", "folder", "why"),
+    [
+        (".netrc", False, "secret"),
+        (".config/gh/hosts.yml", False, "secret"),
+        (".ssh/config.d", True, "secret"),
+        ("HERMES/honcho.json", False, "hermes"),
+        ("HERMES/pairing", True, "hermes"),
+    ],
+)
+def test_pack_what_a_link_at_a_credential_place_leads_to(
+    link, folder, why, git, user_home, hermes_home, staging, cfg, store
+):
+    """★ A file, or a folder in a store, that is a link into the repository. What git does not track there stays, and so
+    do the changes of what it tracks, staged or not; both are named. What git tracks unchanged travels."""
+    r = RepoBuilder.init(user_home / "dots")
+    r.write("README", "x\n")
+    r.write("kept/tracked.db", "committed\n")
+    r.write("kept/changed.db", "committed\n")
+    r.commit_all("c1")
+    held = ["kept/changed.db", "kept/staged.db", "kept/untracked.db"] if folder else ["kept/untracked.db"]
+    for rel in held:
+        r.write(rel, "new\n")
+    if folder:
+        r.add("kept/staged.db")
+    r.write("other.txt", "new\n")
+    at = hermes_home / link.removeprefix("HERMES/") if link.startswith("HERMES/") else user_home / link
+    at.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(r.root / ("kept" if folder else "kept/untracked.db"), at)
+    res, item = pack(git, r.root, staging, cfg, store)
+    assert {(n.path, n.why) for n in res.excluded} == {(rel, why) for rel in held}
+    dest = apply_fresh(git, store, item, user_home / "there" / "dots", cfg)
+    here = {p.name: p.read_text() for p in (dest / "kept").iterdir()}
+    assert here == {"tracked.db": "committed\n", "changed.db": "committed\n"}
+    assert (dest / "other.txt").read_text() == "new\n"
+
+
+def test_pack_a_changed_file_a_link_at_a_credential_place_leads_to(git, user_home, staging, cfg, store):
+    """★ ``~/.netrc`` leads to a file git tracks: its change stays, the committed version travels, and a warning says
+    so. ``--include-secret`` on its path takes the change along."""
+    r = RepoBuilder.init(user_home / "dots")
+    r.write("net", "committed\n")
+    r.commit_all("c1")
+    r.write("net", "changed\n")
+    os.symlink(r.root / "net", user_home / ".netrc")
+    res, item = pack(git, r.root, staging, cfg, store)
+    assert [(n.path, n.why) for n in res.excluded] == [("net", "secret")]
+    assert any(w.startswith("net looks like a secret file, but git tracks it") for w in res.warnings)
+    dest = apply_fresh(git, store, item, user_home / "there" / "dots", cfg)
+    assert (dest / "net").read_text() == "committed\n"
+    lifted = dataclasses.replace(cfg, include_secret=frozenset({str(r.root / "net")}))
+    res, _item = pack(git, r.root, staging / "again", lifted, store)
+    assert res.excluded == ()
+
+
+def test_pack_looks_at_the_credential_places_a_fixed_number_of_times(git, user_home, staging, cfg, store, monkeypatch):
+    """★ However many files are new or changed: once in each look at the repository."""
+    walks = []
+    real = policy._credential_identities
+    monkeypatch.setattr(policy, "_credential_identities", lambda *a: walks.append(1) or real(*a))
+    r = RepoBuilder.init(user_home / "dots")
+    counts = []
+    for files in (2, 40):
+        for n in range(files):
+            r.write(f"t{n}.txt", "committed\n")
+        r.commit_all(f"c{files}")
+        for n in range(files):
+            r.write(f"t{n}.txt", f"changed {files}\n")
+            r.write(f"u{n}.txt", "new\n")
+        walks.clear()
+        pack(git, r.root, staging / str(files), cfg, store)
+        counts.append(len(walks))
+    assert counts == [2, 2]  # before git reads the files, and after
 
 
 def test_pack_include_secret_releases_named_path(git, user_home, staging, hermes_home, store):
