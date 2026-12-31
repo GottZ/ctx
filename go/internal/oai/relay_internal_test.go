@@ -13,11 +13,14 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/GottZ/ctx/internal/dispatch"
+	"github.com/GottZ/ctx/internal/testgoroutine"
 )
 
 // relayChunk is chunk number i of length n: the number in its first 8 bytes,
@@ -542,8 +545,14 @@ func waitRelay(rl *streamRelay, cond func() bool) bool {
 // the capAt seam between taking a record and writing it; close() must not
 // return while it is parked, and once it is released close() returns with no
 // goroutine left in the writer's run. Red with close() without the join: it
-// returns at once, the writer still parked.
+// returns at once, the writer still parked. Only a writer this test started
+// counts (relayRuns).
 func TestRelayCloseJoinsTheWriter(t *testing.T) {
+	synctest.Test(t, testRelayCloseJoinsTheWriter)
+}
+
+func testRelayCloseJoinsTheWriter(t *testing.T) {
+	base := testgoroutine.Take()
 	rec := httptest.NewRecorder()
 	sw := newStreamWriter(rec, Settings{}, func(error) {}, func() http.Header { return http.Header{} })
 	ctx, cancel := context.WithCancelCause(context.Background())
@@ -560,7 +569,7 @@ func TestRelayCloseJoinsTheWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-entered
-	if n := relayRuns(); n != 1 {
+	if n := relayRuns(base); n != 1 {
 		close(release)
 		t.Fatalf("%d goroutines in the relay's run while its writer is parked, want 1 (the count sees it)", n)
 	}
@@ -569,7 +578,123 @@ func TestRelayCloseJoinsTheWriter(t *testing.T) {
 	go func() { c.close(); close(closed) }()
 	select {
 	case <-closed:
-		n := relayRuns()
+		n := relayRuns(base)
+		close(release)
+		t.Fatalf("close() returned while the relay's writer is parked (%d goroutines in its run) — no join", n)
+	case <-time.After(500 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("close() did not return after the writer was released")
+	}
+	// A stretch of the bubble's clock before the count: a timer due within it
+	// has fired and a writer on its way out has left run. Neither close() nor
+	// the relay arms a timer, so the stretch is the longest one a stream arms
+	// by a constant: its commit's (streamWriter.arm), StreamCommitGraceCeiling
+	// at most. Wait does not move that clock, it returns once every other
+	// goroutine of the bubble has ended or is durably blocked.
+	time.Sleep(StreamCommitGraceCeiling)
+	synctest.Wait()
+	if n := relayRuns(base); n != 0 {
+		t.Fatalf("%d goroutines in the relay's run after close(), want 0", n)
+	}
+	if strings.Contains(rec.Body.String(), `"parked"`) {
+		t.Fatal("the parked record was written after close()")
+	}
+}
+
+// TestRelayCloseReturnsInRealTime is TestRelayCloseJoinsTheWriter's half that
+// a synctest bubble cannot see: its clock stands still while a goroutine is in
+// a system call or computes. close() on a writer that still runs returns, and
+// the writer leaves run, within the time dispatch gives the same latency, a
+// canceled run's way back (PreemptReleaseTimeout: healthy in milliseconds).
+// Red with a close() or a writer's end that takes longer. close() waits in
+// join before the writer is released, so the path is the one without wait. The
+// writer is parked where that test parks it, before its write, so what it does
+// after the release and what lifts the write cap are measured too.
+func TestRelayCloseReturnsInRealTime(t *testing.T) {
+	bound := dispatch.DefaultSettings().PreemptReleaseTimeout
+	base := testgoroutine.Take()
+	sw := newStreamWriter(httptest.NewRecorder(), Settings{}, func(error) {}, func() http.Header { return http.Header{} })
+	ctx, cancel := context.WithCancelCause(context.Background())
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	capAt := func(at time.Time) {
+		if !at.IsZero() {
+			once.Do(func() { close(entered); <-release })
+		}
+		sw.capWrites(at)
+	}
+	rl := newStreamRelay(time.Time{}, make([]byte, 1<<10), sw.frame, ctx.Done(), cancel, drainMeter{rate: 1024, window: time.Second}, capAt)
+	if err := rl.put([]byte(`{"parked":"chunk"}`)); err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	poll := func(cond func() bool) bool {
+		for deadline := time.Now().Add(bound); !cond(); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				return false
+			}
+		}
+		return true
+	}
+	closed := make(chan struct{})
+	go func() { (&chatCall{ctx: ctx, cancel: cancel, relay: rl, sse: sw}).close(); close(closed) }()
+	joining := poll(func() bool {
+		for _, g := range base.New(testgoroutine.Dump()) {
+			if strings.Contains(g.Stack, "[chan receive") && strings.Contains(g.Stack, "oai.(*streamRelay).join(") {
+				return true
+			}
+		}
+		return false
+	})
+	close(release)
+	if !joining {
+		t.Fatalf("close() does not wait in the relay's join after %v, its writer parked", bound)
+	}
+	select {
+	case <-closed:
+	case <-time.After(bound):
+		t.Fatalf("close() did not return within %v of the writer's release", bound)
+	}
+	if !poll(func() bool { return relayRuns(base) == 0 }) {
+		t.Fatalf("%d goroutines in the relay's run %v after close(), want 0", relayRuns(base), bound)
+	}
+}
+
+// TestRelayCloseJoinsTheWriterParkedInRealTime is TestRelayCloseJoinsTheWriter
+// outside the bubble: its writer stays parked for 500 ms of real time, which
+// the bubble's clock skips.
+func TestRelayCloseJoinsTheWriterParkedInRealTime(t *testing.T) {
+	base := testgoroutine.Take()
+	rec := httptest.NewRecorder()
+	sw := newStreamWriter(rec, Settings{}, func(error) {}, func() http.Header { return http.Header{} })
+	ctx, cancel := context.WithCancelCause(context.Background())
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	capAt := func(at time.Time) {
+		if !at.IsZero() {
+			once.Do(func() { close(entered); <-release })
+		}
+		sw.capWrites(at)
+	}
+	rl := newStreamRelay(time.Time{}, make([]byte, 1<<10), sw.frame, ctx.Done(), cancel, drainMeter{rate: 1024, window: time.Second}, capAt)
+	if err := rl.put([]byte(`{"parked":"chunk"}`)); err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	if n := relayRuns(base); n != 1 {
+		close(release)
+		t.Fatalf("%d goroutines in the relay's run while its writer is parked, want 1 (the count sees it)", n)
+	}
+	c := &chatCall{ctx: ctx, cancel: cancel, relay: rl, sse: sw}
+	closed := make(chan struct{})
+	go func() { c.close(); close(closed) }()
+	select {
+	case <-closed:
+		n := relayRuns(base)
 		close(release)
 		t.Fatalf("close() returned while the relay's writer is parked (%d goroutines in its run) — no join", n)
 	case <-time.After(500 * time.Millisecond):
@@ -582,9 +707,9 @@ func TestRelayCloseJoinsTheWriter(t *testing.T) {
 	}
 	// The writer's last act in run is to say that it is done; on a busy core it
 	// stands in run a moment longer (issue #369).
-	for deadline := time.Now().Add(5 * time.Second); relayRuns() != 0; time.Sleep(time.Millisecond) {
+	for deadline := time.Now().Add(5 * time.Second); relayRuns(base) != 0; time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatalf("%d goroutines in the relay's run after close(), want 0", relayRuns())
+			t.Fatalf("%d goroutines in the relay's run after close(), want 0", relayRuns(base))
 		}
 	}
 	if strings.Contains(rec.Body.String(), `"parked"`) {
@@ -592,13 +717,14 @@ func TestRelayCloseJoinsTheWriter(t *testing.T) {
 	}
 }
 
-// relayRuns counts the goroutines inside the relay writer's run.
-func relayRuns() int {
-	buf := make([]byte, 1<<22)
-	buf = buf[:runtime.Stack(buf, true)]
+// relayRuns counts the goroutines inside the relay writer's run that the test
+// started since base. A relay's wait returns on the last statement of the
+// writer, and the writer stands in run a moment longer: that of an earlier
+// test's relay is in base and never counts.
+func relayRuns(base testgoroutine.Baseline) int {
 	n := 0
-	for _, g := range strings.Split(string(buf), "\n\n") {
-		if strings.Contains(g, "oai.(*streamRelay).run(") {
+	for _, g := range base.New(testgoroutine.Dump()) {
+		if strings.Contains(g.Stack, "oai.(*streamRelay).run(") {
 			n++
 		}
 	}
