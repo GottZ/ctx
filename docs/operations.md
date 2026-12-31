@@ -914,16 +914,18 @@ Once the place is in the catalog, a disk that is not mounted, or a setting that 
 - **It cannot be packed** (the directory is broken for good, or the day is not one chunk): repair or replace the directory, or raise `archive.max_bytes` until you have. To give the day up instead, so that **no copy of it is left**, take it out by hand. The same goes for a day that [was to be packed](#packing-a-day-into-a-file-manage-call-archive-offload); its `reason` in `owed_days` has the statement with its date:
 
 ```sql
-BEGIN;
+BEGIN ISOLATION LEVEL READ COMMITTED;
 SELECT pg_advisory_xact_lock(hashtext('ctx:archive-erase'), 0);
+LOCK TABLE context_call_archive_cold IN SHARE MODE;
 SELECT drop_chunks('context_call_archive', newer_than => timestamptz '2026-12-10Z', older_than => timestamptz '2026-12-11Z')
  WHERE NOT EXISTS (SELECT 1 FROM context_call_archive_cold f WHERE f.range_start < '2026-12-11Z' AND f.range_end > '2026-12-10Z'
    AND (f.state IN ('packed', 'cold', 'empty') OR f.state = 'packing' AND f.part = 1) AND (f.state = 'packing' AND f.attempt IS NULL) IS NOT TRUE);
-DELETE FROM context_call_archive_cold WHERE state = 'packing' AND attempt IS NULL AND part = 1 AND range_start = '2026-12-10Z';
+DELETE FROM context_call_archive_cold WHERE id IN (SELECT id FROM context_call_archive_cold
+ WHERE state = 'packing' AND attempt IS NULL AND part = 1 AND range_start = '2026-12-10Z' FOR UPDATE SKIP LOCKED);
 COMMIT;
 ```
 
-The `DELETE` finds a row only for a day that was to be packed. `drop_chunks` names the chunk that it took. **If it names none, it took nothing,** for one of these reasons:
+The `LOCK TABLE` keeps a packing run from taking the day up in between: it waits, and finds no rows. The `DELETE` finds a row only for a day that was to be packed, and leaves one that a run has locked to that run. `drop_chunks` names the chunk that it took. **If it names none, it took nothing,** for one of these reasons:
 
 - A file has the day by now, or had it. The statement leaves such a day alone, because rows that came after the file are in no file. To give it up all the same, set the `state` of the file's row in `context_call_archive_cold` to `expired`: then the day goes for its age or size.
 - The day is in `owed_days` with an `attempt`: a run is at it, or nothing has cleared that run yet, so its files stay, or this instance has no directory. Look at them first, they can be the only copy of rows, and remove them; then put `= '<attempt>'` for `IS NULL` at both places, as the day's `reason` does.

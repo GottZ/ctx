@@ -391,8 +391,8 @@ func TestAnOwedDayIsNamedAtOnce(t *testing.T) {
 					t.Errorf("an instance without a directory: %v", says)
 				}
 				// What it says does what it says: the day goes.
-				first, statement, _ := strings.Cut(says[60], "BEGIN; ")
-				if statement = "BEGIN; " + statement; !strings.Contains(first, "ctx-callarchive adopt") {
+				first, statement, _ := strings.Cut(says[60], "BEGIN ")
+				if statement = "BEGIN " + statement; !strings.Contains(first, "ctx-callarchive adopt") {
 					t.Errorf("the day is given up before a forgotten file was looked for: %s", first)
 				}
 				if _, err := f.pool.Exec(ctx, statement, pgx.QueryExecModeSimpleProtocol); err != nil { // several in one, as psql sends them

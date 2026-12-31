@@ -302,3 +302,100 @@ func TestADayIsNotGivenUpByAnOldStatement(t *testing.T) {
 		})
 	}
 }
+
+// giveUp runs the statement of the day that is 60 days old beside the test.
+func (f *catalogFixture) giveUp(ctx context.Context, attempt string) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.pool.Exec(ctx, store.GiveUpSQL(day(60), attempt), pgx.QueryExecModeSimpleProtocol)
+		done <- err
+	}()
+	return done
+}
+
+// TestNoRunTakesUpADayThatIsGivenUp: the statement has looked into the catalog and waits for
+// a reader of the day. A run that would take the day up now waits, and comes when it is gone.
+func TestNoRunTakesUpADayThatIsGivenUp(t *testing.T) {
+	ctx, stop := context.WithTimeout(context.Background(), time.Minute)
+	defer stop()
+	f := newCatalogFixture(t, true, 60, 3)
+	chunk := f.chunk(t, 60)
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(ctx, `LOCK TABLE `+chunk+` IN ACCESS SHARE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	done := f.giveUp(ctx, "IS NULL")
+	for waits := false; !waits; time.Sleep(time.Millisecond) {
+		if err := f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND locktype = 'relation' AND relation = $1::text::regclass)`, chunk).Scan(&waits); err != nil {
+			t.Fatal(err)
+		}
+	}
+	soon, cancel := context.WithTimeout(ctx, record.LockWait/10)
+	defer cancel()
+	if _, err := f.pool.Exec(soon, `INSERT INTO context_call_archive_cold (id, range_start, range_end, state, attempt) VALUES (gen_random_uuid(), $1, $2, 'packing', gen_random_uuid())`, day(60), day(59)); err == nil {
+		t.Error("a run has taken the day up while it goes")
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if left := f.ages(t); !slices.Equal(left, []int{3}) {
+		t.Errorf("left %v", left)
+	}
+}
+
+// TestADayIsGivenUpBesideItsRun: the attempt that the statement names is being cleared
+// (it writes to the catalog next) or published (it takes the erase lock next), with its entry
+// locked. Neither waits for the other in a circle: the day goes, and the entry is the run's.
+func TestADayIsGivenUpBesideItsRun(t *testing.T) {
+	const attempt = "00000000-0000-4000-8000-000000000001"
+	for name, next := range map[string]string{
+		"cleared":   `UPDATE context_call_archive_cold SET attempt = NULL`,
+		"published": record.EraseLockSQL,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, stop := context.WithTimeout(context.Background(), time.Minute)
+			defer stop()
+			f := newCatalogFixture(t, true, 60, 3)
+			testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), State: "packing"})
+			f.exec(t, `UPDATE context_call_archive_cold SET attempt = $1::uuid`, attempt)
+			tx, err := f.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(context.Background()) }()
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM context_call_archive_cold FOR UPDATE`); err != nil {
+				t.Fatal(err)
+			}
+			done := f.giveUp(ctx, "= '"+attempt+"'")
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Error(err)
+				}
+			case <-time.After(4 * record.LockWait):
+				t.Error("the statement waits for the run")
+				if _, err := tx.Exec(ctx, next); err != nil {
+					t.Errorf("the run: %v", err)
+				}
+				_ = tx.Rollback(ctx)
+				t.Fatalf("the statement: %v", <-done)
+			}
+			if _, err := tx.Exec(ctx, next); err != nil {
+				t.Errorf("the run: %v", err)
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Error(err)
+			}
+			if left := f.ages(t); !slices.Equal(left, []int{3}) {
+				t.Errorf("left %v", left)
+			}
+		})
+	}
+}

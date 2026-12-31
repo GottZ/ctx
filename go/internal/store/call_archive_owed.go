@@ -87,10 +87,14 @@ const EntryOfDay = `(f.state IN ('packed', 'cold', 'empty') OR f.state = 'packin
 // comes first, as for everything that moves a day, and the entry last: the janitor asks for
 // it behind the chunk (record, dropUnpacked). The statement can be older than what became
 // of the day, so behind the lock it asks as the janitor does, and any other entry keeps the
-// day: a file can have it by now, and not the rows that came after it.
+// day: a file can have it by now, and not the rows that came after it. The catalog is closed
+// to writers before that look (SHARE), as by the janitor, so a run that takes the day up is
+// seen, or comes when the day is gone, and finds no row. Whoever has the entry locked, to
+// publish or to clear its attempt, waits for one of these locks: the entry is left to that
+// run then, which finds the day gone.
 func GiveUpSQL(day time.Time, attempt string) string {
 	from, to := day.UTC().Format(time.DateOnly), day.UTC().AddDate(0, 0, 1).Format(time.DateOnly)
-	return fmt.Sprintf(`BEGIN; SELECT pg_advisory_xact_lock(hashtext('ctx:archive-erase'), 0); SELECT drop_chunks('context_call_archive', newer_than => timestamptz '%[1]sZ', older_than => timestamptz '%[2]sZ') WHERE NOT EXISTS (SELECT 1 FROM context_call_archive_cold f WHERE f.range_start < '%[2]sZ' AND f.range_end > '%[1]sZ' AND `+EntryOfDay+` AND (f.state = 'packing' AND f.attempt %[3]s) IS NOT TRUE); DELETE FROM context_call_archive_cold WHERE state = 'packing' AND attempt %[3]s AND part = 1 AND range_start = '%[1]sZ'; COMMIT`, from, to, attempt)
+	return fmt.Sprintf(`BEGIN ISOLATION LEVEL READ COMMITTED; SELECT pg_advisory_xact_lock(hashtext('ctx:archive-erase'), 0); LOCK TABLE context_call_archive_cold IN SHARE MODE; SELECT drop_chunks('context_call_archive', newer_than => timestamptz '%[1]sZ', older_than => timestamptz '%[2]sZ') WHERE NOT EXISTS (SELECT 1 FROM context_call_archive_cold f WHERE f.range_start < '%[2]sZ' AND f.range_end > '%[1]sZ' AND `+EntryOfDay+` AND (f.state = 'packing' AND f.attempt %[3]s) IS NOT TRUE); DELETE FROM context_call_archive_cold WHERE id IN (SELECT id FROM context_call_archive_cold WHERE state = 'packing' AND attempt %[3]s AND part = 1 AND range_start = '%[1]sZ' FOR UPDATE SKIP LOCKED); COMMIT`, from, to, attempt)
 }
 
 // adoptCommand says what a directory has that the catalog does not know, and with -apply
