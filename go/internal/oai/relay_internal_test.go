@@ -588,8 +588,13 @@ func testRelayCloseJoinsTheWriter(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("close() did not return after the writer was released")
 	}
-	// Wait returns once every goroutine of the bubble has ended or is blocked,
-	// one that a due timer started included: a writer still in run now stays.
+	// A stretch of the bubble's clock before the count: a timer due within it
+	// has fired and a writer on its way out has left run. Neither close() nor
+	// the relay arms a timer, so the stretch is the longest one a stream arms
+	// by a constant: its commit's (streamWriter.arm), StreamCommitGraceCeiling
+	// at most. Wait does not move that clock, it returns once every other
+	// goroutine of the bubble has ended or is durably blocked.
+	time.Sleep(StreamCommitGraceCeiling)
 	synctest.Wait()
 	if n := relayRuns(base); n != 0 {
 		t.Fatalf("%d goroutines in the relay's run after close(), want 0", n)
