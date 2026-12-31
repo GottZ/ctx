@@ -222,6 +222,11 @@ run budget handler-2 15m "$WORK/none.log"
 check "without a log there is nothing to add to the red step before" says 0 "no test ran"
 run budget handler-2 1h "$WORK/budget.log"
 check "a budget in another unit is refused" says 1 "want whole minutes"
+# Every package has the -timeout to itself, so a part with several leaves the
+# time of the longest, wherever in the log that is.
+log_of "$(printf 'ok  \texample.com/first\t300.0s\nok  \texample.com/handler\t450.0s')"
+run took 15m "$WORK/budget.log"
+check "the time a part leaves is that of its longest package" says 0 "450.0 900"
 
 # A slow runner or a package that grew. The part takes 360 s on a usual runner:
 # five tests with a row, 340 s together, and 20 s for the rest. The slowest
@@ -353,6 +358,14 @@ speed_of 3 8.00 8.00 8.00 8.00 50.00
 run record "$WORK"/speeds/[1-3]
 check "the record has the slowest runner of the runs" \
   diff "$RECORD" <(printf '%s\n' '# head' 'handler * 1.000' 'handler TestA 10.0' 'handler TestB 10.0' 'handler TestC 10.0' 'handler TestD 8.0' 'handler Slowest 2.00')
+# One run is one runner, and against its own seconds that is 1.00.
+run record "$WORK"/speeds/1
+check "a record from faster runners keeps the slowest one measured before" \
+  diff "$RECORD" <(printf '%s\n' '# head' 'handler * 1.000' 'handler TestA 10.0' 'handler TestB 10.0' 'handler TestC 10.0' 'handler TestD 10.0' 'handler Slowest 2.00')
+printf '%s\n' '# head' 'handler Slowest 1.50' 'store * 2.000' 'store Slowest 3.00' >"$RECORD"
+run record "$WORK"/speeds/[1-3]
+slower_than_before() { [ "$(grep Slowest "$RECORD")" = "$(printf '%s\n' 'handler Slowest 2.00' 'store Slowest 3.00')" ]; }
+check "a slower one than before takes its place, in the row of its own shard" slower_than_before
 unset RECORD
 
 # The production image, on numbers of parts of its own: the rows of its matrix,

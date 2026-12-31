@@ -430,10 +430,11 @@ nightly run either is red, so the issue of the red nightly opens:
   than recorded.
 - **"… is near its time limit": did this run come near the `-timeout`?** Its
   seconds count as they are. Near is the budget divided by the speed of the
-  slowest runner measured, the largest row `Slowest` in `test-parts.seconds`: a
-  package that takes so long on a usual runner runs into the `-timeout` on that
-  one. With 1.53 that is 588 of 900 s. `record` (step 2 below) measures it again
-  from the runs it reads.
+  slowest runner in the runs the record was written from, the largest row
+  `Slowest` in `test-parts.seconds`: a package that takes so long on a usual
+  runner runs into the `-timeout` on that one. With 1.65 that is 545 of 900 s.
+  `record` (step 2 below) measures it again from the runs it reads, and a larger
+  row that is there stays (delete it to measure it anew).
 
 If every test of a package gets slower by the same factor, that looks like a slow
 runner in each part. The parts have a runner each, so the job behind them (step
@@ -451,11 +452,14 @@ What to do, in this order:
    them, and the first of them there has its seconds. After another cut that is
    another test, with a small record or none.
 2. One part takes much longer than the others: the record is old. Write it anew
-   from the last runs of root, and commit it:
+   from the runs of root since the change that made it old, and commit it. With
+   fewer than three runs the median follows one of their runners, so wait for the
+   third. (The limit of 1000 is all that GitHub lists.)
 
    ```bash
+   since=2026-12-31 # the day of that change
    runs=$(mktemp -d /var/tmp/parts.XXXXXX)
-   gh run list --workflow ci.yml --branch root --event push --status success --limit 5 --json databaseId --jq '.[].databaseId' |
+   gh run list --workflow ci.yml --branch root --event push --status success --created ">=$since" --limit 1000 --json databaseId --jq '.[].databaseId' |
      xargs -I{} gh run download {} --pattern 'integration-tests-*' --dir "$runs/{}"
    bash .github/scripts/test-parts.sh record "$runs"/*
    ```

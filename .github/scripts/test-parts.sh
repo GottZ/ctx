@@ -213,8 +213,9 @@ budget_seconds() { # <-timeout>
 #
 # Did this run come near the -timeout? Its seconds count as they are, and the
 # runners say what near is: a package that takes budget / S on a usual runner
-# runs into the -timeout on the slowest one measured, which is S times as slow
-# (the largest row `Slowest` of the record, which cmd_record writes).
+# runs into the -timeout on the slowest runner in the runs the record was written
+# from, which is S times as slow (the largest row `Slowest`, which cmd_record
+# writes).
 cmd_budget() {
   local name=${1:?shard or part} budget log=${3:?go test log} level=${OVER_BUDGET:-warning} shard=${1%-[0-9]*} packages factor tests slowest slower
   budget=$(budget_seconds "${2:?-timeout}")
@@ -281,7 +282,8 @@ cmd_together() {
 # rows. Per test the median of the runs. The tests slower than the average of
 # the shard get a row, the others share the row `*`, their average. The row
 # `Slowest` is the slowest runner of these runs, as `budget` measures it: the
-# largest factor of their parts (no test has a name like that).
+# largest factor of their parts (no test has a name like that). A larger one that
+# is there stays: these runs may all have had faster runners.
 cmd_record() {
   local shard run d tmp runs factor slowest
   [ $# -gt 0 ] || fail "record: no directory"
@@ -327,7 +329,8 @@ cmd_record() {
         printf "%s * %.3f\n", shard, rest / others
       }' | LC_ALL=C sort >"$tmp/shard"
     cat "$tmp/shard" >>"$tmp/new"
-    slowest=0
+    slowest=$(awk -v shard="$shard" '$1 == shard && $2 == "Slowest" { print $3 }' "$RECORD")
+    slowest=${slowest:-0}
     while read -r d; do
       factor=$(RECORD="$tmp/shard" speed "$shard" <"$d")
       slowest=$(awk -v a="$slowest" -v b="${factor% *}" 'BEGIN { print (a > b ? a : b) }')
