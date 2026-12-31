@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -230,5 +231,26 @@ func TestPackExportPace(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if n := len(sets); n != 0 {
 		t.Errorf("the deadline was moved %d times after the stop", n)
+	}
+}
+
+// TestPackExportPaceAfterAWrite: a write that got through leaves a whole
+// window behind it, so the wait for the store that follows does not run into
+// the deadline the write started with; a write that failed leaves the answer
+// its deadline.
+func TestPackExportPaceAfterAWrite(t *testing.T) {
+	var sets []time.Time
+	p := &packExportPace{window: time.Hour, set: func(at time.Time) { sets = append(sets, at) }}
+	during := 0
+	if err := p.write(func() error { during = len(sets); time.Sleep(time.Millisecond); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if during != 1 || len(sets) != 2 || !sets[1].After(sets[0]) {
+		t.Fatalf("%d deadlines before the write, %d after it (%v): want one before and a later one after", during, len(sets), sets)
+	}
+	sets = nil
+	failed := errors.New("the client is gone")
+	if err := p.write(func() error { return failed }); !errors.Is(err, failed) || len(sets) != 1 {
+		t.Fatalf("a failed write: err %v, %d deadlines, want its error and the one deadline it started with", err, len(sets))
 	}
 }

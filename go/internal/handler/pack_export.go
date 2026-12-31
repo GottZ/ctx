@@ -119,12 +119,18 @@ type packExportPace struct {
 	set    func(time.Time)
 }
 
-// write runs one write to the client under a deadline of its own.
+// write runs one write to the client under a deadline of its own. A write
+// that got through leaves a whole window behind it: what follows may be a
+// wait for the store, and the deadline the write started with may be close.
 func (p *packExportPace) write(f func() error) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.set(time.Now().Add(p.window))
-	return f()
+	if err := f(); err != nil {
+		return err
+	}
+	p.set(time.Now().Add(p.window))
+	return nil
 }
 
 // keep moves the deadline on every interval, except while a write runs: a
