@@ -41,6 +41,7 @@ from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass
 
 from . import companions
+from .errors import ConflictError
 
 
 @dataclass(frozen=True)
@@ -107,13 +108,21 @@ def meant(name: bytes) -> bytes:
 
 def claimed(record: bytes) -> dict[bytes, int] | None:
     """The places beside which a step may have files under the names above, by their names in the project, each with
-    the inode of its folder when that was written down (0: there was none). None: there is no record."""
+    the inode of its folder when that was written down (0: there was none). None: there is no record. One that is
+    damaged does not say whose a file under one of these names is: ``ConflictError`` with ``needs_attention``."""
     try:
         with open(record, "rb") as fh:
             fields = fh.read().split(b"\0")
     except FileNotFoundError:
         return None
-    return {name: int(ino) for name, ino in zip(fields[::2], fields[1::2], strict=False)}
+    if fields == [b""]:
+        return {}
+    try:
+        return {name: int(ino) for name, ino in zip(fields[::2], fields[1::2], strict=True)}
+    except ValueError:
+        at = os.fsdecode(record)
+        told = f"the notes of the handover in {at} are damaged: they do not say any more which files it was moving"
+        raise ConflictError(told, kind="foreign", needs_attention=True, path=at[:300]) from None
 
 
 def claim(record: bytes | None, root: bytes, names: Iterable[bytes], arrives: Collection[bytes] = ()) -> bytes | None:

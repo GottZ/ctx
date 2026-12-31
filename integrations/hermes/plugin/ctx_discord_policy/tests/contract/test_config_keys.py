@@ -548,6 +548,31 @@ def test_every_toolset_hermes_reads_as_use_of_a_feature_that_left_its_core_is_re
             (name, row)
 
 
+def test_the_plugin_reads_from_hermes_rows_which_platforms_its_core_does_not_have(hermes):
+    """``hermes_api.left_core_platforms`` reads ``platform`` of every left-core row: there, and empty for a feature that is no
+    platform. A row without the field, or with one of another name, turns this red; the check refuses the toolsets of
+    ``allowed.LEFT_CORE_LATER`` then. Each platform the rows name is one Hermes' core ships no adapter of, and each of those
+    three is in one of the two: shipped, or named by a row."""
+    from dsp import hermes_api
+    from dsp.managed import allowed, restricted
+
+    try:
+        from hermes_cli.left_core_migration import LEFT_CORE
+    except ModuleNotFoundError as exc:                  # a Hermes without the mechanism; any other failure is red
+        if exc.name != "hermes_cli.left_core_migration":
+            raise
+        LEFT_CORE = ()
+    named = hermes_api.left_core_platforms()
+    hermes.write_report("left-core-platforms", {"named": sorted(named) if named is not None else None})
+    assert all(isinstance(row.platform, str) for row in LEFT_CORE)
+    assert named == {row.platform for row in LEFT_CORE if row.platform} == restricted.context(None).left_core
+    shipped, _aliases = hermes_api.bundled_platforms()
+    assert shipped and not named & shipped, sorted(named & shipped)
+    for name in sorted(allowed.LEFT_CORE_LATER):
+        platform = allowed.LEFT_CORE_TOOLSETS[name]
+        assert (platform in named) is not (platform in shipped), platform
+
+
 def test_the_gateway_blocks_hermes_reads_as_its_own_settings_are_no_platform_blocks_for_the_check(hermes):
     """``gateway.<key>`` with settings is locked as the block of a platform the check may not know, except where
     Hermes reads the key as a gateway setting of its own (``gateway/config_loader.py:_TOPLEVEL_BRIDGE``: ``stt``,

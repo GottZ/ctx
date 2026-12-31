@@ -15,6 +15,7 @@ State is plain attributes a test may change:
 ``llm``               the callable ``plugin_llm`` returns (None = unavailable)
 ``feature_overrides`` fields forced into ``features()``
 ``facts_overrides``   fields forced into ``host_facts()``
+``listed_dirs``       what ``credential_dirs`` answers: Hermes' list of the credential folders of a home
 ``mcp_grant_refusal`` ``None``, or the ``details.reason`` ``grant_mcp_server`` refuses with (``managed`` …)
 ``calls``             ``(name, args)`` of every call, in order
 
@@ -73,6 +74,7 @@ class FakeHost:
         self.llm: Callable[[str, list, dict, int], dict | None] | None = None
         self.feature_overrides: dict = {}
         self.facts_overrides: dict = {}
+        self.listed_dirs: object = ()
         self.mcp_grant_refusal: str | None = None
         self.calls: list[tuple[str, tuple]] = []
         self._real = {name: getattr(hostcompat, name) for name in public_functions()}
@@ -114,6 +116,10 @@ class FakeHost:
         """The isolated test ``HOME`` (``user_home``): the home ``~`` means for the profile (L3-F20)."""
         self._record("effective_home")
         return self.user_home
+
+    def credential_dirs(self) -> object:
+        self._record("credential_dirs")
+        return self.listed_dirs
 
     def hermes_paths(self) -> HermesPaths:
         self._record("hermes_paths")

@@ -7,7 +7,8 @@ of these has a picture that was sent in it, or a piece of one; and ``pictures`` 
 ``left`` (what lies where only failed turns leave something), ``pictures`` (how many the second Hermes keeps), ``waits`` (of how
 many the plugin there still waits to hear something), ``state``, ``starts`` (of a second Hermes, so far), ``ran_out`` (how many
 of these ended for want of memory), ``memory`` (the address
-space this one has, and the most it may have, in bytes)."""
+space this one has, and the most it may have, in bytes). Of the scenario without memory also ``ends``: how each second Hermes
+that is gone by then ended, as the broker's log has it, and the last that it printed."""
 
 from __future__ import annotations
 
@@ -116,11 +117,11 @@ _begin()
 '''
 
 
-def blank(mode: str, kind: str, side: int) -> bytes:
-    """A picture of many pixels in a small file."""
+def blank(mode: str, kind: str, pixels: int) -> bytes:
+    """A picture of many pixels in a small file, wider than the provider is said to take."""
     from PIL import Image
 
-    Image.new(mode, (side, side)).save(out := io.BytesIO(), kind)
+    Image.new(mode, (8100, pixels // 8100)).save(out := io.BytesIO(), kind)
     return out.getvalue()
 
 
@@ -198,6 +199,18 @@ def memory(pid) -> "list[int] | None":
         return None
 
 
+def ends(known: list = []) -> list[str]:
+    """Asked after each turn: the log of a second Hermes is there until the second one after it is started."""
+    log = whole.ROOT / "plugin-data" / "ctx_discord_policy" / "broker" / "broker.log"
+    gone = [line for line in log.read_text(encoding="utf-8").splitlines() if " is gone: " in line]
+    for line in gone[len(known):]:
+        printed = whole.RUN.parent / "second.log.1"     # the next one has begun a log of its own, or does so now
+        words = printed.read_text(encoding="utf-8", errors="replace") if printed.exists() else "(no log of it)"
+        broke = words.rfind("Fatal Python error")       # with what a library said right before, and where each thread was
+        known.append(f"{line}\n{words[max(broke - 500, 0):][:4000] if broke >= 0 else words[-3000:]}")
+    return known
+
+
 def in_folder() -> tuple[int, dict[str, int], list[str], int, set[str]]:
     size, own, left, pictures, seen = 0, dict.fromkeys(OWN, 0), [], 0, set()
     for top, _folders, names in os.walk(whole.RUN):
@@ -261,7 +274,8 @@ async def main(scenarios: list[str]) -> None:
         print(json.dumps({"scenario": scenario, "turn": text, "said": said, "requests": Model.requests, "last": Model.last,
                           "size": size, "own": own, "seen": sorted(seen), "left": left, "pictures": kept, "waits": waits(),
                           "seconds": round(time.monotonic() - began, 1),
-                          "state": second["state"], "starts": second["starts"], "ran_out": second["out_of_memory"], "memory": memory(second["pid"])}), flush=True)
+                          "state": second["state"], "starts": second["starts"], "ran_out": second["out_of_memory"], "memory": memory(second["pid"]),
+                          **({"ends": ends()} if scenario == "no memory left" else {})}), flush=True)
         return said
 
     await tell("start", "hello", ann)
@@ -271,11 +285,11 @@ async def main(scenarios: list[str]) -> None:
         Model.answer, Model.always, Model.bens, Model.bad, Model.takes = None, None, None, b"", 0
         elsewhere()
         if scenario == "too many pixels":
-            # So large that there is room to make one smaller and not four of them, and that three at once would be too many
+            # So large that there is room to make one smaller, and that three at once would be too many
             has, may = memory(broker().status()["members"]["members"]["pid"])
-            side = max(8100, int(((may - has) / 2 / 12) ** 0.5))
+            pixels = (may - has) // 3 // 12
             for mode, kind in (("RGBA", "PNG"), ("I;16", "PNG"), ("L", "GIF")):
-                large = blank(mode, kind, side)
+                large = blank(mode, kind, pixels)
                 Model.answer, Model.bad, hers = TOO_LARGE, base64.b64encode(large)[:120], gateway.d.channel
                 bens = []
                 for n in range(3):                      # beside each other, and Ann writes in hers meanwhile
@@ -355,6 +369,18 @@ async def main(scenarios: list[str]) -> None:
             marked.know(large.getvalue())
             Model.answer, Model.takes = WITH_PICTURES[scenario], 5_000_000
             await tell(scenario, "look at this", ann, large.getvalue(), real=True)
+            for n in range(texts):
+                await tell(scenario, f"text {n}", (ann, ben)[n % 2])
+        elif scenario == "one of three is spoiled":      # all are too large, and Hermes cannot make that one smaller
+            from PIL import Image
+
+            files = []
+            for shade in (0, 99, 199):
+                Image.new("L", (8100, 300), shade).save(out := io.BytesIO(), "PNG")
+                files.append(out.getvalue())
+            files[1] = files[1][:60] + bytes(20) + files[1][80:]
+            Model.answer, Model.bad = TOO_LARGE, base64.b64encode(files[0][:24])        # up to its size, the same in all three
+            await tell(scenario, "look at these", ben, *files, real=True)
             for n in range(texts):
                 await tell(scenario, f"text {n}", (ann, ben)[n % 2])
         elif scenario == "one of two":                  # the first is taken, the second is not

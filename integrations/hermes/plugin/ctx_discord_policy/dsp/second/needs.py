@@ -149,6 +149,10 @@ def lines(root: Any, gateway: Optional[int]) -> list[str]:
                                                                              "do all of it"))
         if state.get("state") == "held":
             out.append(f"    held: members of {name} get no answer until you look at {plain(state.get('folder'))}")
+        if "not_told" in (state.get("limits") or ()):               # its keeper said so
+            from ..broker.second_hermes import NOT_TOLD
+
+            out.append(f"    {NOT_TOLD}")
         for aside in state.get("set_aside") or ():
             out.append(f"    conversations laid aside: {plain(json.dumps(aside, ensure_ascii=False, default=str))}")
     return out

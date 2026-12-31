@@ -2431,7 +2431,8 @@ def _says_where(state: GitApplyState, where: Path) -> Iterator[None]:
             more.append(f"the files as they were before are in the git objects in {_out_objects(state.tmp)}")
         elif state.h0 is not None:
             more.append(f"the files as they were before are those of commit {state.h0}")
-        more.append(exchange.elsewhere(_record(where), os.fsencode(state.dest)) or "")
+        with contextlib.suppress(ConflictError):  # its record is damaged: ``exc`` can be just that
+            more.append(exchange.elsewhere(_record(where), os.fsencode(state.dest)) or "")
         more = [text for text in more if text and text not in exc.message]
         raise ConflictError("; ".join([exc.message, *more]), details=exc.details) from exc
 

@@ -117,6 +117,17 @@ def test_a_setting_nobody_can_read_brings_no_turn_back_into_the_gateway(world):
     assert profiles.chosen(world.root) == ("members",)
 
 
+def test_a_front_holds_what_the_plugin_writes_for_the_running_hermes(world, monkeypatch):
+    """A setting not every Hermes has is in the front's file where the running one has it, or cannot say, and only there."""
+    for defaults, line in (({"session_search": {"allow_cross_profile": True}}, {"allow_cross_profile": False}), (None, {"allow_cross_profile": False}),
+                           ({}, None), ({"session_search": {}}, None)):
+        monkeypatch.setattr(hermes_api, "default_config", lambda defaults=defaults: defaults)
+        front.write("members", world.root)
+        written = json.loads((front.home("members", world.root) / "config.yaml").read_text(encoding="utf-8").split("\n", 1)[1])
+        assert written.get("session_search") == line, defaults
+        assert front.problems("members", world.root) == [], defaults
+
+
 def test_switched_off_nothing_exists_and_nothing_starts(world, monkeypatch):
     settle(world, None)
     before = {t.ident for t in threading.enumerate()}
@@ -976,6 +987,26 @@ def test_status_names_what_is_held_and_too_little_room(world, monkeypatch):
     settle(world, "Members, nobody")
     lines = "\n".join(needs.lines(world.root, world.pid))
     assert "no effect: 'Members'" in lines and "no effect: 'nobody'" in lines
+    settle(world, None)
+    assert needs.lines(world.root, world.pid) == []
+
+
+def test_status_says_where_the_disk_cannot_be_told(world, monkeypatch):
+    """As its keeper said it. Nothing is weighed or asked for that, and nothing is there without a second Hermes."""
+    from dsp.broker import keeper, second_hermes
+
+    applied(world)
+    for name in ("weigh", "only_as_written"):
+        monkeypatch.setattr(keeper, name, lambda *_: pytest.fail("status looks at no folder"))
+    folder = profiles.broker_folder(world.root)
+    folder.mkdir(parents=True)
+    said = {}
+    for limits in ({"not_told": "/f/run"}, {"first_out_of_memory": True}, None):
+        (folder / "broker.json").write_text(json.dumps({"pid": os.getpid(), "gateway_pid": world.pid, "members": {"members": {
+            "state": "up", "folder": "/f/run", "starts": 1, "confined": True, "limits": limits}}}), encoding="utf-8")
+        said[str(limits)] = needs.lines(world.root, world.pid)
+    told, *others = said.values()
+    assert told[-1] == f"    {second_hermes.NOT_TOLD}" and others == [told[:-1]] * 2
     settle(world, None)
     assert needs.lines(world.root, world.pid) == []
 

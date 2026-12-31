@@ -4,9 +4,11 @@ the second Hermes: never smaller, whatever a member made of the file. With the P
 from __future__ import annotations
 
 import base64
+import io
 import math
 import os
 import struct
+import time
 import zlib
 
 import pytest
@@ -31,7 +33,7 @@ def test_no_spoiled_picture_is_said_to_be_smaller_than_pillow_opens_it():
     """Any of them may be said to be one that nobody can measure. And it is really looked: Pillow opens many of each kind, and the
     plugin measures many of these."""
     seen = heads.compare(HEADS)
-    assert seen.short == []
+    assert seen.short == [] and seen.light == []
     assert min(seen.opened[kind] for kind in memory.FORMATS) > 1000 and min(seen.measured[kind] for kind in memory.FORMATS) > 500, seen
 
 
@@ -52,8 +54,8 @@ def test_the_heads_find_a_reader_that_believes_what_is_not_so(monkeypatch):
 @pytest.mark.parametrize("name", heads.ordinary())
 def test_an_ordinary_picture_is_measured_exactly(name):
     data = heads.ordinary()[name]
-    said, size = heads.says(data)
-    assert size == heads.opened(data)[1] == heads.SMALL
+    said, size, each = heads.says(data)
+    assert size == heads.opened(data)[1] == heads.SMALL and each >= heads.opened(data)[2]
     assert 200 * 200 * memory.OTHER <= said - len(data) * memory.WRITTEN <= 200 * 200 * memory.WITH_ALPHA + 4 * memory.TEXT
 
 
@@ -92,6 +94,42 @@ def test_a_file_that_ends_too_early_is_not_measured(name):
     ends = {b"\x89PNG": len(data) - 9, b"\xff\xd8\xff\xe0": data.find(b"\xff\xda") + 2}.get(data[:4], 20)
     for end in {*range(0, min(ends, 700), 7), ends}:
         assert memory.unpacks(data[:end]) == math.inf, end
+
+
+def test_the_passes_of_a_jpeg_are_counted_as_its_decoder_finds_them(monkeypatch):
+    """Whatever stands between them. Pillow does not say how many there are before it goes through them, so this holds the reader against
+    libjpeg's rules as they are written in the test, not against libjpeg; :func:`test_a_pass_that_a_file_hides_takes_its_time` does for one."""
+    monkeypatch.setattr(memory, "PASSES", 10)           # as many as an ordinary one has
+    files = [data for data in heads.spoiled_passes(20_000) if memory.unpacks(data) < math.inf]
+    assert len(files) > 3000 and max(len(heads.passes(data)) for data in files) == 10
+    assert {memory._beginning(data).each for data in files if len(heads.passes(data)) > 1} == {memory.IN_PASSES}
+    jpeg = heads.of_passes(3)
+    at = jpeg.rindex(b"\xff\xda")
+    assert memory.unpacks(jpeg[:at] + b"\xff\xfe\0\2" + jpeg[at:]) < math.inf == memory.unpacks(jpeg[:at] + b"\xff\xfe\0\1" + jpeg[at:])
+
+
+def test_a_pass_that_a_file_hides_takes_its_time():
+    """The rule above is what libjpeg does: it goes through a small picture for each of them, and an ordinary one is there at once."""
+    size = 2048, 1024
+    def seconds(data):
+        with heads.Image.open(io.BytesIO(data)) as picture:
+            began = time.process_time()
+            picture.load()
+        return time.process_time() - began
+    plain, hides = heads.of_passes(2, size=size), heads.of_passes(2, behind=300, size=size)
+    assert min(seconds(hides) for _ in range(3)) > 10 * min(seconds(plain) for _ in range(3))
+    assert len(heads.passes(hides)) == 302 and memory.unpacks(plain) < math.inf
+    assert memory.unpacks(hides) == math.inf
+
+
+@pytest.mark.parametrize("kind", ["RGB", "CMYK"])
+def test_a_jpeg_whose_first_pass_has_not_all_its_colours_counts_as_one_in_passes(kind):
+    """Its decoder keeps all of it then, waiting for the others, whether there is another pass or not."""
+    jpeg = heads.made(kind, "JPEG")
+    at = jpeg.index(b"\xff\xda")
+    one = jpeg[:at] + b"\xff\xda\0\x08\1" + jpeg[at + 5:at + 6] + b"\0\0\x3f\0" + bytes(8) + b"\xff\xd9"
+    assert heads.opened(one)[2] == memory._beginning(one).each == memory.IN_PASSES
+    assert memory._beginning(jpeg).each == memory.OTHER
 
 
 def packed(kind, text, number):

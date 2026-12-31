@@ -99,33 +99,33 @@ takes only a pending one-time code made here. A peer with the pull right can lis
 their working files; a peer with the push right can create sessions and write workspace copies here, and — only if you
 enable `allow_remote_continue` — start one continuation turn.
 
-**Reads:** the handed-over session through Hermes' session store, plus — to detect pending work — the queued prompts
-and running delegated tasks of the session: on Hermes before v0.23.3 by read-only SQL on `session_admissions` and
+**Reads:** the handed-over session through Hermes' session store, plus — to detect pending work — the queued prompts and
+running delegated tasks of the session: on Hermes before v0.23.3 by read-only SQL on `session_admissions` and
 `async_delegations`, from v0.23.3 on through the storage interface's own reads (no connection of the plugin's own on
-`state.db`); the session's working directory including uncommitted git state;
-files under your home that the transcript references (asked before inclusion unless `extra_paths: auto`);
-the files the conversation points at in `cache/spillover`, `hook_outputs`, `native-inputs`, `cache/terminal-output`,
-`cache/pruned` (originals of tool results Hermes shortened), `cache/exec` and `cache/delegation` (full output of
-scripts and subagents);
-`processes.json` and `cron/jobs.json` (named in the note, never moved); the peer credentials through Hermes'
-`get_secret` (while pairing also those of the other peers, to compare their values); the identity key
-`CTX_HANDOVER_IDENTITY_KEY` through `get_secret`, and the profile `.env` file itself only when `get_secret` returns no
-key or one that does not match the public key in the ledger (a process started before the key was created or
-rotated); whether the provider of the session's model has a key here (its key variables through `get_secret`, else
-from the profile `.env` — only whether one is set; the value is neither used nor sent); the file mode of the profile
-`.env` (`doctor`); the home folders of this host's accounts from the password database (`pwd`), once per process,
-for the destination denylist under **Rights**, and for the same list the home of the owner of each folder on the way
-to a destination from the name service (`getpwuid`); when a file to send has more than one link, the names and file
-identities — not the contents — of the entries in the credential places of the hard-link check under **Unredacted**
-(at most 4096 per scan), before that, for a session file of Hermes, of its own folder and for an attached image of
-`files` beside it; `/etc/os-release` (OS name and version for the environment facts); on Linux the boot id
-and the own PID-namespace link under `/proc` (owner stamps for the turn lease and for handover jobs, so a dead
-process on this host is recognised at once) and `/proc/self/status` (the process umask for the modes of received
-files); before a
-continuation starts and in `doctor`, the identity of the gateway that runs this profile's turns through Hermes' own
-`gateway.status` (`gateway.pid` and `gateway_state.json` of this profile and of the Hermes root, where one gateway may
-serve every profile; the gateway's command line and start time) — to see a `--yolo` on its command line, never its
-environment.
+`state.db`); the session's working directory including uncommitted git state; files under your home that the transcript
+references (asked before inclusion unless `extra_paths: auto`); the files the conversation points at in
+`cache/spillover`, `hook_outputs`, `native-inputs`, `cache/terminal-output`, `cache/pruned` (originals of tool results
+Hermes shortened), `cache/exec` and `cache/delegation` (full output of scripts and subagents); `processes.json` and
+`cron/jobs.json` (named in the note, never moved); the peer credentials through Hermes' `get_secret` (while pairing also
+those of the other peers, to compare their values); the identity key `CTX_HANDOVER_IDENTITY_KEY` through `get_secret`,
+and the profile `.env` file itself only when `get_secret` returns no key or one that does not match the public key in
+the ledger (a process started before the key was created or rotated); whether the provider of the session's model has a
+key here (its key variables through `get_secret`, else from the profile `.env` — only whether one is set; the value is
+neither used nor sent); the file mode of the profile `.env` (`doctor`); the home folders of this host's accounts from
+the password database (`pwd`), once per process, for the destination denylist under **Rights**, and for the same list
+the home of the owner of each folder on the way to a destination from the name service (`getpwuid`); once in each scan
+of files to send, the names and file identities — not the contents — of the entries in the credential places of the
+hard-link check under **Unredacted** (at most 4096 per scan), at most as many again in the folders that links in your
+home's credential folders lead to and in the credential folders that only the running Hermes lists, once more for each
+further round of such folders that was found past a bound, and as many in the folders that links in `~/.config` lead to;
+beyond that the names in these folders, all of them, to find the links, and where each link leads; before that, for a
+session file of Hermes, of its own folder and for an attached image of `files` beside it; `/etc/os-release` (OS name and
+version for the environment facts); on Linux the boot id and the own PID-namespace link under `/proc` (owner stamps for
+the turn lease and for handover jobs, so a dead process on this host is recognised at once) and `/proc/self/status` (the
+process umask for the modes of received files); before a continuation starts and in `doctor`, the identity of the
+gateway that runs this profile's turns through Hermes' own `gateway.status` (`gateway.pid` and `gateway_state.json` of
+this profile and of the Hermes root, where one gateway may serve every profile; the gateway's command line and start
+time) — to see a `--yolo` on its command line, never its environment.
 
 **Writes:** on the target — a new session, workspace copies under `allow_roots` (default: `~/hermes-handover`) or,
 outside it, in a repository returning to the folder this machine handed it away from, a `--dest`/`--map` typed here,
@@ -220,7 +220,7 @@ never needed for a handover, a ctx failure never stops one, and a job start wait
 go out on a thread of their own).
 
 **Core modules used:** `hermes_state`, `hermes_constants`, `hermes_cli.config`, `hermes_cli.version_info` (the
-release of this Hermes), `agent.secret_scope`,
+release of this Hermes), `agent.context_references` (its list of credential folders), `agent.secret_scope`,
 `agent.plugin_llm`, `agent.redact`, `plugins.plugin_storage`, `gateway.platforms.base`, `gateway.status`,
 `providers`, `tools.registry`; on Hermes v0.23.3 and later also `persistence_assembly`, `persistence`,
 `persistence.conversation.messages`, `persistence.conversation.sessions` and `storage_limits` (the storage
@@ -260,35 +260,43 @@ handover file", never starts a continuation and binds no return trip to its expo
 confirmation.
 
 **Unredacted:** transcripts, spillover, hook-output, terminal-output, script-output and subagent-output files, the
-originals of shortened tool results and attached images go to the peer as they are; committed history travels
-with a repository, including tracked secret files (the plan warns); workspace `.env` files only with
-`--include-secret` per path on the source; Hermes' own credentials never. The content sniff reads the first 8 KiB
-of each candidate file; of session files of Hermes neither name nor content is judged, they are parts of the
-conversation (where a link leads their folder out of the Hermes home, the names count). A hard link to a credential file the plugin knows (in your home's secrets folders such as
-`~/.ssh`, `~/.aws` and the browser profiles, a file with a secret name at the top of your home or in `~/.config` or one
-folder below it, Hermes' credential stores) is left out as that file would be: `--include-secret` on its path releases
-one of your home, nothing releases Hermes'. A hard link to a credential file elsewhere (another account's home, any
-other place) is caught only by the name and content checks. The check reads at most 4096 entries of the credential
-places per scan: first the fixed files (Hermes' credential stores, the names at the top of your home and of
-`~/.config`), then the folders level by level, browser profiles last. When it cannot read them all (a large
-`~/.kube/cache` or browser profile), every file with more than one link it could not compare is left out as well — as
-a secret (`--include-secret` on its path releases it) once all of Hermes' places were read, otherwise like Hermes' own
-files (nothing releases it). All of this holds for session files too; one whose names all lie in its own folder, or for
-an attached image also in `files` beside it, where Hermes itself gives it a second name, travels without that check.
-What is left out is named in the plan or the report, and the names of everything that stays behind in a project folder
-(also of files git ignores there; an ignored folder counts as one name) go to the other machine, which keeps its own
-copies of them. Files are judged once more when they are open for reading, so a link
-put in a file's place after the plan does not travel, unless Hermes wrote that credential anew while the files were being
-packed; git reads a repository by itself, there the check runs before and
+originals of shortened tool results and attached images go to the peer as they are; committed history travels with a
+repository, including tracked secret files (the plan warns); workspace `.env` files only with `--include-secret` per
+path on the source; Hermes' own credentials never. The content sniff reads the first 8 KiB of each candidate file; of
+session files of Hermes neither name nor content is judged, they are parts of the conversation (where a link leads their
+folder out of the Hermes home, the names count). A hard link to a credential file the plugin knows (in your home's
+secrets folders such as `~/.ssh`, `~/.aws` and the browser profiles, a file with a secret name at the top of your home
+or in `~/.config` or one folder below it, Hermes' credential stores) is left out as that file would be:
+`--include-secret` on its path releases one of your home, nothing releases Hermes'. A hard link to a credential file
+elsewhere (another account's home, any other place) is caught only by the name and content checks. The check asks at
+most 4096 entries of the credential places per scan which file they are: first the fixed files (Hermes' credential
+stores, the names at the top of your home and of `~/.config`), then the folders level by level, browser profiles last.
+When there are more (a large `~/.kube/cache` or browser profile), every file with more than one link it could not
+compare is left out as well — as a secret (`--include-secret` on its path releases it) once all of Hermes' places were
+compared, otherwise like Hermes' own files (nothing releases it). A home, or a folder above one, that one of these
+folders is a link to is read with them, and its entries count toward the same 4096. The folders that links in your
+home's credential folders lead to and the credential folders that only the running Hermes lists come after all these
+places, with as many entries again for each round of them, and at last the files with a secret name in folders that
+links in `~/.config` lead to; no file is left out because that was not enough for them all: a second name of a file in
+there that was not compared travels. A home that a credential folder is a link to is the exception: when it was not read
+to its end, every new or changed file with a second name stays here, one that git tracks, too, and every file that the
+plugin reads itself. What a link at one of these places leads to, a file or everything in a folder, is known by its
+place, in every project, and the plugin looks for these links in the credential folders without a bound (see
+[Limits](limits.md)). All of this holds for session files too; one whose names all lie in its own folder, or for an
+attached image also in `files` beside it, where Hermes itself gives it a second name, travels without that check, unless
+a credential folder is a link to a home that was not read to its end. What is left out is named in the plan or the
+report, and the names of everything that stays behind in a project folder (also of files git ignores there; an ignored
+folder counts as one name) go to the other machine, which keeps its own copies of them. Files are judged once more when
+they are open for reading, so a link put in a file's place after the plan does not travel, unless Hermes wrote that
+credential anew while the files were being packed; git reads a repository by itself, there the check runs before and
 after it, and a link that is there only in between is not seen. A changed file that git tracks is left out only for a
-credential the plugin knows, not for one it could not compare: without it the last commit's version would arrive. Such
-a file travels with a warning. The block cache keeps copies up to 3 days / 5 GiB (`/handover gc --all` empties it).
-With `allow_remote_continue` or `allow_agent_start`, a turn runs without a person present (single-query approval
-policy; refused when approvals are off as far as the starting process can tell), and refused when that process
-cannot identify the gateway that runs it. Under `plugins.isolation: host` the core buffers request bodies before
-the plugin's size limit applies. The plugin never updates itself and never writes into Hermes plugin, skill,
-memory or config directories other than its own entry `plugins.entries.ctx_handover`. Administrative commands
-run only in the local CLI, TUI or Desktop.
+credential the plugin knows, not for one it could not compare: without it the last commit's version would arrive. Such a
+file travels with a warning. The block cache keeps copies up to 3 days / 5 GiB (`/handover gc --all` empties it). With
+`allow_remote_continue` or `allow_agent_start`, a turn runs without a person present (single-query approval policy;
+refused when approvals are off as far as the starting process can tell), and refused when that process cannot identify
+the gateway that runs it. Under `plugins.isolation: host` the core buffers request bodies before the plugin's size limit
+applies. The plugin never updates itself and never writes into Hermes plugin, skill, memory or config directories other
+than its own entry `plugins.entries.ctx_handover`. Administrative commands run only in the local CLI, TUI or Desktop.
 
 **Not moved:** running processes, subagents, cron jobs. **Limits:** gateways reachable only through Desktop's SSH,
 OAuth/Nous or Hermes-Cloud connections need the bundle path in this version; images attached before the handover

@@ -170,6 +170,8 @@ WHY_HOME = "home directory is not transferred as a whole"
 WHY_CONTAINS_WORKSPACE = "contains the workspace"
 WHY_DENIED_SUGGESTION = "suggested but denied by policy"
 WHY_PEER_SECRET = "include_secret from peer ignored"  # noqa: S105 - reason text, not a secret
+WHY_HOME_LINK = "a link to your home folder or above it, and not every file there could be compared"
+"""Why a credential folder is named in the plan: files stay here that may be ordinary ones (``homes_not_read``)."""
 WHY_NOT_ABSOLUTE = "not an absolute path"
 """Why a path the user named (``--include``) was not taken: it is relative (L3-F24: named, never skipped silently)."""
 WHY_NOT_DIRECTORY = "not a directory"
@@ -301,7 +303,7 @@ class _Builder:
         self.home = _real(str(cfg.home))
         own = [str(p) for p in (cfg.hermes_home, cfg.hermes_root) if p is not None and str(p) != ""]
         self.homes = collector.HomeRule.for_host(str(cfg.home), cfg, own_hermes=own, real=_real)
-        self.session_files = SourceCheckCache()  # one plan, one look at the credential files
+        self.cache = SourceCheckCache()  # one plan, one look at the credential files
 
     # -- bookkeeping -------------------------------------------------------------------------------------
     def refuse(self, path: str, why: str) -> None:
@@ -364,11 +366,11 @@ class _Builder:
         except OSError:
             is_dir = False
         if is_dir:
-            return check_source_file(p, self.cfg, explicit=explicit), False
+            return check_source_file(p, self.cfg, explicit=explicit, cache=self.cache), False
         if self.redact is None:
-            verdict = check_source_file(p, self.cfg, explicit=explicit)
+            verdict = check_source_file(p, self.cfg, explicit=explicit, cache=self.cache, opened=True)
             return verdict, verdict.allowed and not lifted
-        verdict = check_extra(p, self.cfg, explicit=explicit, redact=self.redact)
+        verdict = check_extra(p, self.cfg, explicit=explicit, redact=self.redact, cache=self.cache)
         return verdict, verdict.reason == "suspected_secret"
 
     def released(self, *spellings: str) -> bool:
@@ -441,7 +443,7 @@ class _Builder:
             return
         if d.kind in {ItemKind.GIT_REPO, ItemKind.FILE_TREE}:
             item_root = Path(d.path) if d.role is ItemRole.PRIMARY else None
-            verdict = check_source_file(Path(d.path), self.cfg, explicit=True, item_root=item_root)
+            verdict = check_source_file(Path(d.path), self.cfg, explicit=True, item_root=item_root, cache=self.cache)
             suspected = False
         else:
             verdict, suspected = self.check_extra_path(d.path, explicit=d.explicit)
@@ -463,7 +465,7 @@ class _Builder:
         if rejected is not None:  # refused by the session-file discovery (W040): named, never an item
             self.deny(d, _WHY_BY_REASON.get(rejected, "hermes"))
             return
-        verdict = check_session_file(Path(d.path), d.hermes_kind or "", self.cfg, cache=self.session_files)
+        verdict = check_session_file(Path(d.path), d.hermes_kind or "", self.cfg, cache=self.cache)
         try:
             d.size = os.lstat(d.path).st_size
         except OSError:
@@ -1023,12 +1025,15 @@ def build_plan(
     if not remote_driven:
         for path in hints.include:
             b.suggested_path(path, Origin.USER, "", explicit=True)
-    for path in sorted(cfg.include_secret):
+    led = {real for p in cfg.include_secret if (real := os.path.realpath(p)) != p}  # named by its link already
+    for path in sorted(cfg.include_secret - led):
         b.suggested_path(path, Origin.USER, "include-secret", explicit=True)
     b.exclude(hints.exclude, "excluded (--exclude)")
 
     for d in b.drafts:
         b.finish(d)
+    for link in b.cache.homes_not_read():
+        b.refuse(link, WHY_HOME_LINK)
     b.report_inner_repos()
     kept = [d for d in b.drafts if not d.denied or d.role is ItemRole.PRIMARY]
     _assign_ids(kept)
@@ -1558,6 +1563,7 @@ PRESEND_KEYS = (
     "include_refused",
     "include_refused_more",
     "older_plugin",
+    "home_links",
 )
 """The keys of ``presend_summary`` the surfaces read (W125, R30 ``workspace_excluded``, R32 ``context_over``, R36
 ``workspace``, M37 ``outside_items``/``outside_more``, H15 ``repos_left``/``repos_left_more``, M12
@@ -1643,7 +1649,9 @@ def presend_summary(
     * ``include_refused``/``include_refused_more`` (L3-F24): the paths of ``include`` the plan refused, ``{"path",
       "why"}`` (``include_refused``: at most ``PRESEND_PATHS_MAX``), and how many more — empty without ``include``;
     * ``older_plugin``: ``{"name", "version"}`` when one of the two machines (``hellos``) has a plugin that can delete
-      files in a folder the project goes back to (``older_plugin``), else None.
+      files in a folder the project goes back to (``older_plugin``), else None;
+    * ``home_links``: the credential folders that are a link to a home of which not every file could be compared
+      (``WHY_HOME_LINK``).
 
     ``items`` and ``extras_outside_workspace`` are the layer-1 names of ``items_count`` and ``outside_workspace``,
     kept with the same values for readers that have not moved yet."""
@@ -1679,6 +1687,7 @@ def presend_summary(
         "include_refused": refused,
         "include_refused_more": refused_more,
         "older_plugin": older_plugin(final, hellos),
+        "home_links": [n.path for n in final.plan.not_transferred if n.why == WHY_HOME_LINK],
         "item_list": [
             {"item_id": i.item_id, "kind": i.kind.value, "path": i.source_path, "size": i.size_estimate}
             for i in included

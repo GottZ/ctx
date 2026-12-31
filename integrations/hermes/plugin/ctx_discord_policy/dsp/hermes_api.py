@@ -37,7 +37,7 @@ profile's plugins, which Hermes' gateway does with the same call),
 ``tools.transcription_common.BUILTIN_STT_PROVIDERS`` and ``tools.tts_tool.BUILTIN_TTS_PROVIDERS``
 (:func:`builtin_speech_providers`: Hermes' own speech providers), and ``hermes_cli.left_core_migration.LEFT_CORE``,
 ``hermes_cli.left_core_migration.feature_in_use`` and ``hermes_cli.left_core_migration.retired_platform_keys``
-(:func:`left_core_installs`, :func:`platform_names`, :func:`platform_env_names`: the features that left Hermes' core,
+(:func:`left_core_installs`, :func:`left_core_platforms`, :func:`platform_env_names`: the features that left Hermes' core,
 which Hermes installs into a home that uses one, and the platforms among them), and
 ``hermes_cli.left_core_migration.migrate`` (on 0.23.2 the module above: its ``_read_config``, ``_marked``,
 ``_predates_split``, ``_INSTALLED_KEY``, ``_DEFAULT_INSTALLED_KEY`` and the names ``_pending``'s code refers to;
@@ -77,7 +77,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Container, Iterable, Iterator, Mapping, Optional
 
-from .plain import plain_key
+from .plain import plain_key, same
 
 PLUGIN = "ctx_discord_policy"
 # Hermes' profile id rule (``hermes_constants`` / ``hermes_cli.profiles``), mirrored so the plugin can
@@ -1460,14 +1460,23 @@ def bundled_platforms() -> tuple[frozenset[str], dict[str, str]]:
     return frozenset(dirs), aliases
 
 
-def _left_core_platform_names() -> set[str]:
-    """The platforms of Hermes' left-core rows and the keys they were configured under while bundled."""
-    names: set[str] = set()
+def left_core_platforms() -> Optional[frozenset[str]]:
+    """The platforms that left the running Hermes' core for a catalog plugin
+    (``hermes_cli.left_core_migration.LEFT_CORE``, ``platform`` of each row: empty for a feature that is no platform). Empty
+    where this Hermes has no such table (or no Hermes), None where it has one and cannot say: also where a row has no field
+    of that name, which says nothing about its platform."""
     try:
         from hermes_cli.left_core_migration import LEFT_CORE
-        names |= {str(f.platform) for f in LEFT_CORE if getattr(f, "platform", "")}
+        return frozenset(str(row.platform) for row in LEFT_CORE if row.platform)
+    except ModuleNotFoundError as exc:
+        return frozenset() if exc.name in ("hermes_cli", "hermes_cli.left_core_migration") else None
     except Exception:
-        pass
+        return None
+
+
+def _left_core_platform_names() -> set[str]:
+    """The platforms of Hermes' left-core rows and the keys they were configured under while bundled."""
+    names = set(left_core_platforms() or ())
     try:
         from hermes_cli.left_core_migration import retired_platform_keys
         for key, value in retired_platform_keys().items():
@@ -3651,7 +3660,7 @@ def set_plugin_settings(home: os.PathLike | str, values: dict[str, Any]) -> list
         if not isinstance(child, dict):
             raise ConfigNotWritable(f"{config_path(home)}: {key} is not a mapping; fix config.yaml first")
         node = child
-    changed = sorted(k for k, v in values.items() if k not in node or to_plain(node[k], distinct=False) != v)
+    changed = sorted(k for k, v in values.items() if k not in node or not same(to_plain(node[k], distinct=False), v))
     if not changed:
         return []
     for key in changed:
@@ -3659,7 +3668,7 @@ def set_plugin_settings(home: os.PathLike | str, values: dict[str, Any]) -> list
     write_config_raw(home, document)
     after = read_config_raw(home)
     stored = (((after.get("plugins") or {}).get("entries") or {}).get(PLUGIN) or {}).get("settings") or {}
-    wrong = sorted(k for k in values if to_plain(stored.get(k), distinct=False) != values[k])
+    wrong = sorted(k for k in values if not same(to_plain(stored.get(k), distinct=False), values[k]))
     if wrong:
         raise SettingsNotStored(f"{config_path(home)}: {', '.join(wrong)} did not read back as written")
     return changed

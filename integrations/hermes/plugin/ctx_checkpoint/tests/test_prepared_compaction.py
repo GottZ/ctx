@@ -26,7 +26,6 @@ import re
 import sys
 import threading
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -34,6 +33,7 @@ from agent import prepared_compaction as pc
 from agent.context_compressor import COMPRESSED_SUMMARY_METADATA_KEY, ContextCompressor
 from agent.memory_manager import MemoryManager
 from agent.prepared_compaction import PreparedCompaction
+from fakes.host_agent import HostAgent
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 _SPEC = importlib.util.spec_from_file_location(
@@ -215,7 +215,7 @@ def _hermes_agent(ctx, cc, *, config=None, manager=None, **attrs):
         manager = MemoryManager()
         manager.add_provider(provider)
         provider.initialize(ROOT, platform="cli")
-    agent = SimpleNamespace(
+    agent = HostAgent(
         load_soul_identity=False,
         skip_context_files=True,
         valid_tool_names=set(),

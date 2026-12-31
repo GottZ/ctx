@@ -183,7 +183,7 @@ def _routes(doc: Any, entry: dict, wish: FileWish, changes: list[Change]) -> Non
     foreign = [e for e in current if not is_own_route(e)]
     ours_now = [docpath.plain(e) for e in current if is_own_route(e)]
     wanted = [dict(e) for e in wish.routes]
-    if ours_now == wanted:
+    if docpath.same_value(ours_now, wanted):
         return
     if exists and not isinstance(raw, list):
         raise ValueError(f"{'.'.join(path)} is not a list; refusing to replace it")
@@ -204,7 +204,8 @@ def _routes(doc: Any, entry: dict, wish: FileWish, changes: list[Change]) -> Non
     if before - after:
         detail.append("remove " + ", ".join(sorted(before - after)))
     changed = sorted(n for n in before & after
-                     if next(e for e in ours_now if e.get("name") == n) != next(e for e in wanted if e["name"] == n))
+                     if not docpath.same_value(next(e for e in ours_now if e.get("name") == n),
+                                               next(e for e in wanted if e["name"] == n)))
     if changed:
         detail.append("change " + ", ".join(changed))
     changes.append(Change(wish.profile, "profile_routes", "routes", after="; ".join(detail) or "reorder"))
@@ -235,7 +236,7 @@ def verify(doc: Any, wish: FileWish, admitted_lists: Optional[set[str]] = None) 
         exists, current = docpath.get(doc, _scalar_path(doc, key))
         if not exists or not docpath.same_value(current, value):
             problems.append(f"{key} is {docpath.plain(current) if exists else '(absent)'!r}, not {value!r}")
-    if wish.routes is not None and own_routes(doc) != [dict(e) for e in wish.routes]:
+    if wish.routes is not None and not docpath.same_value(own_routes(doc), wish.routes):
         problems.append("profile_routes do not hold the plugin's routes")
     return problems
 

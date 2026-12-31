@@ -375,6 +375,7 @@ def _policy(opts: Options, prof: _Profile, hermes, *, include_secret=()) -> Poli
         target_os=_TARGET_OS.get(_os_family(), "linux"),
         include_secret=include_secret,
         document_cache=Path(hermes.document_cache),
+        credential_dirs=hostcompat.credential_dirs(),
     )
 
 

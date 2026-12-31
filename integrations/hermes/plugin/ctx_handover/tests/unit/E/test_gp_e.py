@@ -235,8 +235,28 @@ def test_pack_cache_without_its_block_list_is_a_miss(tmp_path):
     gitpack._save_cache(wd, "k", {**base, "blocks": blocks, "lfs_manifest": lfs})
     assert gitpack._load_cache(wd, "k", store) is None
     lfs_blocks = list(store.manifests([lfs])[0].blocks)
-    gitpack._save_cache(wd, "k", {**base, "blocks": blocks, "lfs_manifest": lfs, "lfs_blocks": lfs_blocks})
+    whole = {**base, "blocks": blocks, "lfs_manifest": lfs, "lfs_blocks": lfs_blocks}
+    gitpack._save_cache(wd, "k", whole)
     assert gitpack._load_cache(wd, "k", store) is not None
+    gitpack._save_cache(wd, "k", {**whole, "lfs_files": [["o", "/p"]], "lfs_warnings": ["w"]})
+    assert gitpack._load_cache(wd, "k", store) is not None
+    for damaged in (
+        {"index_commit": 1e999},
+        {"pack_object": 5},
+        {"blocks": 5},
+        {"blocks": [5]},
+        {"lfs_blocks": "x"},
+        {"lfs_files": 1e999},
+        {"lfs_files": ["ab"]},
+        {"lfs_files": [["o"]]},
+        {"lfs_files": [["o", 5]]},
+        {"lfs_warnings": None},
+        {"lfs_warnings": [5]},
+    ):
+        gitpack._save_cache(wd, "k", {**whole, **damaged})
+        assert gitpack._load_cache(wd, "k", store) is None, damaged
+    (wd / gitpack._CACHE_FILE).write_text("[" * 200_000)
+    assert gitpack._load_cache(wd, "k", store) is None
 
 
 def test_iter_z_does_not_kill_a_git_that_already_closed_its_output(tmp_path, monkeypatch):
@@ -354,6 +374,37 @@ def test_unreadable_step_record_is_not_read_as_absent(tmp_path):
     log._path("c3:a").write_bytes(b"\x00garbage")
     with pytest.raises(ConflictError):
         log.items("c3:")
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("partial:a", '{"path": "/a", "dev": 1, "ino": 1e1000}'),
+        ("partial:a", '{"path": "/a", "dev": "1", "ino": 1}'),
+        ("partial:a", '{"path": "/a", "parents": 5}'),
+        ("partial:a", '{"path": "/a", "parents": "/b"}'),
+        ("partial:a", '{"path": "/a", "parents": [5]}'),
+        ("partial:a", '{"path": "b64:!!"}'),
+        ("partial:a", '{"path": "/a\\u0000"}'),
+        ("partial:a", "{}"),
+        ("staged:a", '{"tag": "x"}'),
+        ("staged:a", '{"dest": 1e1000}'),
+        ("c3:a", '{"target": null}'),
+        ("c3dir:a", '{"dir": ["/a"]}'),
+        ("stays:w0", '{"told": 1e1000}'),
+        ("c1:w0:forward", "[" * 200_000),
+    ],
+)
+def test_a_damaged_field_of_a_step_record_is_told(tmp_path, name, text):
+    """★ Each number and each field: the error names the record and needs a person, so that the handover ends. Mutant:
+    the fields are taken as they are, and ``discard`` ends with the error of Python at every try."""
+    log = materialize._StepLog(tmp_path)
+    log.put(name, {"path": "/a", "dest": "/a", "target": "/a", "dir": "/a", "dev": 1, "ino": 2, "parents": ["/b"]})
+    assert log.get(name)["ino"] == 2
+    log._path(name).write_text(text.replace("{", f'{{"name": "{name}", ', 1).replace(", }", "}"))
+    with pytest.raises(ConflictError, match="workspace step record") as got:
+        log.items(name)
+    assert got.value.details["needs_attention"] is True and str(log._path(name)) in got.value.message
 
 
 def test_extra_file_of_an_old_snapshot_is_ours_only_by_content(git, cfg, store, user_home, handover_root, tmp_path):

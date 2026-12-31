@@ -179,33 +179,16 @@ def test_r4_ke_complete_walk_keeps_ordinary_links_allowed(lay):
 
 
 def test_r4_ke_the_bound_still_bounds_the_walk(lay, big_kube, monkeypatch):
-    """The walk looks at no more than ``LINKED_SCAN_MAX`` directory entries per scan, however large the places are
-    (counted at ``os.scandir``'s entries and the stat calls of fixed places)."""
-    seen = []
-    real_scandir = os.scandir
-
-    class _Counting:
-        def __init__(self, it):
-            self._it = it
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            self._it.close()
-            return False
-
-        def __iter__(self):
-            for entry in self._it:
-                seen.append(entry.path)
-                yield entry
-
+    """The walk asks no more than ``LINKED_SCAN_MAX`` files what they are per scan, however large the places are. Of the
+    others it reads the names alone (counted at the ``stat`` calls of ``os.scandir``'s entries)."""
+    asked = []
     _fill(lay.home / ".mozilla" / "firefox", 3000)
     _fill(lay.profile / "browser-profile", 3000)
     alias = _link(_write(lay.home / "store.bin", "x\n"), lay.project / "x.bin")
-    monkeypatch.setattr(policy.os, "scandir", lambda p=".": _Counting(real_scandir(p)))
+    real_stat = policy._entry_stat
+    monkeypatch.setattr(policy, "_entry_stat", lambda e, **kw: asked.append(e.path) or real_stat(e, **kw))
     assert lay.check(alias).allowed is False
-    assert len(seen) <= policy.LINKED_SCAN_MAX + 1  # plus the one entry that found the bound spent
+    assert 0 < len(asked) <= policy.LINKED_SCAN_MAX
 
 
 def test_r4_ke_scan_cache_gives_the_same_verdicts_when_cut(lay, big_kube):

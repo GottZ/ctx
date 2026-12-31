@@ -6,11 +6,14 @@ character outside ``[A-Za-z0-9_]`` replaced by ``_`` and a name over 64 characte
 hash suffix (``mcp_prefixed_tool_name``, not part of Hermes' public plugin API). The name of an entry
 with a character outside ASCII is not the same on every supported Hermes, so
 ``memory.mcp_client.mcp_tool_name`` asks Hermes' function (0.21.8, GottZ/ctx#965). These tests pin the
-name against that function and the plugin's own rule for a Hermes without it, run the dispatch, the
-system prompt block, the receipt and the connection test with an entry name that Hermes rewrites, and
-refuse two entries exactly when the running Hermes registers tools of both under the same names.
+name against what the running Hermes registers when it connects to a server (``fakes/mcp_entries.py``,
+0.21.9) and against that function, and the plugin's own rule for a Hermes without it. They run the
+dispatch, the system prompt block, the receipt and the connection test with an entry name that Hermes
+rewrites, and refuse two entries exactly when the running Hermes registers tools of both under the same
+names.
 """
 
+import ast
 import hashlib
 import importlib
 import importlib.util
@@ -22,11 +25,13 @@ import types
 from pathlib import Path
 
 import pytest
+from fakes.mcp_entries import HermesMcp
 
 try:  # Hermes 0.23.6 on (GottZ/ctx#579); the old module needs Hermes' compat finder there
     from tools.mcp.schema import mcp_prefixed_tool_name
 except ImportError:
     from tools.mcp_tool_schema import mcp_prefixed_tool_name
+from tools.registry import registry
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 _SPEC = importlib.util.spec_from_file_location(
@@ -45,7 +50,8 @@ TRANSCRIPT = [
     {"role": "user", "content": "keep this wording"},
     {"role": "assistant", "content": "kept"},
 ]
-CTX_TOOLS = ["search", "get", "store", "query", "update", "archive"]
+CALLED = mcp_client.CALLED_TOOLS
+CTX_TOOLS = [*CALLED, "update", "archive"]
 LONG = "ctx-" + "x" * 70
 
 
@@ -53,10 +59,55 @@ ASCII_ENTRIES = ["ctx", "kb", "ctx-prod", "ctx.prod", "ctx prod", "ctx_prod", "C
 OTHER_ENTRIES = ["ünïcode", "é" * 60]
 
 
+@pytest.fixture
+def hermes_mcp(monkeypatch):
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.setenv(name, "127.0.0.1,localhost")
+    hermes = HermesMcp()
+    yield hermes
+    hermes.close()
+
+
 @pytest.mark.parametrize("server", [*ASCII_ENTRIES, *OTHER_ENTRIES])
-@pytest.mark.parametrize("tool", ["search", "get", "store", "query"])
-def test_the_tool_name_is_the_one_hermes_registers(server, tool):
-    assert mcp_client.mcp_tool_name(server, tool) == mcp_prefixed_tool_name(server, tool)
+def test_the_tool_name_is_the_one_hermes_registers(hermes_mcp, server):
+    """Against the registry after Hermes connected to a server of that entry. Hermes' function, which the tests
+    below take as the name, gives the same."""
+    hermes_mcp.connect(server, CTX_TOOLS)
+
+    registered = hermes_mcp.registered(server)
+
+    assert registered == {tool: mcp_client.mcp_tool_name(server, tool) for tool in CTX_TOOLS}
+    assert registered == {tool: mcp_prefixed_tool_name(server, tool) for tool in CTX_TOOLS}
+
+
+def _tools_the_client_calls():
+    """The tool of every ``self._call(<tool>, …)`` of ``McpClient``, as its source names it."""
+    source = (PLUGIN_DIR / "memory" / "mcp_client.py").read_text(encoding="utf-8")
+    client = next(n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == "McpClient")
+    return [
+        ast.literal_eval(node.args[0])
+        for node in ast.walk(client)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "_call"
+    ]
+
+
+def test_the_called_tools_are_the_ones_the_client_calls_and_ctx_registers():
+    """A tool the client comes to call, or no longer calls, belongs into the list: the hint of a failed checkpoint
+    and the collision rule go by it."""
+    assert set(_tools_the_client_calls()) == set(CALLED)
+    assert set(CALLED) == {*status.CHECKPOINT_TOOLS, "query"}  # a new one: does every checkpoint call it?
+    assert not any("_" in tool for tool in CALLED)  # colliding_servers rests on it
+    handlers = PLUGIN_DIR.parents[3] / "go" / "internal" / "handler"
+    if handlers.is_dir():  # only in a checkout of ctx
+        source = "".join(path.read_text(encoding="utf-8") for path in handlers.glob("mcp*.go"))
+        assert set(CALLED) <= set(re.findall(r'^\s*Name:\s*"([a-z_]+)",$', source, re.MULTILINE))
+
+
+@pytest.mark.parametrize("tool", CALLED)
+def test_the_failure_hint_reads_what_hermes_answers_for_a_tool_it_did_not_register(tool):
+    error = {"error": json.loads(registry.dispatch(mcp_client.mcp_tool_name("ctx", tool), {}))["error"]}
+
+    assert "`hermes mcp test ctx`" in status.failure_warning(error, "ctx")
 
 
 def _cut_to_64(name, hashed, always=False):
@@ -118,14 +169,17 @@ def test_without_hermes_function_an_ascii_entry_keeps_the_name_hermes_registers(
 
 def test_without_hermes_function_the_name_of_another_entry_is_never_taken_in_silence(no_name_from_hermes, caplog):
     """Whether this Hermes adds a hash cannot be told then: the plugin says so once per name, and an entry
-    that shares its tool names on one supported Hermes counts as colliding."""
+    that shares its tool names on one supported Hermes counts as colliding. It is refused by name, and nothing
+    is said about a tool of that entry: the plugin calls none, and the entry need not have it."""
     with caplog.at_level(logging.WARNING):
         names = {mcp_client.mcp_tool_name("ünïcode", "search") for _ in range(3)}
         colliding = mcp_client.colliding_servers("_ctx", {"_ctx": ENTRY, "éctx": ENTRY})
+        assert mcp_client.colliding_servers("_--prod", {"_--prod": ENTRY, "é": ENTRY}) == ["é"]  # a tool prod__store
 
     assert names == {"mcp___n_code__search"} and colliding == ["éctx"]
+    assert "mcp_servers.éctx" in mcp_client.collision_text("_ctx", colliding)
     said = [record.getMessage() for record in caplog.records]
-    assert [text.partition("mcp_servers.")[2].partition(" ")[0] for text in said] == ["ünïcode", "éctx"]
+    assert [text.partition("mcp_servers.")[2].partition(" ")[0] for text in said] == ["ünïcode"]
     assert "mcp___n_code__search" in said[0]
 
 
@@ -277,34 +331,70 @@ def test_an_entry_named_like_another_plus_two_separators_is_refused(_isolated_he
 
 @pytest.mark.parametrize("other", ["ctx-prod", "ctx_prod", "ctx.prod", "ctxprod", "ctx-prod-2"])
 def test_an_entry_named_like_another_plus_one_separator_is_kept(_isolated_hermes_home, other):
-    _write_config(_isolated_hermes_home, {"mcp_servers": {"ctx": ENTRY, other: ENTRY}})
+    servers = {"ctx": ENTRY, other: ENTRY}
+    _write_config(_isolated_hermes_home, {"mcp_servers": servers})
 
-    assert Provider(config={"mcp_server": other}).is_available() is True
+    assert mcp_client.colliding_servers(other, servers) == []
+    # "ctx.prod" is in nobody's way, but no name mcp_server takes.
+    assert Provider(config={"mcp_server": other}).is_available() is (other != "ctx.prod")
     assert Provider(config={"mcp_server": "ctx"}).is_available() is True
 
 
+PAIRS = [
+    ("_ctx", "éctx", {"plain"}),
+    ("ctx_", "ctxé", {"plain"}),
+    ("_--prod", "é", {"plain"}),  # a tool prod__store of é
+    ("ünïcode", "ënöcode", {"plain"}),
+    ("ünïcode", "_n_code", {"plain"}),
+    ("_" * 60, "é" * 60, {"plain"}),  # both shortened
+    ("ctx-prod", "ctx_prod", {"plain", "hash-outside-ascii"}),
+    ("ctx--prod", "ctx", {"plain", "hash-outside-ascii"}),
+    ("c-", "c", {"plain", "hash-outside-ascii"}),
+    ("ctx", "éctx", set()),
+    ("ünïcode", "ünïcodes", set()),
+]
+
+
 @pytest.mark.parametrize("naming", NAMINGS)
-@pytest.mark.parametrize(
-    ("server", "other", "refused_by"),
-    [
-        ("_ctx", "éctx", {"plain"}),
-        ("ctx_", "ctxé", {"plain"}),
-        ("_--prod", "é", {"plain"}),  # a tool prod__store of é
-        ("ünïcode", "ënöcode", {"plain"}),
-        ("ünïcode", "_n_code", {"plain"}),
-        ("_" * 60, "é" * 60, {"plain"}),  # both shortened
-        ("ctx-prod", "ctx_prod", {"plain", "hash-outside-ascii"}),
-        ("ctx--prod", "ctx", {"plain", "hash-outside-ascii"}),
-        ("ctx", "éctx", set()),
-        ("ünïcode", "ünïcodes", set()),
-    ],
-)
+@pytest.mark.parametrize(("server", "other", "refused_by"), PAIRS)
 def test_entries_collide_only_on_a_hermes_that_names_their_tools_alike(monkeypatch, naming, server, other, refused_by):
     _hermes_names_tools_by(monkeypatch, NAMINGS[naming])
 
     colliding = mcp_client.colliding_servers(server, {server: ENTRY, other: ENTRY})
 
     assert colliding == ([other] if naming in refused_by else [])
+
+
+@pytest.mark.parametrize(("server", "other"), [pair[:2] for pair in PAIRS])
+def test_an_entry_is_refused_exactly_when_a_call_can_reach_the_other_server(hermes_mcp, server, other):
+    """Both entries connected by the running Hermes, the other one first and with every tool that could get a name
+    of this entry: the plugin refuses the pair exactly when a call by such a name reaches the other server."""
+    part = f"mcp__{mcp_client._tool_name_part(other)}__"
+    names = [f"mcp__{mcp_client._tool_name_part(server)}__{tool}" for tool in CALLED]
+    could_share = [name[len(part) :] for name in names if name.startswith(part)]
+    hermes_mcp.connect(other, list(dict.fromkeys([*CALLED, *could_share])))
+    hermes_mcp.connect(server, CTX_TOOLS)
+
+    reached = [hermes_mcp.call(mcp_client.mcp_tool_name(server, tool)) for tool in CALLED]
+
+    refused = mcp_client.colliding_servers(server, {server: ENTRY, other: ENTRY}) == [other]
+    assert [entry for entry, _tool in reached] == [other if refused else server] * len(CALLED)
+
+
+def test_the_collision_check_asks_hermes_for_no_name_but_those_of_its_own_tools(monkeypatch):
+    """The other entry need not have the tool the check asks for. The name asked for is that of this entry's own
+    ``store``, so whatever Hermes notes about it is about a tool that is there."""
+    asked = []
+
+    def naming(server, tool):
+        asked.append(_plain_name(server, tool))
+        return _plain_name(server, tool)
+
+    _hermes_names_tools_by(monkeypatch, naming)
+    for server in _NAMES:
+        asked.clear()
+        mcp_client.colliding_servers(server, dict.fromkeys(_NAMES, ENTRY))
+        assert set(asked) <= {_plain_name(server, "store")}
 
 
 def test_an_entry_outside_ascii_blocks_the_provider_only_where_hermes_names_both_alike(_isolated_hermes_home):
@@ -337,7 +427,7 @@ def test_the_collision_rule_is_exactly_a_possible_shared_name_in_hermes():
             if other == server:
                 continue
             possible = False
-            for tool in ("search", "get", "store", "query"):
+            for tool in CALLED:
                 full = f"mcp__{mcp_client._tool_name_part(server)}__{tool}"
                 prefix = f"mcp__{mcp_client._tool_name_part(other)}__"
                 if full.startswith(prefix) and len(full) > len(prefix):
@@ -347,6 +437,46 @@ def test_the_collision_rule_is_exactly_a_possible_shared_name_in_hermes():
             if refused != possible:
                 mismatches.append((server, other, refused, possible))
     assert not mismatches, mismatches[:10]
+
+
+@pytest.mark.parametrize("server", ["éctx", "ctx.prod", "ctx prod"])
+@pytest.mark.parametrize("others", [{}, {"_ctx": ENTRY, "ctx_prod": ENTRY}], ids=["alone", "next-to-another"])
+def test_an_entry_name_the_plugin_does_not_take_makes_it_unavailable_and_is_the_reason(
+    _isolated_hermes_home, probe, server, others
+):
+    """The client refuses such a name (``McpClient``). So the provider is not available either, and the reason and
+    the status name the entry instead of a setup that would refuse it too, or of a passed connection test."""
+    memory = {"provider": "ctx_checkpoint", "ctx_checkpoint": {"mcp_server": server}}
+    _write_config(_isolated_hermes_home, {"mcp_servers": {server: ENTRY, **others}, "memory": memory})
+    provider = Provider()
+
+    with pytest.raises(ValueError, match="may only contain"):
+        mcp_client.McpClient(lambda name, args: "{}", server)
+    assert provider.is_available() is False
+    report = provider.get_status_config({})
+    assert report["ok"] is False and probe.calls == []
+    for text in (provider.unavailable_reason(), report["summary"]):
+        assert f"MCP server name {server!r} may only contain" in text
+        assert "memory.ctx_checkpoint.mcp_server" in text and "hermes memory setup" not in text
+
+
+def test_a_session_initialized_with_an_entry_name_the_plugin_does_not_take_is_inactive_and_says_why(caplog):
+    """Where access groups make the provider available, a session of the profile itself is initialized with such a
+    name. It runs without ctx, also when the instance served another entry before, and a required checkpoint fails."""
+    calls = []
+    provider = Provider(config={}, dispatch=_registry_dispatch(["ctx"], calls))
+    provider.initialize(ROOT, platform="cli")
+    assert provider._active and provider._client is not None
+
+    provider._section["mcp_server"] = "éctx"
+    with caplog.at_level(logging.WARNING):
+        provider.initialize(ROOT, platform="cli")
+
+    assert not provider._active and provider._client is None
+    assert "ctx_checkpoint inactive: MCP server name 'éctx' may only contain" in caplog.text
+    with pytest.raises(_MODULE.CtxCheckpointError):
+        provider.on_pre_compress(TRANSCRIPT, require_checkpoint=True)
+    assert calls == []
 
 
 def test_without_its_own_entry_the_reason_names_the_missing_entry(_isolated_hermes_home):
@@ -414,7 +544,7 @@ def test_the_failure_hint_reads_the_registered_name():
 
 @pytest.mark.parametrize("naming", NAMINGS.values(), ids=NAMINGS)
 @pytest.mark.parametrize("server", ["ctx", LONG, "a" * 50, "ünïcode"])
-@pytest.mark.parametrize("tool", ["search", "get", "store", "query"])
+@pytest.mark.parametrize("tool", CALLED)
 def test_the_failure_hint_knows_every_form_of_the_name(monkeypatch, naming, server, tool):
     _hermes_names_tools_by(monkeypatch, naming)
     error = {"error": f"ctx checkpoint failed: Unknown tool: {naming(server, tool)}"}
@@ -423,7 +553,7 @@ def test_the_failure_hint_knows_every_form_of_the_name(monkeypatch, naming, serv
     assert "hermes mcp test" not in status.failure_warning(error, "kb")
 
 
-@pytest.mark.parametrize("tool", ["search", "get", "store", "query"])
+@pytest.mark.parametrize("tool", CALLED)
 def test_the_failure_hint_does_not_take_another_entry_with_the_same_long_beginning(tool):
     one, two = "a" * 50 + "one", "a" * 50 + "two"
     error = {"error": f"ctx checkpoint failed: Unknown tool: {mcp_prefixed_tool_name(one, tool)}"}

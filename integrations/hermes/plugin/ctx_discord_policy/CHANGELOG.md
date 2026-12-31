@@ -2,6 +2,103 @@
 
 Changes of the plugin from 3.0.3 on. Earlier versions are described in the commit history of this directory.
 
+## 4.2.28
+
+`out_of_memory` in the state of the plugin's process also counts a second Hermes that ended for want of memory and did not say so
+itself. This concerns only the second Hermes for members' turns (`member_second_hermes`), which is off as long as you have not switched
+it on. And the member-profile check knows three more toolsets. No setting of the plugin changed, what passed under 4.2.27 passes, but
+for a member profile that names one of those three where Hermes' core does not have the platform, and members read the same. As after
+every update: update the plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until
+the profile passes, restart the gateway, then apply.
+
+### Fixed
+
+- **`out_of_memory` in `broker.json` also counts a second Hermes that broke off with its memory full**, by an error or by a signal, as a
+  program does that gets no memory where it needs some, and one that the system ended because the machine or the container had no
+  memory left. The log of the plugin's process says which it was, with the exit, and so does the state until the next one is up. What
+  counts is how much memory the process had left in the last 10 seconds (`member_end_seconds`) before it ended, which is looked at ten
+  times a second, not the exit alone: one that breaks off with room left, and had it for that long, is not counted, nor is one that
+  somebody else kills. On Linux; the system's own ends where it keeps a count of them (cgroup v2). The README says what the number does
+  not tell apart, and that it and the log can be wrong about an end where what they go by cannot be read at a moment or the system's
+  count begins again ("Memory, processes, processor").
+- It is a number and a word in the log and nothing more: for `member_new_folders` one that breaks off with its memory full counts
+  like one that breaks off for another reason.
+
+### Changed
+
+- **The member-profile check knows the toolsets `hermes-raft`, `hermes-simplex` and `hermes-sms`.** Where the running Hermes' own
+  table says that the platform is not in its core, a member profile that names its toolset in `toolsets`, or in `platform_toolsets` in
+  the row of another platform, is refused, like one that names `hermes-qqbot`. No entry of `member_profile_keys` allows it: take
+  the name out, and with it a `_left_core_used` in the profile's `config.yaml` that names the platform. Where Hermes' core has
+  the platform, the name is no finding there.
+
+## 4.2.27
+
+The file system is told to set no room aside in the folder of a second Hermes, so that what is weighed there is what was written,
+where it can be told (XFS). This concerns only the second Hermes for members' turns (`member_second_hermes`), which is off as long as
+you have not switched it on. And the member-profile check knows one more block of settings, `approvals.ask_in_local_turns` of Hermes'
+main branch. It asks for nothing there. No setting of the plugin changed, and what passed under 4.2.26 passes, but for two things an entry of
+`member_profile_keys` could let through: a value in that block that is neither a switch nor empty, and
+something in the place of the block that is neither a block of settings nor `null`. As after every update: update the plugin in each profile, run
+`check-profile` for each member profile, fix what it finds and run it again until the profile passes, restart the gateway, then apply.
+
+### Fixed
+
+- **A second Hermes is no longer ended for room that XFS set aside behind the end of its new files.** Some file systems set room
+  aside behind the end of a file while it grows (XFS: up to twice as much as was written), and that room was weighed with the folder.
+  So a second Hermes could be ended for a folder larger than `member_folder_mb` allows, or pictures be left out, well before that much
+  was written. The plugin now has the file system set none aside in this folder, where it can be told (XFS). What one may hold did not
+  change: room behind the end of a file still counts where there is some, as in files that were in the folder before this version and
+  still grow, or on a file system that sets room aside and cannot be told. Where it cannot be told, the log of the plugin's
+  process says so once for each start of a second Hermes, and `status` shows it.
+
+### Changed
+
+- **The member-profile check knows `approvals.ask_in_local_turns`**: two switches, for
+  `execute_code` and for `browser_exec`, that say whether a turn typed into a local session of the profile (command line, terminal
+  client, Desktop app, editor) asks for the whole script. A member profile passes without them and with `true` or `false` at either:
+  members' turns have neither tool and read neither switch. An empty value passes too. Any other value is a finding there,
+  which says to write `true` or
+  `false` or to take the line out, and no entry of `member_profile_keys` lets it through. The block itself passes only as a block of
+  settings or `null`, and another key in it is a finding, as in every block the check reads key by key. The check says the
+  same on every supported Hermes.
+- The list of settings a member profile may carry was compared with the defaults of Hermes' main branch of 2026-12-30.
+
+## 4.2.26
+
+An apply writes a switch also where the file holds a number, and what it wrote into a member profile for a newer Hermes stays there
+when an older one runs again. No setting of the plugin changed, and what passed under 4.2.25 passes. As after every update: update the
+plugin in each profile, run `check-profile` for each member profile, fix what it finds and run it again until the profile passes,
+restart the gateway, then apply.
+
+### Fixed
+
+- **An apply writes `false` or `true` also where the file holds `0` or `1`** at a switch the plugin sets: the seven in a member profile
+  (`gateway.strict`, `gateway.trust_recent_files`, `memory.memory_enabled`, `memory.user_profile_enabled`, `display.credits_notices`,
+  `plugins.auto_apply` and, where Hermes has it, `session_search.allow_cross_profile`), and `multiplex_profiles` and
+  `discord.history_backfill` in your default profile. `check-profile` names such a number as a finding; until now the apply left it, and
+  the profile went on failing. The settings page stores a switch of the plugin over a number too. A number you put in the place of a
+  switch the plugin wrote is yours: it stays when the plugin takes its entries back, and the run says so.
+- When somebody changed or removed one of the plugin's routes in `config.yaml` and an apply writes it again, the profile it leads to
+  counts as one that serves members until the gateway restarts, also when you choose another profile for them meanwhile.
+
+### Changed
+
+- **The second Hermes for members' turns** (`member_second_hermes`; README, "Members' turns in a second Hermes") has been in the
+  plugin since 4.2.14 without an entry here, and this version contains the changes made to it since 4.2.25. It is off: as long as
+  you have not switched it on, the plugin starts no process, opens no port and writes no profile and no file for it, and members'
+  turns run as they always did. Parts of it are still missing, as that section says: leave the setting empty.
+- **What an apply wrote for a newer Hermes stays when an older one runs again**: the line `session_search.allow_cross_profile: false`,
+  and the toolsets in `agent.disabled_toolsets` that the older one does not know. Until now the next apply took them out, or put back
+  the `true` that had stood at the line before, which the check refuses. The profile is right for the newer Hermes when that comes back,
+  and turning more off is never wrong in a member profile. The skills an apply turned off (`skills.disabled`) stay off in the same
+  way while Hermes cannot list the skills of the profile. `release` and `uninstall` take all of it out, as before.
+- The finding for `session_search.allow_cross_profile` says what an apply does there on the running Hermes: it writes the line where Hermes
+  has the setting; where Hermes does not have it, it leaves what stands there unless an earlier apply wrote it (a line you had set yourself is yours). A finding for a missing
+  value below something that is no block of settings (`memory: off`) says that an apply does not replace that.
+- The finding for a FIFO, a device or a folder in the place of a file of the profile's home, and the one for a folder the check cannot
+  list, say only what the check does: it takes only regular files there.
+
 ## 4.2.25
 
 The member-profile check knows two settings of Hermes' main branch. One of them it asks for: where Hermes has
@@ -19,7 +116,7 @@ apply.
   anything else there: `true`, a text (`"false"` as well), a `${...}` reference, an empty value. No entry of `member_profile_keys` lets it
   through. An apply writes the line, also over another value there, but it leaves a `0` as it is and does not replace a
   `session_search` that is no block of settings. `check-profile` goes on naming these two until you have set the line by hand (a
-  `session_search` that is no block comes out first): `hermes -p <profile> config set session_search.allow_cross_profile false`.
+  `session_search` that is a list comes out first): `hermes -p <profile> config set session_search.allow_cross_profile false`.
   After an update to such a Hermes members get no answer until the line is there. You may write it before that update: a Hermes without
   the setting does not read it (`config set` says so and saves it), and the check passes with the line and without it. There an apply
   writes nothing at that key: what stands there stays as it is, and where `check-profile` names it, set the line by hand.
@@ -195,11 +292,10 @@ run it again until the profile passes, restart the gateway, then apply.
 
 ### Security
 
-- **The SSH machines you opened to the agent stay out of members' turns.** Hermes 1.0.5 and newer write them, with your note, into the
-  system prompt of every profile. A member's turn could not reach one, as it has no tool for that, but its model knew of them. The
-  loaded plugin now takes the section out of every request such a turn sends to the model, and withholds an answer that comes from
-  a request Hermes sends past plugins. Where Hermes names the section another way, what names one of the machines goes. README,
-  "Safety in short". Your own turns are what they were.
+- **The SSH machines you opened to the agent stay out of members' turns**, and so does what you noted about them. A member's turn has no
+  tool to reach one; the loaded plugin now also takes the section that lists them out of every request such a turn sends to the model,
+  and withholds an answer that comes from a request it did not have. Under any other heading, what names one of the machines goes.
+  README, "Safety in short". Your own turns are what they were.
 
 ### Changed
 

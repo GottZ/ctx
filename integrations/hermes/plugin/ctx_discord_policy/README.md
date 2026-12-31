@@ -72,7 +72,10 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   `attachments/` and the like of any Hermes home, links followed: it holds the logins of the browser on the profile's Bot
   Desktop; a kanban folder you moved with `HERMES_KANBAN_HOME` or `HERMES_KANBAN_ATTACHMENTS_ROOT` in the gateway's
   environment is not seen, keep the browser's folder out of it yourself), more than one level of
-  subagents (`delegation.max_spawn_depth`) and an infinite number in `delegation`,
+  subagents (`delegation.max_spawn_depth`) and an infinite number in `delegation`, anything but a switch or an empty value at
+  `approvals.ask_in_local_turns.execute_code` and `approvals.ask_in_local_turns.browser_exec` (whether a turn typed into a local
+  session of the profile asks for the whole script: `true` and `false` both pass, and so does a profile without them; members'
+  turns read neither),
   `browser.cloud_provider: camofox` and a toolset in `platform_toolsets` or `toolsets` that Hermes
   reads as use of a feature that left its core (`spotify`, `homeassistant`, `hermes-qqbot`, ...; below), a plugin
   other than this one, Hermes'
@@ -117,7 +120,8 @@ adds keeps member profiles closed until it is classified. A profile passes only 
 - **the values the plugin writes are there** (above), and nothing allows them away. One of them,
   `session_search.allow_cross_profile: false`, is asked for only where the running Hermes has that setting (its main branch since
   2026-12-28): after an update to such a Hermes the profile fails until the next Apply has written it, or you have
-  (`hermes -p <profile> config set session_search.allow_cross_profile false`, also before the update);
+  (`hermes -p <profile> config set session_search.allow_cross_profile false`, also before the update). The line an Apply wrote stays
+  when an older Hermes runs again; what somebody else wrote there an Apply on such a Hermes leaves as it is;
 - **every other key is one you allowed** in the setting `member_profile_keys` (below). Everything else, a key no
   one classified included, is a finding: `hermes ctx-discord-policy check-profile <profile>` names each. An empty value
   (`null`, `""`, `[]`, `{}`) counts there like any other: Hermes puts it in place of the key's default (it ignores only
@@ -172,8 +176,9 @@ adds keeps member profiles closed until it is classified. A profile passes only 
 - **every file of its home that the check has Hermes read is a regular file, and the home is one Hermes reads in
   bounded time** (`config.yaml`, `.env`, `.op.env`, `SOUL.md`, `.managed`, `auth.json`, `gateway.json`,
   `cron/jobs.json`, a saved Weixin login, the manifests under `plugins/`, the files under `skills/`, Hermes' copies of
-  `config.yaml` it compares the file with, the locks `auth.lock` and `config.yaml.lock`): Hermes opens them without looking at what they
-  are, and a FIFO there would stall its reading and the check with it, which runs before members' turns. Hermes also
+  `config.yaml` it compares the file with, the locks `auth.lock` and `config.yaml.lock`): the check runs before members' turns, so
+  it takes only regular files there and has Hermes read nothing of the home while a FIFO, a device or a folder is in the place of
+  one: reading that could fail or wait without end. Hermes
   walks its skill folders with links followed, reads those files whole and parses their YAML (its loader, written in
   C, ends the whole process on a document nested about 50 000 deep on Python 3.11 to 3.13) and expands YAML aliases,
   each without a bound of its own, so the check looks first: more than 10 000 entries under `skills/` (each path a
@@ -497,7 +502,7 @@ operator action runs.
 | | `plugins.auto_apply: false` | Hermes does not update the profile's plugins by itself: without the key, Hermes 1.0.4 and newer apply each update the gateway's daily check finds for the profile and load the new code into the running gateway. Update the member profile's plugins yourself (`hermes -p <profile> plugins update ctx_discord_policy`, in the order the upgrade notes give) |
 | | `session_search.allow_cross_profile: false` | only where Hermes has the setting (its main branch since 2026-12-28): its session search reads no other profile's sessions from the member profile, and none of the member profile's from another, your own profile included. Members' turns have no session search either way |
 | | `skills.disabled`, `skills.platform_disabled.discord` | every skill Hermes finds for the profile (a member who types `/<skill>` or a skill bundle's `/<name>` would load it; only the first list stops Hermes' own skill `hermes-agent`) |
-| | `agent.disabled_toolsets` | every toolset Hermes could give a member's Discord turn but the plugin's own: the toolsets Hermes knows and what its resolver adds for the profile (`x_search` with xAI credentials, other plugins' toolsets, newly shipped ones), computed anew on every apply; your own entries stay |
+| | `agent.disabled_toolsets` | every toolset Hermes could give a member's Discord turn but the plugin's own: the toolsets Hermes knows and what its resolver adds for the profile (`x_search` with xAI credentials, other plugins' toolsets, newly shipped ones), computed anew on every apply; an entry stays, also when an older Hermes runs that does not know the toolset, and so do your own |
 | | `plugins.disabled` | every plugin Hermes' default installer put into the profile that is not a quiet platform plugin (since Hermes 1.0.0 the Google model provider `google` and Hermes Mobile `hermes-mobile-app-connector`, which a new profile gets installed and enabled): Hermes' disable wins over `plugins.enabled`, so none of their code runs for members' turns. Hermes keeps them in `plugins.enabled` and `hermes doctor` notes that both lists name them: in a member profile, do not follow its advice to enable them. A member profile whose model runs through `google` (Gemini since Hermes 1.0.0) then gets no answer from it: give member profiles another provider. Your own entries stay |
 | member profile home | the folder `ctx_discord_policy/workspace` with an empty git repository | created before the `config.yaml` that names it, given back by `release` while it is unchanged; Hermes looks for the nearest git repository upwards from there, so a repository your Hermes home lies in stays out of members' turns |
 | operators' profile `config.yaml` | `approvals.approvers: []` | for a profile you choose for your own turns in a server (whole profile, as above) |
@@ -1324,8 +1329,8 @@ What happens then:
 - **The model has one tool, the channel's recent messages** (`policy_channel_history`), under the same rules as in the
   gateway: only where the server allows it, only what the sender and everyone who sees the answer may read, and only of the
   channel the message was written in. The second Hermes does not load this plugin for it, nor any of yours. The tool is one
-  file, which is written into the second Hermes' own folder with its configuration (beside two that look after the pictures and
-  the memory); for as long as an answer is worked on,
+  file, which is written into the second Hermes' own folder with its configuration (beside three that look after the pictures
+  and the memory); for as long as an answer is worked on,
   the plugin lays the snapshot of that message beside it, under the name of the conversation, and takes it away when the
   answer is there. So nothing of your Hermes folder is opened to the second Hermes, it gets no login of the bot, and it
   connects to nothing for it. Where a turn joins messages of several people, the tool says that there is no history.
@@ -1369,17 +1374,21 @@ What happens then:
   messages holds no pictures. A refusal that reads as if the model took no pictures at all reaches Hermes without its text where
   the model has taken one before or somebody wrote those words: Hermes would send none any more. What the provider said is in the
   log.
-- **A picture of very many pixels is not unpacked where there is no room for it.** Hermes makes a picture smaller where the provider
-  refuses it as too large, and unpacks it for that, whatever its file takes. So the plugin reads its size from its beginning before that,
-  and Hermes gets to do it only where that fits into the memory its process has left, with what others are unpacking at that moment
-  and with room for a message. A file whose beginning is not understood to the last byte does not fit, however small the picture seems
-  to be: Pillow, which unpacks it, could find a larger one in it. There is no number of pixels in the settings: with more memory
-  (`member_memory_mb`) larger ones fit. It is about the memory a picture takes, not about the time: one that fits is made smaller in the
-  one process that all answers of the profile come from. All the pictures of one request count together, as Hermes unpacks one after
-  the other and nobody can stop it meanwhile. Whoever sent pictures that do not fit reads so below the answer, which comes without them; sent one at a time, or with fewer pixels, they may
-  do. One that did not fit only because of others is there again with the next message. A profile whose model takes no pictures
-  has them described by another one (`auxiliary.vision`); what Hermes does for that is not measured, it only unpacks no more
-  than one at a time there.
+- **A picture is made smaller in a process of its own.** Where the provider refuses one as too large, the plugin has Hermes' own
+  function make it smaller in another process, one picture at a time. So what a picture takes too much of is about that picture and
+  about nobody's answer. How much memory it takes is read from its beginning; the process is started where that fits into what the
+  second Hermes itself has left, with what others are unpacking at that moment and with room for a message, and gets no more than that.
+  There is no number of pixels in the settings: with more memory (`member_memory_mb`) larger ones fit. A file whose beginning is not
+  understood to the last byte does not fit, however small the picture seems to be. All pictures of a request together have half of the
+  time that is left of the turn (`member_turn_seconds`), the other half is for the answer; where the turn is over or stopped, so is
+  the process. One that cannot be made smaller is left out, whoever sent it reads so below the answer, and the others are there. One
+  that others left no room for, for as long as it could wait, is there again with the next message. Where the plugin cannot do it with
+  the Hermes that runs, none is made smaller, and the answer comes without them. Each picture costs the start of
+  Python and of what Hermes needs for that: measured, half a second to one more with Hermes 0.23.2, and one to two and a half with 1.1.1.
+- **What this does not cover:** pictures that Hermes gives to another model to be described (`auxiliary.vision`) do not go through the
+  plugin's own process. That is one of the parts that are missing: until it is there, leave `member_second_hermes` empty. And pictures
+  that take all of their time keep their room for as long: large pictures of others can be missing in an answer then. Messages and
+  answers do not wait for that.
 - **What failed turns leave in the second Hermes' folder is taken away** after each turn, every half minute and when the gateway
   starts: the whole request that Hermes writes down when one fails for good (`sessions/request_dump_*`, with every picture in it
   on Hermes before v1.1.1), and copies of pictures it does not read again. And no turn sends more bytes of pictures than the
@@ -1507,8 +1516,13 @@ What there is on your machine then:
   take a quarter of the space there is, shared between the member profiles, or what `member_folder_mb` says, and a
   quarter of the files the disk has room for, or `member_folder_files`. It is weighed every few seconds, and at once
   when the disk loses much, so what is written in between comes on top. A deleted file that it has open counts with
-  it. One that has more is ended. The logs take 16 MB for each second Hermes and as much for the plugin's process
-  (`member_log_mb`).
+  it. One that has more is ended. Some file systems set room aside behind the end of a growing file (XFS: up to twice as
+  much as was written). Where the file system can be told not to, as XFS can, the plugin does that for this folder and
+  all that is made in it (an extent size hint of one block), so what is weighed is what was written. Room that is set
+  aside all the same counts for as long as it is taken: behind a file that was there before 4.2.27, or on a file system
+  that cannot be told. Where it cannot be told, the log of the plugin's process says so once for each start of a
+  second Hermes, and `status` shows it. The logs take 16 MB for each second Hermes and as much for the plugin's
+  process (`member_log_mb`).
 - **When the disk runs full.** A start needs 118 MB and room for 5 400 files: that is the most a new folder was seen to
   have (`member_disk_free_mb`, `member_disk_free_files`). With less than that left, every second Hermes is ended and none
   is started. There are also ways to keep a file
@@ -1550,8 +1564,12 @@ What there is on your machine then:
   With `member_new_folders` the plugin does the last of these by itself, for as many folders as you say (one that you
   remove counts no more): where the folder grew too large, and where three in a row answered nobody
   (`member_lives_before_new_folder`). In the second case the new folder is on trial: if it does no better, the old one comes
-  back. An end counts only where nothing outside of the folder is seen to be the reason: not where a signal, one of the
-  plugin's own limits, a full disk, the number of processes, the processor or its port is seen to have had a part in it.
+  back. An end counts only where nothing outside of the folder is seen to be the reason. One that breaks off by itself
+  counts, with an error or by a signal of its own (SIGABRT, SIGSEGV), also where its memory (`member_memory_mb`) was
+  full; so does one that is ended because it stands still. One does not count that somebody else kills (SIGKILL), or the
+  system where no memory is left; one that ends itself because its memory is used up; one that is ended because it has
+  more processes or open files than it may; and one where a full disk, the number of processes that can be started, the
+  processor or its port is seen to have had a part in it.
   What is not seen can still cost a profile its conversations then, and another member profile can be behind it: it can
   fill a disk with little room for moments that fall between two looks. The old conversations are in `set-aside`. Each
   new folder can grow as large as the limit says, so each takes more of the disk; where that has less than twice what a
@@ -1580,10 +1598,22 @@ What there is on your machine then:
   first. One that has used up what it may have itself, so that it can start no thread or hold no message any more, ends once no
   other answer is being worked on in it: whoever still waits for one is asked to try again, and the next one is started. One that has
   so little left that it cannot even do that may stand still, also for everybody else in it, until the plugin's process ends it
-  (`member_silence_seconds`). The log of that process says so in both cases, and `out_of_memory` in its `broker.json` counts both: how
-  many ended themselves for want of memory, and how many were ended, for their silence or for an answer that did not stop, after
-  they had had less left than a message takes. (The second is counted on Linux only.) What a request leaves in memory is taken away after it, so many pictures alone
-  do not bring that about.
+  (`member_silence_seconds`). And one can break off where it gets no memory, in whatever way: with an error, or by a signal. The log
+  of that process says which it was, and `out_of_memory` in its `broker.json` counts them all: how many ended themselves for want of
+  memory; how many were ended, for their silence or for an answer that did not stop, after they had had less left than a message takes;
+  how many broke off within 10 seconds (`member_end_seconds`) after that; and how many the system ended because the machine or the
+  container had no memory left. One that somebody else kills is not counted; one that is asked to end (SIGTERM) ends by itself, so it
+  is counted where it is full by then. Two others are counted that did not end for want of memory: one that breaks off for another
+  reason within those 10 seconds, and one that somebody else kills within 10 seconds after the system ended something else in the same
+  container or service because there was no memory left. (All but the first are counted on Linux only, the last where the system keeps
+  such a count: cgroup v2. How much one has left is looked at ten times a second: one that is full and gone between two looks is not
+  counted, and the log says how it ended. Where what one has left or the system's count cannot be read at a moment, or that count
+  begins again, the number can be too low or too high: an end for want of memory can be missing in it, and one that somebody else
+  kills can be in it. What the log says of such an end can be wrong in the same way. The numbers begin again with the plugin's
+  process.) It is a number and nothing more:
+  one that breaks off with its memory full is started again like one that breaks off for another reason, and where
+  `member_new_folders` is above 0 it is one of those in a row after which a new folder is tried (above). What a request leaves in
+  memory is taken away after it, so many pictures alone do not bring that about.
   One with more than 300 processes and threads (`member_processes`) or 2000 open files and connections
   (`member_open_files`) is ended, and so is one with a process that does not let itself be looked into. They are
   counted twice a second, and until then it can use up what a container allows the gateway to start (measured with
@@ -1624,7 +1654,11 @@ Tested on Linux only.
 - **Authority lives on the host.** Operators come from the Hermes configuration only; the plugin's own files
   hold server settings, never authority. The member role says who may talk; it never grants tools.
 - **No Hermes code is changed.** The plugin wraps no Hermes function, assigns nothing to a Hermes class or module,
-  and listens on nothing of Hermes'. It registers through `PluginContext` only: the hooks `pre_gateway_dispatch`,
+  and listens on nothing of Hermes', with one exception, which is never in your gateway: in a second Hermes
+  (`member_second_hermes`, off by default) the files that the plugin puts there stand, for as long as it runs, in the place of
+  two of Hermes' functions, `_try_shrink_image_parts_in_messages` of its agent and `agent.image_routing._transcode_to_png`, so that
+  a picture is made smaller in a process of its own. Should a later Hermes no longer call these two, the plugin's test suite fails,
+  but a second Hermes that runs does not say so yet. It registers through `PluginContext` only: the hooks `pre_gateway_dispatch`,
   `pre_llm_call`, `pre_tool_call` and `transform_llm_output` (each profile's copy all four; Hermes asks the plugins
   of the profile a message is routed to), in every profile but the default one also the `llm_request` middleware and the hooks
   `pre_api_request` and `post_api_request` (next points), in the profiles whose answers it holds until they are whole (a member
@@ -1648,11 +1682,10 @@ Tested on Linux only.
   Hermes' core-override lint finds nothing. A hook that fails blocks (`pre_tool_call`), drops
   (`pre_gateway_dispatch`) or withholds the answer (`transform_llm_output`); a failing `pre_llm_call` leaves the
   turn without the plugin's context.
-- **Your machines are not told to members.** Since 1.0.5 Hermes writes the SSH machines you opened to the agent into the
-  system prompt of every profile, whether its turns have a tool for them or not, with what it knows about them and your note. A
-  member's turn has no such tool and cannot reach them; the loaded plugin also takes that section, and the one about the computer
-  you use Hermes Desktop on, out of the system text of each request a member's turn sends to the model (`llm_request`, Hermes' own
-  middleware for plugins). A section goes up to the next heading or the end of its list. While a machine is opened, every other
+- **Your machines are not told to members.** A member's turn has no tool for the SSH machines you opened to the agent and cannot
+  reach them; the loaded plugin also takes the section that lists them, with everything said about them there, and the one about the
+  computer you use Hermes Desktop on, out of the system text of each request a member's turn sends to the model (`llm_request`,
+  Hermes' own middleware for plugins). A section goes up to the next heading or the end of its list. While a machine is opened, every other
   paragraph that names it by your note, by its user and host or by two different names goes as well, also one of the profile's own
   `SOUL.md` (the log says so once), and so does a text of the profile under one of the headings `## Connected machines` and
   `## User's computer`. While none is opened, the profile's own texts stay. The kind of system the gateway runs on and the paths

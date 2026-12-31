@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/auth"
+	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/modelkey"
 	"github.com/GottZ/ctx/internal/pgxdb"
@@ -71,6 +72,9 @@ const (
 	// askingKeyKey carries the AuthResult of the key a request runs for when
 	// its own AuthResult is not that key's (askingKey).
 	askingKeyKey contextKey = "asking_key"
+	// questionRaiseKey carries the level the MCP query tool's caller asks its
+	// question to be handled at, at least (questionRaise).
+	questionRaiseKey contextKey = "question_raise"
 )
 
 // RequestIDFromContext extracts the request ID from the context.
@@ -99,6 +103,18 @@ func askingKey(ctx context.Context) *auth.AuthResult {
 		return ar
 	}
 	return AuthResultFromContext(ctx)
+}
+
+// withQuestionRaise asks the /api/query handler behind ctx to handle its
+// question at level s at least.
+func withQuestionRaise(ctx context.Context, s backends.Sensitivity) context.Context {
+	return context.WithValue(ctx, questionRaiseKey, s)
+}
+
+// questionRaise is the level withQuestionRaise left in ctx; false without one.
+func questionRaise(ctx context.Context) (backends.Sensitivity, bool) {
+	s, ok := ctx.Value(questionRaiseKey).(backends.Sensitivity)
+	return s, ok
 }
 
 // ConsumerAuthFromContext extracts the ConsumerAuth of a model-key request

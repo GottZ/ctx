@@ -143,7 +143,7 @@ class Broker:
                 "turns_running": second.at_work, "pid": life.pid if life else None,
                 "answered": life.answered if life else 0,
                 "confined": bool(life) and confined(life.limits),
-                "limits": life.limits if life else {}}
+                "limits": dict(life.limits) if life else {}}   # its own: else a later word is no change
         data = {"pid": os.getpid(), "port": self.port, "gateway_pid": self.gateway, "members": members}
         if data == self._written:
             return

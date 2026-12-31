@@ -43,6 +43,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Mapping, NamedTuple, Optional
 
+from ..second.memory import NO_MEMORY, takes_of
 from . import confine
 from .inside import ORDERS
 from .keeper import TOO_DEEP, WEIGH, _free, adopt_orphans, end_strays, given_out, nearly_full, regain, weigh
@@ -63,9 +64,12 @@ MADE_WRONG = (errno.ELOOP, errno.ENOTDIR, errno.EEXIST, errno.EISDIR, errno.ENOT
 PROCESSES = 71          # of one with ten answers at once (settings.py)
 PATIENCE = 10           # times as long may a start take that works; it ends one that computes without end
 TRY_AGAIN = 75          # how Hermes ends itself where its event loop got nowhere for long: "restart me" (EX_TEMPFAIL)
-NO_MEMORY = 71          # how the plugin in it ends it where it can answer nobody any more for want of memory (dsp/second/memory.py)
-A_MESSAGE = 10_000_000  # bytes of the longest one, as there (MOST); it takes it twice, as text and as it goes out
+# What the operator is told where ``keeper.only_as_written`` does not hold, in the log and by ``status``.
+NOT_TOLD = ("the file system of its folder could not be told to set no room aside behind growing files; where it does set some "
+            "aside, that counts as part of the folder")
 FROM_OUTSIDE = tuple(-n for n in (1, 2, 9, 15))         # exits by a signal nobody sends itself: HUP, INT, KILL, TERM
+KILLED = -9
+LOOK = 0.1              # seconds between two looks at the memory of one that runs. Measured: 0.25 % of a core
 MIN_QUESTIONS = 3       # so many in a row without an answer before silence says anything
 
 # The only names of the gateway's environment the second Hermes gets. Everything else there may be a key: the bot's
@@ -358,15 +362,39 @@ def used_seconds(pid: int) -> Optional[float]:
         return None
 
 
+def address_space(pid: int) -> Optional[tuple[int, int]]:
+    """How many bytes of it the process has, and has had at the most (Linux). None where the system does not say, or it has ended."""
+    with suppress(OSError, ValueError, KeyError):
+        with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as said:
+            sizes = {line[:6]: int(line.split()[1]) << 10 for line in said if line.startswith(("VmSize", "VmPeak"))}
+        return sizes["VmSize"], sizes["VmPeak"]
+    return None
+
+
 def was_full(pid: int, limit: int) -> bool:
     """Whether the process has had less left of the ``limit`` bytes it may have than a message takes in it, so than the plugin in it
-    looks for before it says that there is room (``dsp/second/memory.py:room_for``). At any time: what it stands still for does not
+    looks for before it says that there is room (:func:`dsp.second.memory.room_for`, which asks for nothing that is not there). At any time: what it stands still for does not
     come back when others in it have given back what they took. False where the system does not say."""
+    return (said := address_space(pid)) is not None and limit - said[1] < takes_of()
+
+
+def memory_events(mine: str = "/proc/self/cgroup", groups: str = "/sys/fs/cgroup") -> Optional[Path]:
+    """Where the kernel counts what befell the container or service this process is in for want of memory (Linux, cgroup v2). None
+    where it does not."""
+    with suppress(OSError, StopIteration):
+        with open(mine, encoding="utf-8") as said:
+            place = Path(next(line.strip()[3:] for line in said if line.startswith("0::")))
+        return next(file for group in (place, *place.parents)
+                    if (file := Path(groups) / str(group).lstrip("/") / "memory.events").exists())
+    return None
+
+
+def kills_for_memory(events: Optional[Path]) -> int:
+    """How many processes there the kernel has ended for want of memory, that of the container or that of the machine."""
     with suppress(OSError, ValueError, StopIteration):
-        with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as said:
-            has = next(int(line.split()[1]) << 10 for line in said if line.startswith("VmPeak:"))
-        return limit - has < 2 * A_MESSAGE
-    return False
+        if events is not None:
+            return int(next(line.split()[1] for line in events.read_text(encoding="ascii").splitlines() if line.startswith("oom_kill ")))
+    return 0
 
 
 def wants_to_run(pid: int) -> bool:
@@ -429,15 +457,17 @@ class Watch:
         self.missed = 0
         self.works = False                              # while it is silent, at the last look
         self.replaced = False                           # another process has its port
-        self.since: Optional[float] = None              # of the first question it owes an answer to
+        self.since: Optional[float] = None              # of the first question it owes an answer to, or since it was last seen to work
+        self.owes: Optional[float] = None               # and of the first one, whatever it has done since
         self._work: Optional[Work] = None
 
     def heard(self) -> None:
-        self.since, self._work, self.missed, self.works = None, None, 0, False
+        self.since, self.owes, self._work, self.missed, self.works = None, None, None, 0, False
 
     def not_heard(self, asked_at: float) -> None:
         if self.since is None or self._work is None:
             self.since, self._work, self.missed = asked_at, self._new_work(self.pid), 0
+        self.owes = asked_at if self.owes is None else self.owes
         self._work.look()
         if (works := self._work.enough()) is not None:  # it may be gone already, and that not be said yet
             self.works = works
@@ -445,7 +475,7 @@ class Watch:
 
     def silent(self) -> bool:
         """Whether it has answered nothing for so long, whatever it does. One question alone says nothing."""
-        return self.since is not None and self._clock() - self.since >= self.silence
+        return self.owes is not None and self._clock() - self.owes >= self.silence
 
     def hung(self) -> bool:
         if self.replaced:
@@ -471,7 +501,10 @@ class Life:
         self.ended = asyncio.Event()                    # no longer to be used; the process may still be on its way out
         self.over = asyncio.Event()                     # the keeper has said that nothing of it is left
         self.why = ""
-        self.full = False                               # its memory had been, when it was ended for what it did not do
+        self.full = False                               # it ended for want of memory and could not say so itself
+        self._events = memory_events()
+        self._peak, self._kills = 0, kills_for_memory(self._events)
+        self._full_at = self._kill_at = -math.inf       # when that was last seen, and when the kernel last ended somebody for it
         self.exit: Optional[int] = None
         self.asked = self.answered = 0                  # turns
         self.took = 1.0                                 # its start, in seconds
@@ -521,8 +554,32 @@ class Life:
     def killed(self) -> bool:
         """Whether it went by a signal from outside, or its keeper did (then nobody has said how it went), or because it
         got too little of a processor: it wanted to work to the last. One that something in its folder holds up ends the
-        same way, but wants none. One that has used up its memory has not got too much in its folder, either."""
+        same way, but wants none. One that says itself that it has used up its memory has not got too much in its folder,
+        either. One that broke off with its memory full (``full``) is counted, and no more: its folder may be what fills it."""
         return self.exit is None or self.exit in (*FROM_OUTSIDE, NO_MEMORY) or self.exit == TRY_AGAIN and self.watch.works
+
+    def look(self) -> None:
+        """How much of its memory it has left. Asked over and over while it runs: once it has ended nobody can say it. Less than a
+        message takes counts as full (:func:`was_full`), now or for a moment since the last look."""
+        now, may = time.monotonic(), self.limits.get("memory_bytes")
+        if self.exit is None and may and (said := address_space(self.pid)):
+            has, peak = said
+            if may - (peak if peak > self._peak else has) < takes_of():
+                self._full_at = now
+            self._peak = peak
+        if (kills := kills_for_memory(self._events)) > self._kills:      # none where it cannot be read just now
+            self._kills, self._kill_at = kills, now
+
+    def broke_off_full(self) -> bool:
+        """Whether it has just ended for want of memory without saying so. A library that gets none aborts the process, a stack that
+        cannot grow ends it as well, and an error nobody caught does: so not by how it ended, but by what was seen right before. An end
+        takes ``member_end_seconds`` at the most. One that somebody else has killed is none, but where that is the kernel, for that: which
+        of the two it was is not said, so any SIGKILL right after the kernel ended something here for that counts."""
+        self.look()
+        lately = time.monotonic() - max(self.settings.member_end_seconds, 1.0)
+        if self.exit == KILLED:
+            return self._kill_at >= lately
+        return self.exit not in FROM_OUTSIDE and self._full_at >= lately
 
     async def pause(self, seconds: float) -> None:
         """Wait, or until it is ended."""
@@ -783,6 +840,7 @@ class SecondHermes:
             life = Life(member, settings, port, process, int(first["pid"]))
             life.limits["first_out_of_memory"] = bool(first.get("first_out_of_memory"))
             self._keep(self._listen(life))
+            self._keep(self._look_at(life))
             await self._until_up(life)
             return life
         except BaseException as exc:
@@ -866,6 +924,10 @@ class SecondHermes:
                 if "limits" in word:
                     life.limits.update(word["limits"])
                     self.changed()
+                if "not_told" in word:
+                    life.limits["not_told"] = word["not_told"]
+                    logger.info("%s: %s (%s)", self.member.name, NOT_TOLD, word["not_told"])
+                    self.changed()
                 if "too_much" in word:                  # its keeper has ended it already
                     if word.get("folder"):
                         self.outgrown = True
@@ -875,6 +937,7 @@ class SecondHermes:
                     self.end(life, word["too_much"], hard=True, from_outside=True)
                 if "exit" in word:
                     life.exit = word["exit"]
+                    life.full = life.full or not life.ended.is_set() and life.broke_off_full()
                     self.ran_out += life.full or life.exit == NO_MEMORY         # also where it was being ended anyway
                     self._ended_by_itself(life)         # what it started may take longer
         finally:
@@ -890,12 +953,21 @@ class SecondHermes:
                 life.over.set()                         # whoever waits for that must hear of it, whatever failed here
         logger.info("%s: process %d is gone: %s", self.member.name, life.pid, life.why)
 
+    async def _look_at(self, life: Life) -> None:
+        while life.exit is None and not life.over.is_set():
+            life.look()
+            await asyncio.sleep(LOOK)
+
     def _ended_by_itself(self, life: Life) -> None:
         """Nobody here ended it, and it, or its keeper, is gone: a turn that waits for it hears of it now."""
         if life.ended.is_set():
             return
-        life.why = f"it ended by itself (exit {life.exit})" if life.exit != NO_MEMORY else \
-            f"it had used up the memory it may have (member_memory_mb), {self.ran_out} of {self.starts} did"
+        if life.exit == NO_MEMORY:
+            life.why = f"it had used up the memory it may have (member_memory_mb), {self.ran_out} of {self.starts} did"
+        elif life.full and life.exit == KILLED:
+            life.why = f"the system ended it, as this machine or container had no memory left (exit {life.exit})"
+        else:
+            life.why = f"it ended by itself (exit {life.exit})" + "; its memory (member_memory_mb) had been full" * life.full
         life.ended.set()
         if self.life is life:
             self.why = life.why

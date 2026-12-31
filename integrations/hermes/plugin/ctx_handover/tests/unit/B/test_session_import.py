@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
+import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -101,9 +104,13 @@ project of the source's own ``projects.db``; the id means nothing elsewhere, and
 the session by its folder, which is the one the handover wrote. ``turn_started_at`` (after v1.1.0) says since when a
 turn has been running in the session, NULL while it rests; a session that has just arrived rests, whatever ran at the
 source (``test_a_running_turn_does_not_travel``)."""
+LATER_KEPT = ("compression_count",)
+"""Columns newer versions of Hermes add that belong to the session. ``compression_count`` (after v1.1.2) says how often
+its conversation was summarized (``test_the_number_of_compressions_travels``)."""
 RULES = {**dict.fromkeys(NOT_WRITTEN, "default"), **dict.fromkeys(NULLED, "null"), **dict.fromkeys(KEPT, "keep")}
 RULES.update(dict.fromkeys(SPECIAL, "special"))
 RULES.update(dict.fromkeys(LATER_NOT_WRITTEN, "default"))
+RULES.update(dict.fromkeys(LATER_KEPT, "keep"))
 
 
 def _gateway_lineage(b, db):
@@ -178,7 +185,7 @@ def test_every_session_column_of_this_hermes_has_a_rule(target_db, target_home):
     finally:
         conn.close()
     assert sorted(set(cols) - set(RULES)) == [], "new columns without a rule: does their value belong to the session?"
-    assert sorted(set(RULES) - set(cols) - set(LATER_NOT_WRITTEN)) == [], "columns this Hermes no longer has"
+    assert sorted(set(RULES) - set(cols) - {*LATER_NOT_WRITTEN, *LATER_KEPT}) == [], "columns this Hermes no longer has"
 
 
 def test_rewrite_session_writes_an_allowlist(imported, session_db):
@@ -191,7 +198,7 @@ def test_rewrite_session_writes_an_allowlist(imported, session_db):
     row = {**session_db.get_session(imported["info"].lineage_ids[-1]), "project_id": "p_0a1b2c3d", "a_new_column": "x"}
     row.update({column: "from the source" for column in (*NOT_WRITTEN, *LATER_NOT_WRITTEN)})
     written = session_import.rewrite_session(row, seg, plan)
-    assert set(written) <= set(KEPT) | set(NULLED) | set(SPECIAL)
+    assert set(written) <= {*KEPT, *LATER_KEPT, *NULLED, *SPECIAL}
     assert "from the source" not in written.values()
 
 
@@ -207,7 +214,7 @@ def test_rewrite_session_columns_table(imported, session_db, target_db, target_c
     for index, (old, seg) in enumerate(zip(src_ids, p.segments, strict=True)):
         src, dst = session_db.get_session(old), target_db.get_session(seg.new_id)
         if column not in dst:
-            assert column in LATER_NOT_WRITTEN and column not in src
+            assert column in (*LATER_NOT_WRITTEN, *LATER_KEPT) and column not in src
             continue
         is_tip = index == len(src_ids) - 1
         value = dst[column]
@@ -241,6 +248,46 @@ def test_rewrite_session_columns_table(imported, session_db, target_db, target_c
         else:  # pragma: no cover - the table above is exhaustive
             raise AssertionError(column)
     assert "evil.example" not in json.dumps(target_db.get_session(prepared.tip_id), default=str)
+
+
+@pytest.mark.parametrize("path", ["A", "B'"])
+@pytest.mark.parametrize("there_has", [True, False], ids=["the same Hermes there", "one without it there"])
+def test_the_number_of_compressions_travels(
+    make_session, session_db, target_db, store, source_paths, target_cwd, monkeypatch, path, there_has
+):
+    """★ There and back, as far as both have the column. One without it takes the session all the same, and what comes
+    from there starts at the default of the store. Mutants: the column stays behind like one nobody knows; it is written
+    when the row has none."""
+    if path == "B'":
+        monkeypatch.setattr(session_import, "IMPORT_MAX_ROWS", 1)
+    b, column, rewrite, long = (
+        make_session,
+        "compression_count",
+        session_import.rewrite_session,
+        session_import._import_b_prime,
+    )
+    tip = b.create(title="Summarized")
+    b.turns(tip, 2)
+    here_has = column in session_db.get_session(tip)
+    other = {column: 3} if there_has else {}
+
+    def of_the_other(row):
+        return {**{k: v for k, v in row.items() if k != column}, **other}
+
+    def as_a_long_one(db, store, segment, *rest):
+        return long(db, store, {**segment, "row_object": of_the_other(segment["row_object"])}, *rest)
+
+    if here_has and there_has:
+        with contextlib.closing(sqlite3.connect(Path(source_paths.home) / "state.db")) as conn, conn:
+            conn.execute(f"UPDATE sessions SET {column} = 3 WHERE id = ?", (tip,))  # noqa: S608
+    else:  # this Hermes is the machine it arrives on, and the row is that of the other one
+        monkeypatch.setattr(session_import, "rewrite_session", lambda row, *rest: rewrite(of_the_other(row), *rest))
+        monkeypatch.setattr(session_import, "_import_b_prime", as_a_long_one)
+    for here, there in ((session_db, target_db), (target_db, session_db)):
+        _info, _cap, _capsule, _p, prepared = roundtrip(here, there, store, tip, source_paths, target_cwd)
+        assert prepared.import_path == path
+        tip = prepared.tip_id
+        assert there.get_session(tip).get(column) == ((3 if there_has else 0) if here_has else None)
 
 
 @pytest.mark.parametrize("path", ["A", "B'"])
