@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -218,5 +219,49 @@ func TestCallArchiveOffline(t *testing.T) {
 	var others int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM context_call_archive_copies WHERE state = 'present'`).Scan(&others); err != nil || others != 1 {
 		t.Errorf("%d other files are as they were (%v), want 1", others, err)
+	}
+}
+
+// TestCallArchiveStoreRetire: the answers of the one command that takes a directory of the
+// call archive's files out of the catalog. It names what the place is needed for, and needs
+// no archive.cold_dir itself.
+func TestCallArchiveStoreRetire(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx := context.Background()
+	h := NewManageHandler(pool, nil, nil, nil, nil, nil, nil, nil)
+	id := testdb.PutColdFile(t, pool, testdb.ColdFile{Day: time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC), State: "cold"})
+	if _, err := pool.Exec(ctx, `WITH s AS (INSERT INTO context_call_archive_stores (id, place) VALUES (gen_random_uuid(), '/mnt/x') RETURNING id)
+	  INSERT INTO context_call_archive_copies (archive_id, generation, store_id, file_name, file_bytes, file_sha256, state) SELECT c.id, c.generation, s.id, 'the file', 1, sha256(''), 'present' FROM s, context_call_archive_cold c`); err != nil {
+		t.Fatal(err)
+	}
+	call := func(place string) (int, map[string]any) {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, "/api/manage", strings.NewReader(`{"action":"call-archive-store-retire","data":{"place":"`+place+`"}}`))
+		rec := httptest.NewRecorder()
+		h.HandleManage(rec, r.WithContext(context.WithValue(r.Context(), authResultKey, &auth.AuthResult{IsValid: true, IsAdmin: true, HomeScope: "_global"})))
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("%v: %s", err, rec.Body)
+		}
+		return rec.Code, body
+	}
+	code, body := call("/mnt/x")
+	use, _ := body["in_use"].(map[string]any)
+	files, _ := use["files"].([]any)
+	if code != http.StatusConflict || body["success"] != false || len(files) != 1 || files[0].(map[string]any)["id"] != id || files[0].(map[string]any)["file"] != "the file" ||
+		fmt.Sprint(use["attempts"], use["instances"], use["orders_open"]) != "[] [] 0" || !strings.HasPrefix(body["error"].(string), "/mnt/x is not retired: it has 1 files") {
+		t.Errorf("a place with a file: %d %v", code, body)
+	}
+	if code, body := call("/mnt/y"); code != http.StatusConflict || !strings.HasSuffix(body["error"].(string), ": /mnt/y") {
+		t.Errorf("a place nobody knows: %d %v", code, body)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE context_call_archive_cold SET state = 'expired'`); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := call("/mnt/x"); code != http.StatusOK || body["success"] != true || body["place"] != "/mnt/x" || body["retired_at"] == nil {
+		t.Errorf("a place that is needed for nothing: %d %v", code, body)
+	}
+	if code, _ := call("/mnt/x"); code != http.StatusConflict {
+		t.Errorf("asked again: %d", code)
 	}
 }
