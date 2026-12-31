@@ -45,11 +45,14 @@ type PackExportHandler struct {
 	blocktypes *blocktype.Registry
 	// places holds one place for every export that may run at a time.
 	places *packExportPlaces
+	// window is how long one line of the answer may take to reach the
+	// client, packExportWriteWindow outside a test.
+	window time.Duration
 }
 
 // NewPackExportHandler creates the handler.
 func NewPackExportHandler(pool *pgxpool.Pool, cfg ConfigStore, blocktypes *blocktype.Registry) *PackExportHandler {
-	return &PackExportHandler{pool: pool, cfg: cfg, blocktypes: blocktypes, places: newPackExportPlaces(packExportSlots(pool))}
+	return &PackExportHandler{pool: pool, cfg: cfg, blocktypes: blocktypes, places: newPackExportPlaces(packExportSlots(pool)), window: packExportWriteWindow}
 }
 
 // packExportSlots is how many exports run at a time. An export holds one
@@ -69,7 +72,12 @@ func packExportSlots(pool *pgxpool.Pool) int {
 // the slow readers of one tenant would otherwise hold every place, and the
 // exports of every other tenant would be answered 429. One tenant holds at
 // most half of them, rounded up; an instance with a single place has nothing
-// to share out. The scopes no tenant owns count as one tenant.
+// to share out. The scopes no tenant owns count as one tenant. Half needs no
+// count of the tenants that export, and it leaves a place to someone else as
+// soon as there are two; the price is that the only tenant of an instance
+// gets its half and no more, and that two tenants can still take every place.
+// A place is counted for the tenant that owns the scope, not for the caller's:
+// another key gets no second share.
 type packExportPlaces struct {
 	mu           sync.Mutex
 	total, share int
@@ -249,8 +257,11 @@ func (h *PackExportHandler) HandleExport(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	rc := http.NewResponseController(w)
-	pace := &packExportPace{window: packExportWriteWindow, set: func(t time.Time) { _ = rc.SetWriteDeadline(t) }}
-	defer pace.keep(packExportWriteWindow / 4)()
+	pace := &packExportPace{window: h.window, set: func(t time.Time) { _ = rc.SetWriteDeadline(t) }}
+	// Any interval shorter than the window keeps the deadline ahead. A
+	// quarter leaves a wait for the store three quarters of the window at
+	// its worst, so a tick that comes late under load is still in time.
+	defer pace.keep(h.window / 4)()
 	var end packexport.End
 	emit := func(line packexport.Line) error {
 		return pace.write(func() error {

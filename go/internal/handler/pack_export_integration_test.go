@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -40,7 +41,9 @@ const (
 	packAdminKey  = "00000000-0000-7000-8000-000000000000"
 	packTenantKey = "00000000-0000-7000-8000-000000000001"
 	packScope     = "packexp-a"
-	packBeside    = "packexp-b"
+	// packDefaultTenant owns the scope "private" of a fresh store.
+	packDefaultTenant = "00000000-0000-0000-0000-0000000d3fa0"
+	packBeside        = "packexp-b"
 	// A key in the shape the credentials detector knows.
 	packSecret = "AKIAIOSFODNN7EXAMPLE and aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
 )
@@ -474,8 +477,7 @@ func blocks0Type(t *testing.T, f *packFixture) string {
 func TestPackExportRefusals_Integration(t *testing.T) {
 	f := newPackFixture(t)
 	f.put(t, "private", "owned", "public", nil, nil)
-	const defaultTenant = "00000000-0000-0000-0000-0000000d3fa0"
-	member := &auth.AuthResult{IsValid: true, ApiKeyID: packTenantKey, TenantID: defaultTenant,
+	member := &auth.AuthResult{IsValid: true, ApiKeyID: packTenantKey, TenantID: packDefaultTenant,
 		TenantRole: auth.RoleMember, HomeScope: "private", ReadScopes: []string{"private", packScope}}
 	admin := *member
 	admin.TenantRole = auth.RoleAdmin
@@ -615,15 +617,29 @@ func TestPackExportBoundAndBooking_Integration(t *testing.T) {
 	}
 }
 
-// flushRecorder records what had been written at each flush.
+// flushRecorder records what had been written at each flush, and when the
+// write deadline was set.
 type flushRecorder struct {
 	*httptest.ResponseRecorder
 	atFlush []string
+	mu      sync.Mutex
+	setAt   []time.Time
 }
 
 func (r *flushRecorder) Flush() { r.atFlush = append(r.atFlush, r.Body.String()) }
 
-func (r *flushRecorder) SetWriteDeadline(time.Time) error { return nil }
+func (r *flushRecorder) SetWriteDeadline(time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.setAt = append(r.setAt, time.Now())
+	return nil
+}
+
+func (r *flushRecorder) sets() []time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.setAt)
+}
 
 // The head line reaches the client before the blocks are read: the first
 // flush carries the head and nothing else.
@@ -644,6 +660,172 @@ func TestPackExportFlushesItsHead_Integration(t *testing.T) {
 	}
 	if last := rec.atFlush[len(rec.atFlush)-1]; last != rec.Body.String() || !strings.Contains(last, `"kind":"end"`) {
 		t.Errorf("the last flush did not carry the whole answer")
+	}
+}
+
+// The write deadline of an export through the route: every line is written
+// under a deadline of its own and leaves a new one behind, the deadline moves
+// on while the store is waited for, and nothing moves it once the export has
+// answered.
+func TestPackExportMovesItsDeadline_Integration(t *testing.T) {
+	f := newPackFixture(t)
+	const window = 400 * time.Millisecond
+	h := NewPackExportHandler(f.pool, staticConfigStore{cfg: &config.Config{Pack: config.PackConfig{ExportCeiling: backends.SensPublic}}}, blocktype.NewRegistry())
+	h.window = window
+	export := func() *flushRecorder {
+		raw, _ := json.Marshal(map[string]any{"name": "runbooks", "scope": packScope})
+		req := httptest.NewRequest(http.MethodPost, "/api/pack/export", bytes.NewReader(raw))
+		req = req.WithContext(context.WithValue(req.Context(), authResultKey, packAdmin()))
+		rec := &flushRecorder{ResponseRecorder: httptest.NewRecorder()}
+		h.HandleExport(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"kind":"end"`) {
+			t.Fatalf("export: %d %s", rec.Code, rec.Body.String())
+		}
+		return rec
+	}
+
+	// An export the store answers at once: a deadline before and after each
+	// line and each flush, whatever the keeper adds.
+	rec := export()
+	if lines, sets := strings.Count(rec.Body.String(), "\n"), len(rec.sets()); sets < 2*lines {
+		t.Errorf("%d lines under %d deadlines, want one before and one after each", lines, sets)
+	}
+
+	// An export that waits for the store four windows long: the table of the
+	// dream links, which its last statement reads, is held by another
+	// transaction.
+	tx, err := f.pool.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(context.Background(), `LOCK TABLE context_dream_links IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	const held = 4 * window
+	from := time.Now()
+	released := make(chan time.Time, 1)
+	go func() {
+		time.Sleep(held)
+		at := time.Now()
+		_ = tx.Rollback(context.Background())
+		released <- at
+	}()
+	rec = export()
+	until := <-released
+	if waited := time.Since(from); waited < held {
+		t.Fatalf("the export answered after %v, before the table was free", waited)
+	}
+	// While it waited the deadline was never left alone for a window.
+	last, moved := from, 0
+	for _, at := range rec.sets() {
+		if at.After(until) {
+			break
+		}
+		if gap := at.Sub(last); gap >= window {
+			t.Errorf("the deadline stood for %v during the wait, a window is %v", gap, window)
+		}
+		last = at
+		moved++
+	}
+	if gap := until.Sub(last); gap >= window || moved < 4 {
+		t.Errorf("moved %d times in a wait of four windows, the last %v before its end", moved, gap)
+	}
+	// Answered, the export moves nothing more.
+	n := len(rec.sets())
+	time.Sleep(window)
+	if after := len(rec.sets()); after != n {
+		t.Errorf("the deadline was moved %d times after the export had answered", after-n)
+	}
+}
+
+// What a tenant owns is counted and named for that tenant, whoever exports
+// it: a server admin's export of a tenant's scope takes a place of the
+// tenant's share, and the pack is the tenant's, not the one a scope without a
+// tenant gives under the same name.
+func TestPackExportOfATenantsScope_Integration(t *testing.T) {
+	f := newPackFixture(t)
+	h := NewPackExportHandler(f.pool, staticConfigStore{cfg: &config.Config{Pack: config.PackConfig{ExportCeiling: backends.SensPublic}}}, blocktype.NewRegistry())
+	h.places = newPackExportPlaces(4)
+	// A server admin: no tenant of its own, and it reads a scope of the
+	// default tenant.
+	ar := packAdmin()
+	ar.ReadScopes = append(ar.ReadScopes, "private")
+	call := func(scope string) (int, packexport.Head, string) {
+		raw, _ := json.Marshal(map[string]any{"name": "runbooks", "scope": scope, "dry_run": true})
+		req := httptest.NewRequest(http.MethodPost, "/api/pack/export", bytes.NewReader(raw))
+		req = req.WithContext(context.WithValue(req.Context(), authResultKey, ar))
+		rec := httptest.NewRecorder()
+		h.HandleExport(rec, req)
+		var first packexport.Line
+		if rec.Code == http.StatusOK {
+			line, _, _ := strings.Cut(rec.Body.String(), "\n")
+			if err := json.Unmarshal([]byte(line), &first); err != nil || first.Head == nil {
+				t.Fatalf("first line %q: %v", line, err)
+			}
+			return rec.Code, *first.Head, rec.Body.String()
+		}
+		return rec.Code, packexport.Head{}, rec.Body.String()
+	}
+	_, unowned, _ := call(packScope)
+	code, owned, body := call("private")
+	if code != http.StatusOK {
+		t.Fatalf("a server admin exports a tenant's scope: %d %s", code, body)
+	}
+	if owned.PackID == unowned.PackID || owned.Source != unowned.Source {
+		t.Errorf("one name from a tenant's scope and from a scope without one: pack ids %s and %s, sources %s and %s; want two packs of one instance",
+			owned.PackID, unowned.PackID, owned.Source, unowned.Source)
+	}
+
+	// The tenant's share taken: its scope is refused to the server admin as
+	// well, and a scope no tenant owns is not.
+	var held []func()
+	for range h.places.share {
+		release, _ := h.places.take(packDefaultTenant)
+		held = append(held, release)
+	}
+	if code, _, body := call("private"); code != http.StatusTooManyRequests || !strings.Contains(body, "exports of this tenant") {
+		t.Errorf("the tenant's scope with the tenant's share taken: %d %s", code, body)
+	}
+	if code, _, body := call(packScope); code != http.StatusOK {
+		t.Errorf("a scope without a tenant beside a tenant's full share: %d %s", code, body)
+	}
+	for _, release := range held {
+		release()
+	}
+	if h.places.taken != 0 {
+		t.Errorf("%d places still taken", h.places.taken)
+	}
+}
+
+// A lookup the plan of an export depends on that fails is a failure of the
+// server: no export runs on a tenant or a floor that was not read.
+func TestPackExportPlanFailsWithItsLookups_Integration(t *testing.T) {
+	f := newPackFixture(t)
+	cfg := &config.Config{Pack: config.PackConfig{ExportCeiling: backends.SensPublic}}
+	h := NewPackExportHandler(f.pool, staticConfigStore{cfg: cfg}, blocktype.NewRegistry())
+
+	// The owner of the scope, asked under a context that has ended.
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	if tenant, refusal := h.exportTenant(ended, packAdmin(), packScope); refusal == nil || refusal.err == nil {
+		t.Errorf("the owner of the scope could not be read: tenant %q, refusal %+v; want the failure", tenant, refusal)
+	}
+
+	// The floors: their rows cannot be read.
+	req := packExportRequest{Name: "runbooks", Scope: packScope}
+	if _, refusal := h.plan(context.Background(), packAdmin(), cfg, req); refusal != nil {
+		t.Fatalf("the plan with every table in place: %+v", refusal)
+	}
+	f.exec(t, `ALTER TABLE context_settings RENAME TO context_settings_away`)
+	t.Cleanup(func() {
+		_, _ = f.pool.Exec(context.Background(), `ALTER TABLE context_settings_away RENAME TO context_settings`)
+	})
+	if _, refusal := h.plan(context.Background(), packAdmin(), cfg, req); refusal == nil || refusal.err == nil {
+		t.Errorf("the floors could not be read: refusal %+v; want the failure", refusal)
+	}
+	if code, answer := f.export(t, packAdmin(), cfg, map[string]any{"name": "runbooks", "scope": packScope}); code != http.StatusInternalServerError || bytes.Contains(answer, []byte(`"kind"`)) {
+		t.Errorf("an export whose floors could not be read: %d %s", code, answer)
 	}
 }
 
