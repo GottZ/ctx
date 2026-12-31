@@ -198,7 +198,8 @@ func TestAdoptOneDay(t *testing.T) {
 			lost: func(t *testing.T, f *packFixture, _ *Result) {
 				f.forget(t)
 				f.exec(t, noRows)
-				f.exec(t, `INSERT INTO context_call_archive_erasures (deletion_id, reason, covers, scopes, as_of, created_at) VALUES (uuidv7(), 'clear', 'scopes', '{pk-a}', '2026-12-31Z', '2026-12-01Z')`)
+				// Its as_of is after the rows were written, so by its words it takes them.
+				f.exec(t, `INSERT INTO context_call_archive_erasures (deletion_id, reason, covers, scopes, as_of, created_at) VALUES (uuidv7(), 'clear', 'scopes', '{pk-a}', now(), $1)`, packDay)
 			},
 			q: word, want: "whether they were deleted cannot be told", after: []string{},
 		},
