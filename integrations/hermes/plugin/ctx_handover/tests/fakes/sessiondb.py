@@ -567,7 +567,11 @@ class SessionBuilder:
         ``_clone_message_rows`` instead; it needs the gateway's local-route policy rows and is not modelled.
         """
         from agent.message_metadata import message_identity
-        from agent.turn_context import extract_api_content_sidecar
+
+        try:
+            from session_rules.api_content import extract_api_content_sidecar
+        except ImportError:  # a Hermes that keeps it beside the turn loop; one that has it nowhere fails here
+            from agent.turn_context import extract_api_content_sidecar
 
         db = self.db
         parent = db.get_session(sid)
