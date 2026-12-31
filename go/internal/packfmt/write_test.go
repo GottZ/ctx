@@ -196,13 +196,17 @@ func TestWriter(t *testing.T) {
 	if len(entries) != 1 {
 		t.Errorf("beside the pack: %v", entries)
 	}
+	// No mode is wider than 0644 and 0755; how much narrower is the umask's
+	// (TestWriterKeepsTheUmask).
 	for _, name := range []string{"pack.json", "links.jsonl", "blocks/" + writeIDA + ".md"} {
-		if info, err := os.Stat(filepath.Join(out, name)); err != nil || info.Mode().Perm() != 0o644 {
+		if info, err := os.Stat(filepath.Join(out, name)); err != nil || info.Mode().Perm()&^0o644 != 0 {
 			t.Errorf("%s: %v %v", name, info, err)
 		}
 	}
-	if info, err := os.Stat(out); err != nil || info.Mode().Perm() != 0o755 {
-		t.Errorf("the pack directory: %v %v", info, err)
+	for _, name := range []string{"", "blocks"} {
+		if info, err := os.Stat(filepath.Join(out, name)); err != nil || info.Mode().Perm()&^0o755 != 0 {
+			t.Errorf("the directory %q: %v %v", name, info, err)
+		}
 	}
 
 	if _, err := NewWriter(out); err == nil {

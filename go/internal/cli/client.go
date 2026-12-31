@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -177,25 +178,49 @@ func (c *Client) Do(method, path string, body any) ([]byte, int, error) {
 
 // Stream sends a POST with a JSON body to BaseURL/path and hands back the
 // answer's body unread, for an answer that is read line by line and has no
-// size the read cap could name. The call has no budget of its own: an answer
-// of any length ends when its server ends it. The caller closes the body. A
-// status other than 200 is an error that carries the server's text.
-func (c *Client) Stream(path string, body any) (io.ReadCloser, error) {
+// size the read cap could name. The body has no budget: an answer of any
+// length ends when its server ends it, or when ctx does. The wait for the
+// answer's status has one, the budget of c's other calls, so a server that
+// accepts the connection and never answers does not hold the command. The
+// caller closes the body. A status other than 200 is an error that carries
+// the server's text.
+func (c *Client) Stream(ctx context.Context, path string, body any) (io.ReadCloser, error) {
 	data, err := json.Marshal(body)
 	if err != nil {
 		return nil, fmt.Errorf("marshal body: %w", err)
 	}
 	url := strings.TrimSuffix(c.BaseURL, "/") + path
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(data))
+	ctx, cancel := context.WithCancelCause(ctx)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(data))
 	if err != nil {
+		cancel(nil)
 		return nil, fmt.Errorf("create request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// The budget ends the wait for the status and nothing after it: the
+	// timer is stopped once the status is there.
+	var wait *time.Timer
+	if budget := c.HTTPClient.Timeout; budget > 0 {
+		wait = time.AfterFunc(budget, func() {
+			cancel(fmt.Errorf("no answer within %s", budget))
+		})
+	}
 	resp, err := c.withTimeout(0).send(req)
+	if wait != nil && !wait.Stop() && err == nil {
+		// The budget ran out as the status arrived: the body is cut.
+		_ = resp.Body.Close()
+		err = context.Cause(ctx)
+	}
 	if err != nil {
+		if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+			err = cause
+		}
+		cancel(nil)
 		return nil, fmt.Errorf("request to %s: %w", url, err)
 	}
+	stream := &streamBody{ReadCloser: resp.Body, cancel: cancel}
 	if resp.StatusCode != http.StatusOK {
+		resp.Body = stream
 		defer func() { _ = resp.Body.Close() }()
 		text, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
 		var envelope struct {
@@ -206,7 +231,20 @@ func (c *Client) Stream(path string, body any) (io.ReadCloser, error) {
 		}
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(text)))
 	}
-	return resp.Body, nil
+	return stream, nil
+}
+
+// streamBody is the body of a Stream answer, which gives up its request's
+// context when it is closed.
+type streamBody struct {
+	io.ReadCloser
+	cancel context.CancelCauseFunc
+}
+
+func (b *streamBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.cancel(nil)
+	return err
 }
 
 // Get sends a GET request to the given path URL.

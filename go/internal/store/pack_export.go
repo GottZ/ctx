@@ -34,6 +34,10 @@ type PackExportQuery struct {
 	// export admits them; the caller passes none for a kind it admits. With
 	// DerivedTypes set, a block with a provenance stays out as well.
 	DerivedTypes, IssueTypes []string
+	// TrustJudgedApart are the types whose untrusted mark does not keep a
+	// block out, because another rule of the export judges them (the derived
+	// types, which have a flag of their own).
+	TrustJudgedApart []string
 	// OutwardScopes are the scopes in which the other end of a link, or a
 	// parent, may lie outside the pack: the caller's read scopes for an export
 	// with outward links, none otherwise. Such an end is a live block at or
@@ -91,11 +95,25 @@ func packSelected(a string) string {
 
 // packLeftOut names why a selected row stays out of the pack, NULL for a row
 // that goes in: $2 the admitted levels, $7 untrusted types, $8 derived types,
-// $9 issue types. The names are the codes of internal/packexport.
+// $9 issue types, $12 the types the untrusted mark of a type row is not asked
+// for. The names are the codes of internal/packexport.
+//
+// A type is untrusted by the caller's registry ($7) or by a type row of the
+// block's own scope, of a scope of the tenant that owns it, or of _global:
+// the rule of trg_block_retype (migration 174). The rows are asked as well
+// because the caller's registry is the one of its home scope, and a server
+// admin exports the scope of another tenant.
 func packLeftOut(a string) string {
 	return strings.ReplaceAll(`(CASE
 		WHEN NOT ({a}.sensitivity = ANY($2::text[])) THEN 'above_ceiling'
-		WHEN COALESCE({a}.untrusted_origin, '') <> '' OR {a}.type_name = ANY($7::text[]) THEN 'untrusted_origin'
+		WHEN COALESCE({a}.untrusted_origin, '') <> '' OR {a}.type_name = ANY($7::text[]) OR (
+			NOT ({a}.type_name = ANY($12::text[])) AND EXISTS (
+				SELECT 1 FROM context_block_types bt
+				 WHERE bt.name = {a}.type_name AND bt.config->'retrieval'->'untrusted' = 'true'::jsonb
+				   AND (bt.scope IN ('_global', {a}.scope)
+				        OR bt.scope IN (SELECT o.scope FROM context_tenant_scopes b
+				                          JOIN context_tenant_scopes o ON o.tenant_id = b.tenant_id
+				                         WHERE b.scope = {a}.scope)))) THEN 'untrusted_origin'
 		WHEN {a}.type_name = ANY($8::text[]) OR (cardinality($8::text[]) > 0 AND COALESCE({a}.metadata, '{}'::jsonb) ? 'provenance') THEN 'derived_block'
 		WHEN {a}.type_name = ANY($9::text[]) THEN 'issue_domain'
 	END)`, "{a}", a)
@@ -157,7 +175,7 @@ func (q PackExportQuery) args() []any {
 		return v
 	}
 	return []any{q.Scope, packLevels, list(q.Tags), list(q.TagsAll), q.Category, list(q.Types),
-		orNone(q.UntrustedTypes), orNone(q.DerivedTypes), orNone(q.IssueTypes), outward, levels}
+		orNone(q.UntrustedTypes), orNone(q.DerivedTypes), orNone(q.IssueTypes), outward, levels, orNone(q.TrustJudgedApart)}
 }
 
 // LeftOut counts by code the selected blocks that stay out of the pack.

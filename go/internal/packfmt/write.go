@@ -133,7 +133,7 @@ func (w *Writer) ensure() error {
 	if w.created {
 		return nil
 	}
-	if err := w.root.Mkdir(w.tmp, 0o700); err != nil {
+	if err := w.root.Mkdir(w.tmp, 0o755); err != nil {
 		return err
 	}
 	w.created = true
@@ -142,11 +142,9 @@ func (w *Writer) ensure() error {
 
 func (w *Writer) writeFile(name string, data []byte) error {
 	path := w.tmp + "/" + name
-	if err := w.root.WriteFile(path, data, 0o644); err != nil {
-		return err
-	}
-	// The mode is the format's, whatever the umask says.
-	return w.root.Chmod(path, 0o644)
+	// The modes of a pack are the ones the user's umask leaves of 0755 and
+	// 0644: a user who keeps their files to themselves keeps a pack so.
+	return w.root.WriteFile(path, data, 0o644)
 }
 
 // AddBlock writes one block file. The order of the calls is the order of the
@@ -204,11 +202,7 @@ func (w *Writer) Finish(man Manifest) (Report, error) {
 	}
 	man.Format, man.Blocks, man.LinksSHA256 = FormatV1, w.entries, ""
 	if w.links != nil {
-		err := w.links.Close()
-		if chmodErr := w.root.Chmod(w.tmp+"/"+linksFile, 0o644); err == nil {
-			err = chmodErr
-		}
-		if err != nil {
+		if err := w.links.Close(); err != nil {
 			return Report{}, err
 		}
 		w.links, man.LinksSHA256 = nil, hex.EncodeToString(w.linksHash.Sum(nil))
@@ -238,9 +232,6 @@ func (w *Writer) Finish(man Manifest) (Report, error) {
 	}
 	if !rep.OK() {
 		return rep, fmt.Errorf("the written pack has %d findings, the first: %s", len(rep.Findings), rep.Findings[0])
-	}
-	if err := w.root.Chmod(w.tmp, 0o755); err != nil {
-		return rep, err
 	}
 	if err := w.root.Rename(w.tmp, w.base); err != nil {
 		return rep, err

@@ -76,6 +76,7 @@ func newPackFixture(t *testing.T) *packFixture {
 	f.put(t, packScope, "issue", "public", nil, nil)
 	f.put(t, packScope, "agent", "public", nil, nil)
 	f.put(t, packScope, "evidence", "public", nil, nil)
+	f.put(t, packScope, "foreign", "public", nil, nil)
 	f.put(t, packScope, "sourced", "public", nil, nil)
 	f.put(t, packScope, "late", "public", nil, nil)
 	f.put(t, packScope, "gone", "public", nil, nil)
@@ -93,6 +94,10 @@ func newPackFixture(t *testing.T) *packFixture {
 	kind := blocks0Type(t, f)
 	f.exec(t, `UPDATE context_blocks SET type_name = 'tool-evidence' WHERE id = ANY($1::uuid[])`, []string{f.ids["agent"], f.ids["evidence"]})
 	f.exec(t, `UPDATE context_blocks SET type_name = $2 WHERE id = $1`, f.ids["agent"], kind)
+	// foreign is of a type that only a row of the scope marks untrusted: the
+	// registry of a caller homed elsewhere does not know it.
+	f.exec(t, `INSERT INTO context_block_types (name, scope, config) VALUES ('pack-foreign', $1, '{"retrieval": {"untrusted": true}}')`, packScope)
+	f.exec(t, `UPDATE context_blocks SET type_name = 'pack-foreign' WHERE id = $1`, f.ids["foreign"])
 	f.exec(t, `UPDATE context_blocks SET metadata = '{"provenance": {"sources": []}}' WHERE id = $1`, f.ids["sourced"])
 	f.exec(t, `UPDATE context_blocks SET created_at = '10000-01-01T00:00:00Z' WHERE id = $1`, f.ids["late"])
 	f.exec(t, `UPDATE context_blocks SET parent_id = $2 WHERE id = $1`, f.ids["second"], f.ids["first"])
@@ -238,7 +243,7 @@ func TestPackExportDefault_Integration(t *testing.T) {
 	}
 	wantLeft := map[string]int{
 		packexport.CodeAboveCeiling: 2, packexport.CodeDerived: 2, packexport.CodeIssueDomain: 1,
-		packexport.CodeUntrustedOrigin: 2, packexport.CodeDetectorHit: 1, packexport.CodeUnrepresentable: 2,
+		packexport.CodeUntrustedOrigin: 3, packexport.CodeDetectorHit: 1, packexport.CodeUnrepresentable: 2,
 	}
 	for code, n := range wantLeft {
 		if res.End.LeftOut[code] != n {
@@ -367,8 +372,8 @@ func TestPackExportSelection_Integration(t *testing.T) {
 		}
 		_, answer := f.export(t, packAdmin(), cfg, map[string]any{"name": "runbooks", "scope": packScope})
 		res, err := packexport.Receive(bytes.NewReader(answer), packexport.Pack{Out: filepath.Join(t.TempDir(), "p"), Name: "runbooks", Version: 1, Title: "t", License: "l"})
-		if !errors.Is(err, packexport.ErrNoBlocks) || res.End.LeftOut[packexport.CodeAboveCeiling] != 11 {
-			t.Errorf("err %v, left out %v, want no block and all eleven above the ceiling", err, res.End.LeftOut)
+		if !errors.Is(err, packexport.ErrNoBlocks) || res.End.LeftOut[packexport.CodeAboveCeiling] != 12 {
+			t.Errorf("err %v, left out %v, want no block and all twelve above the ceiling", err, res.End.LeftOut)
 		}
 	})
 	t.Run("derived_and_issue_blocks_by_flag", func(t *testing.T) {

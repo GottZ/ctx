@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"slices"
@@ -140,6 +141,7 @@ func (h *PackExportHandler) HandleExport(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
+	q.TrustJudgedApart = []string{derived.TypeInsight, derived.TypeCatalog}
 	if !req.IncludeDerived {
 		q.DerivedTypes = []string{derived.TypeInsight, derived.TypeCatalog}
 	}
@@ -291,10 +293,15 @@ func packExportBlock(row store.PackExportBlock, detect bool) (*packexport.Block,
 	refusal := func(code, detail string) (*packexport.Block, *packexport.Refusal) {
 		return nil, &packexport.Refusal{ID: row.ID, Title: row.Title, Code: code, Detail: detail}
 	}
+	// A refusal for a secret names the block by its id alone: the title is
+	// one of the texts the secret may stand in.
+	secret := func(detail string) (*packexport.Block, *packexport.Refusal) {
+		return nil, &packexport.Refusal{ID: row.ID, Code: packexport.CodeDetectorHit, Detail: detail}
+	}
 	if detect {
 		for _, text := range append([]string{row.Content, row.Title, row.Category}, row.Tags...) {
 			if m, hit := sensitivity.Scan(text); hit {
-				return refusal(packexport.CodeDetectorHit, m.Kind+": "+m.Reason)
+				return secret(m.Kind + ": " + m.Reason)
 			}
 		}
 	}
@@ -312,8 +319,8 @@ func packExportBlock(row store.PackExportBlock, detect bool) (*packexport.Block,
 	}
 	// The metadata that travels is text of the block as its content is.
 	if detect {
-		if m, hit := sensitivity.Scan(string(metadata)); hit {
-			return refusal(packexport.CodeDetectorHit, "metadata: "+m.Kind+": "+m.Reason)
+		if detail := packJSONSecret(metadata); detail != "" {
+			return secret("metadata: " + detail)
 		}
 	}
 	return &packexport.Block{
@@ -330,13 +337,69 @@ func packLinkSecret(link *packfmt.Link, detect bool) string {
 	if !detect {
 		return ""
 	}
-	texts := []string{string(link.Metadata)}
 	if link.Rationale != nil {
-		texts = append(texts, *link.Rationale)
+		if m, hit := sensitivity.Scan(*link.Rationale); hit {
+			return "rationale: " + m.Kind + ": " + m.Reason
+		}
 	}
-	for _, text := range texts {
+	if detail := packJSONSecret(link.Metadata); detail != "" {
+		return "metadata: " + detail
+	}
+	return ""
+}
+
+// packJSONSecret is what the credentials detector finds in a JSON value, ""
+// for nothing: in its text as it is written, where a key and its value stand
+// side by side, and in every key and every string of it as they read once
+// decoded, where no escape of JSON stands between the detector and the text.
+func packJSONSecret(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	if m, hit := sensitivity.Scan(string(raw)); hit {
+		return m.Kind + ": " + m.Reason
+	}
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return ""
+	}
+	return packValueSecret(value)
+}
+
+func packValueSecret(value any) string {
+	scan := func(text string) string {
 		if m, hit := sensitivity.Scan(text); hit {
 			return m.Kind + ": " + m.Reason
+		}
+		return ""
+	}
+	switch v := value.(type) {
+	case string:
+		return scan(v)
+	case []any:
+		for _, item := range v {
+			if detail := packValueSecret(item); detail != "" {
+				return detail
+			}
+		}
+	case map[string]any:
+		for _, key := range slices.Sorted(maps.Keys(v)) {
+			if detail := scan(key); detail != "" {
+				return detail
+			}
+			// A key and its string as one assignment, as a line of text
+			// would hold them.
+			if text, ok := v[key].(string); ok {
+				if detail := scan(key + "=" + text); detail != "" {
+					return detail
+				}
+				if detail := scan(key + ": " + text); detail != "" {
+					return detail
+				}
+			}
+			if detail := packValueSecret(v[key]); detail != "" {
+				return detail
+			}
 		}
 	}
 	return ""

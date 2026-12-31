@@ -45,8 +45,8 @@ func TestPackExportDetectorReadsEveryText(t *testing.T) {
 		if block != nil || refusal == nil || refusal.Code != packexport.CodeDetectorHit {
 			t.Errorf("secret in the %s: block %v, refusal %+v, want a detector refusal", name, block != nil, refusal)
 		}
-		if refusal != nil && strings.Contains(refusal.Detail, "AKIA") {
-			t.Errorf("secret in the %s: the refusal repeats the secret: %q", name, refusal.Detail)
+		if raw, _ := json.Marshal(refusal); strings.Contains(string(raw), "AKIA") {
+			t.Errorf("secret in the %s: the refusal repeats the secret: %s", name, raw)
 		}
 		if block, refusal := packExportBlock(row, false); block == nil || refusal != nil {
 			t.Errorf("secret in the %s under a ceiling of credentials: refusal %+v, want the block", name, refusal)
@@ -60,6 +60,27 @@ func TestPackExportDetectorReadsEveryText(t *testing.T) {
 		t.Errorf("a secret under a key that stays here: refusal %+v, want the block without that key", refusal)
 	} else if strings.Contains(string(block.Metadata), "AKIA") {
 		t.Errorf("the metadata that travels holds the key that stays: %s", block.Metadata)
+	}
+
+	// What JSON escapes in a string does not hide it: the detector reads the
+	// strings and keys as they read once decoded, and a key with its value.
+	for name, raw := range map[string]string{
+		"an escaped assignment": `{"note": "password=\"k9Xq2Lw7Zp4Rt8Vb3Nm6Yc1D\""}`,
+		"a key and its value":   `{"password": "k9Xq2Lw7Zp4Rt8Vb3Nm6Yc1D"}`,
+		"a nested string":       `{"a": [{"b": "` + packUnitSecret + `"}]}`,
+		"a key":                 `{"` + packUnitSecret + `": 1}`,
+	} {
+		if !json.Valid([]byte(raw)) {
+			t.Fatalf("%s: the case is no JSON: %s", name, raw)
+		}
+		if packJSONSecret([]byte(raw)) == "" {
+			t.Errorf("%s: no finding in %s", name, raw)
+		}
+	}
+	for _, raw := range []string{`{}`, ``, `{"source": "docs", "part": 3, "list": ["a", null, true]}`} {
+		if got := packJSONSecret([]byte(raw)); got != "" {
+			t.Errorf("metadata without a secret %s: %q", raw, got)
+		}
 	}
 
 	rationale := packUnitSecret

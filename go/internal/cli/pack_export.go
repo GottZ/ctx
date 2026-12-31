@@ -128,7 +128,7 @@ func packExportRun(cmd *cobra.Command, f packExportFlags, getClient func() (*Cli
 	if f.sensitivity != "" {
 		body["sensitivity"] = f.sensitivity
 	}
-	answer, err := client.Stream("/api/pack/export", body)
+	answer, err := client.Stream(cmd.Context(), "/api/pack/export", body)
 	if err != nil {
 		return exitErr(1, "pack export: %s", packLine(err.Error()))
 	}
