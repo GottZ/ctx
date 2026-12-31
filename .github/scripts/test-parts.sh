@@ -52,7 +52,9 @@ set -euo pipefail
 # compared with the list (complete).
 declare -A PARTS=(
   [handler]=3
-  [store]=4
+  # Five since 2026-12-31: with the record written anew, four parts are about
+  # 300 s each, and 1.5 times that is past half of the 15m.
+  [store]=5
   [guard]=2
   [events]=2
   [oai]=2

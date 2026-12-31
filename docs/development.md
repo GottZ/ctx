@@ -422,7 +422,10 @@ the nightly run on the production image up to 1.8 times (three nights of Decembe
 2026). In this order:
 
 1. A test that got much slower than its record has a cause, in the test or in what
-   it tests. Find that first.
+   it tests. Find that first. One cause is neither: a database that several tests
+   share (`testdb.SetupSeededTestDB`) is built once in every part that runs one of
+   them, and the first of them there has its seconds. After another cut that is
+   another test, with a small record or none.
 2. One part takes much longer than the others: the record is old. Write it anew
    from the last runs of root, and commit it:
 

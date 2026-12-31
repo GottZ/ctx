@@ -293,6 +293,7 @@ func TestFloorOnTheRequestPathsOf760(t *testing.T) {
 		})
 		t.Run("grantee_floor_"+where+"_unknown_level", func(t *testing.T) {
 			f := lbSetup(t)
+			f.lbPublicQuestions(t)
 			id := f.block(t, tfrOther, "tfo granted block quuxgrant zebrafinch")
 			if _, err := store.CreateBlockGrant(context.Background(), f.pool, id, f.tenant, ""); err != nil {
 				t.Fatal(err)
@@ -401,6 +402,7 @@ func TestFloorOnTheRequestPathsOf760(t *testing.T) {
 		// block has a vector) and the embed backfill (it has none).
 		t.Run("query_synthesis_granted_scope_"+mode, func(t *testing.T) {
 			f := lbSetup(t)
+			f.lbPublicQuestions(t)
 			reader := f.grantedReader(t, tfrFloored)
 			f.afEmbed(t, tfrTitle)
 			f.setFloor(t, f.key(t, "af-tfo-admin", tfrOther, nil, f.other, auth.RoleAdmin), map[string]string{tfrFloored: credentials}, tfrOther)
@@ -422,6 +424,7 @@ func TestFloorOnTheRequestPathsOf760(t *testing.T) {
 		// is not.
 		t.Run("query_backfill_unowned_home_"+mode, func(t *testing.T) {
 			f := lbSetup(t)
+			f.lbPublicQuestions(t)
 			reader := f.afUnownedReader(t)
 			lbInsertRow(t, f, settings.ScopeFloorKey, lbUnowned, afStored(tfrFloored, credentials))
 			var builds afBuilds
@@ -441,6 +444,7 @@ func TestFloorOnTheRequestPathsOf760(t *testing.T) {
 	// key's home is no tenant's, so no owner fold reads its row.
 	t.Run("grantee_floor_unowned_home_caller_request_build_fails", func(t *testing.T) {
 		f := lbSetup(t)
+		f.lbPublicQuestions(t)
 		id := f.block(t, tfrFirst, "tfr granted block quuxgrant zebrafinch")
 		if _, err := store.CreateBlockGrant(context.Background(), f.pool, id, f.other, ""); err != nil {
 			t.Fatal(err)
@@ -466,6 +470,7 @@ func TestFloorOnTheRequestPathsOf760(t *testing.T) {
 	// send.
 	t.Run("caller_controls_without_the_row", func(t *testing.T) {
 		f := lbSetup(t)
+		f.lbPublicQuestions(t)
 		granted := f.grantedReader(t, tfrFloored)
 		unowned := f.key(t, "af-unowned", lbUnowned, nil, f.other, auth.RoleMember)
 		f.block(t, lbUnowned, "af daily block of lbl:home")
@@ -530,6 +535,7 @@ func TestFloorOnTheRequestPathsOf760(t *testing.T) {
 		})
 		t.Run("grantee_floor_keeps_the_global_floor_"+c.name, func(t *testing.T) {
 			f := lbSetup(t)
+			f.lbPublicQuestions(t)
 			id := f.block(t, tfrOther, "tfo granted block quuxgrant zebrafinch")
 			if _, err := store.CreateBlockGrant(context.Background(), f.pool, id, f.tenant, ""); err != nil {
 				t.Fatal(err)

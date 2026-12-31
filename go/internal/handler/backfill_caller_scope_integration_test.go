@@ -267,12 +267,13 @@ func (f *bfsFixture) queryAs(t *testing.T, reqCtx context.Context, cfg *config.C
 	if f.queryPool != nil {
 		dbPool = f.queryPool
 	}
-	h := NewQueryHandler(dbPool, config.NewStore(cfg), bpool, nil, f.reg, snapshotTestAdmitter(t))
-
 	body := map[string]any{"query": bw2GoldenQuery, "synthesize": false}
 	if f.querySens != "" {
+		cfg = qlNamedPublic(t, cfg)
 		body["sensitivity"] = f.querySens
 	}
+	h := NewQueryHandler(dbPool, config.NewStore(cfg), bpool, nil, f.reg, snapshotTestAdmitter(t))
+
 	raw, _ := json.Marshal(body)
 	req := httptest.NewRequest(http.MethodPost, "/api/query", strings.NewReader(string(raw))).WithContext(reqCtx)
 	req.Header.Set("Content-Type", "application/json")
