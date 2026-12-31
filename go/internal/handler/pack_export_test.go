@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -126,5 +127,130 @@ func TestPackIdentities(t *testing.T) {
 	}
 	if _, _, err := packIdentities("no uuid", "t", "n"); err == nil {
 		t.Error("an instance id that is no UUID was taken")
+	}
+}
+
+// TestPackExportPlaces: the places of an instance are shared out, so that one
+// tenant's exports leave some to the others, and every place taken comes back
+// once, however often its release runs.
+func TestPackExportPlaces(t *testing.T) {
+	for total, share := range map[int]int{1: 1, 2: 1, 3: 2, 12: 6} {
+		if got := newPackExportPlaces(total).share; got != share {
+			t.Errorf("of %d places a tenant holds %d, want %d", total, got, share)
+		}
+	}
+	p := newPackExportPlaces(4)
+	var held []func()
+	for range 2 {
+		release, _ := p.take("a")
+		if release == nil {
+			t.Fatal("a tenant did not get its share")
+		}
+		held = append(held, release)
+	}
+	if release, ofTenant := p.take("a"); release != nil || !ofTenant {
+		t.Fatalf("a third export of a tenant with a share of two: taken %v, of the tenant %v", release != nil, ofTenant)
+	}
+	// The scopes no tenant owns are a tenant of their own.
+	for _, tenant := range []string{"b", ""} {
+		release, _ := p.take(tenant)
+		if release == nil {
+			t.Fatalf("tenant %q got no place beside another tenant's share", tenant)
+		}
+		held = append(held, release)
+	}
+	if release, ofTenant := p.take("c"); release != nil || ofTenant {
+		t.Fatalf("with every place taken: taken %v, of the tenant %v", release != nil, ofTenant)
+	}
+	for _, release := range held {
+		release()
+		release()
+	}
+	if p.taken != 0 || len(p.by) != 0 {
+		t.Fatalf("after every release: %d taken, by tenant %v", p.taken, p.by)
+	}
+	if release, _ := p.take("a"); release == nil {
+		t.Error("no place after every release")
+	}
+}
+
+// TestPackExportPace: the deadline of the answer moves on while the export
+// waits for the store, and stands still while a write waits for its client.
+func TestPackExportPace(t *testing.T) {
+	sets := make(chan time.Time, 1024)
+	p := &packExportPace{window: time.Hour, set: func(at time.Time) { sets <- at }}
+	stop := p.keep(time.Millisecond)
+	next := func(what string) time.Time {
+		t.Helper()
+		select {
+		case at := <-sets:
+			return at
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: the deadline was not moved", what)
+			return time.Time{}
+		}
+	}
+	// No write runs: the deadline moves on, each time a window ahead.
+	first := next("waiting for the store")
+	if ahead := time.Until(first); ahead < 59*time.Minute || ahead > time.Hour {
+		t.Errorf("moved %v ahead, want the window of an hour", ahead)
+	}
+	if !next("waiting for the store").After(first) {
+		t.Error("the deadline did not move forward")
+	}
+
+	// A write that waits: one deadline at its start, and none while it waits.
+	entered, leave := make(chan struct{}), make(chan struct{})
+	wrote := make(chan error, 1)
+	go func() {
+		wrote <- p.write(func() error {
+			close(entered)
+			<-leave
+			return nil
+		})
+	}()
+	<-entered
+	for len(sets) > 0 {
+		<-sets
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := len(sets); n != 0 {
+		t.Errorf("the deadline was moved %d times while a write waited for its client", n)
+	}
+	close(leave)
+	if err := <-wrote; err != nil {
+		t.Fatal(err)
+	}
+	next("after the write")
+
+	// Stopped, it moves nothing more.
+	stop()
+	for len(sets) > 0 {
+		<-sets
+	}
+	time.Sleep(20 * time.Millisecond)
+	if n := len(sets); n != 0 {
+		t.Errorf("the deadline was moved %d times after the stop", n)
+	}
+}
+
+// TestPackExportPaceAfterAWrite: a write that got through leaves a whole
+// window behind it, so the wait for the store that follows does not run into
+// the deadline the write started with; a write that failed leaves the answer
+// its deadline.
+func TestPackExportPaceAfterAWrite(t *testing.T) {
+	var sets []time.Time
+	p := &packExportPace{window: time.Hour, set: func(at time.Time) { sets = append(sets, at) }}
+	during := 0
+	if err := p.write(func() error { during = len(sets); time.Sleep(time.Millisecond); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if during != 1 || len(sets) != 2 || !sets[1].After(sets[0]) {
+		t.Fatalf("%d deadlines before the write, %d after it (%v): want one before and a later one after", during, len(sets), sets)
+	}
+	sets = nil
+	failed := errors.New("the client is gone")
+	if err := p.write(func() error { return failed }); !errors.Is(err, failed) || len(sets) != 1 {
+		t.Fatalf("a failed write: err %v, %d deadlines, want its error and the one deadline it started with", err, len(sets))
 	}
 }

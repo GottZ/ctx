@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -274,6 +275,38 @@ func TestPackExportCommandInterrupted(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the command did not end with its context")
+	}
+	if entries, _ := os.ReadDir(parent); len(entries) != 0 {
+		t.Errorf("left behind: %v", entries)
+	}
+}
+
+// cancelOnWrite ends a context at the first write: the refusal of an answer
+// is written to it while the answer is read.
+type cancelOnWrite struct{ cancel context.CancelFunc }
+
+func (c cancelOnWrite) Write(p []byte) (int, error) {
+	c.cancel()
+	return len(p), nil
+}
+
+// TestPackExportReceiveEndsWithItsContext: a context that ends while the
+// answer is read, which the reader of a whole answer does not notice, still
+// leaves no pack: the receiver is given the context's error to ask.
+func TestPackExportReceiveEndsWithItsContext(t *testing.T) {
+	var answer bytes.Buffer
+	for _, line := range packExportLines(true) {
+		if err := packexport.Encode(&answer, line); err != nil {
+			t.Fatal(err)
+		}
+	}
+	parent := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := packExportFlags{name: "demo", out: filepath.Join(parent, "pack"), version: 1, title: "demo", license: "MIT"}
+	res, err := packExportReceive(ctx, &answer, f, io.Discard, cancelOnWrite{cancel})
+	if !errors.Is(err, context.Canceled) || res.Written {
+		t.Fatalf("err %v, written %v: want the context's end and no pack", err, res.Written)
 	}
 	if entries, _ := os.ReadDir(parent); len(entries) != 0 {
 		t.Errorf("left behind: %v", entries)

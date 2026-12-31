@@ -162,17 +162,32 @@ func TestReceiveRefusesAnExistingTarget(t *testing.T) {
 }
 
 // TestReceiveStoppedBeforeItsPlace: a receiver told to stop after the answer
-// ended, while the pack is verified, leaves neither the pack nor its tree.
+// ended, while the pack is verified, leaves neither the pack nor its tree. The
+// verifier asks before each file, so a stop does not wait for it to finish.
 func TestReceiveStoppedBeforeItsPlace(t *testing.T) {
-	parent := t.TempDir()
 	stop := errors.New("interrupted")
-	asked := 0
-	_, err := Receive(whole(t), Pack{Out: filepath.Join(parent, "pack"), Name: "runbooks", Version: 1, Title: "t", License: "l",
-		Alive: func() error { asked++; return stop }})
-	if !errors.Is(err, stop) || asked != 1 {
-		t.Fatalf("err %v after %d questions, want the stop after one", err, asked)
-	}
-	if entries, _ := os.ReadDir(parent); len(entries) != 0 {
-		t.Errorf("left behind: %v", entries)
+	for name, from := range map[string]int{"at once": 1, "at the second file": 2} {
+		t.Run(name, func(t *testing.T) {
+			parent := t.TempDir()
+			asked := 0
+			_, err := Receive(whole(t), Pack{Out: filepath.Join(parent, "pack"), Name: "runbooks", Version: 1, Title: "t", License: "l",
+				Alive: func() error {
+					if asked++; asked < from {
+						return nil
+					}
+					return stop
+				}})
+			if !errors.Is(err, stop) {
+				t.Fatalf("err %v after %d questions, want the stop", err, asked)
+			}
+			// Asked at the file where it stops and once after the verifier,
+			// and at no file between.
+			if asked != from+1 {
+				t.Errorf("asked %d times for a stop at question %d: the verifier went on", asked, from)
+			}
+			if entries, _ := os.ReadDir(parent); len(entries) != 0 {
+				t.Errorf("left behind: %v", entries)
+			}
+		})
 	}
 }
