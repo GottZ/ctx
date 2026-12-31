@@ -1782,6 +1782,7 @@ OVERLAID_REQUIRED = {
     "agent.disabled_toolsets": "agent:\n  disabled_toolsets: [memory]\n",
     "plugins.auto_apply": "plugins:\n  auto_apply: true\n",
     "session_search.allow_cross_profile": "session_search:\n  allow_cross_profile: true\n",
+    "auth.inherit_default_logins": "auth:\n  inherit_default_logins: true\n",
 }
 
 
@@ -1801,6 +1802,12 @@ def test_a_managed_overlay_over_a_required_value_is_reported(hermes, tmp_path, m
     section, key = path.split(".")
     assert _routed_config(w)[section][key] == safe_load(OVERLAID_REQUIRED[path])[section][key]     # what a turn gets
     result = _check(w)
+    if path == "auth.inherit_default_logins":              # nothing is asked there on a Hermes that does not have it
+        from hermes_cli.config import DEFAULT_CONFIG
+
+        if "inherit_default_logins" not in DEFAULT_CONFIG["auth"]:
+            assert result.ok, result.problems
+            return
     assert path in {f.path for f in result.findings if f.kind == "required"}, result.problems
 
 

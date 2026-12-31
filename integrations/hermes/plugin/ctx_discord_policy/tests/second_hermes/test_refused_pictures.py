@@ -221,6 +221,32 @@ def test_one_that_is_full_is_started_anew(turns):
     assert counted == ended == len(ends), f"{counted} of {ended} were counted, and they ended like this:\n" + "\n".join(ends)
 
 
+@pytest.mark.parametrize("next_one, second_log, before", [
+    ("has not begun a log yet", (19, "of the second"), (9, "of the first")), ("has", (21, "of the third"), (19, "of the second"))])
+def test_what_one_printed_last_is_read_from_its_own_log(source, tmp_path, next_one, second_log, before):
+    """What the test above says where it fails: two are gone, the first after 10 seconds and the second after 20."""
+    script = """
+import datetime, importlib.util, json, os, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("refusing", sys.argv[2])
+spec.loader.exec_module(refusing := importlib.util.module_from_spec(spec))
+broker, logs, began = refusing.whole.ROOT / "plugin-data/ctx_discord_policy/broker", refusing.whole.RUN.parent, 1_800_000_000
+broker.mkdir(parents=True)
+logs.mkdir(parents=True)
+(broker / "broker.log").write_text("".join(
+    f"{datetime.datetime.fromtimestamp(began + after):%Y-%m-%d %H:%M:%S},000 INFO members: process {after} is gone: why\\n" for after in (10, 20)))
+for name, (after, text) in zip(("second.log", "second.log.1"), json.loads(sys.argv[3])):
+    (logs / name).write_text(text)
+    os.utime(logs / name, (began + after,) * 2)
+print(json.dumps([end.split("\\n")[1] for end in refusing.ends()]))
+"""
+    done = subprocess.run([sys.executable, "-c", script, str(tmp_path), str(HERE / "refusing.py"), json.dumps([second_log, before])],
+                          capture_output=True, text=True, timeout=120, env={**os.environ, "HERMES_SRC": str(source)})
+    assert done.returncode == 0, done.stderr[-3000:]
+    first, second = json.loads(done.stdout.splitlines()[-1])
+    assert second == "of the second" and first == ("(no log of it)" if next_one == "has" else "of the first")
+
+
 def test_hermes_own_function_around_the_plugins_holds_no_request(source, tmp_path):
     """What of Hermes ``dsp.second.memory`` takes apart, by Hermes' own code: with the collector off, the request is gone."""
     script = """

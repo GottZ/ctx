@@ -48,7 +48,7 @@ turns Hermes' built-in memory off there (`MEMORY.md` and `USER.md` stay out of m
 Hermes' notices about the provider account in members' chats (`display.credits_notices`) and disables every skill of
 the profile (`skills.disabled`, and again for Discord: a member who types `/<skill>` or a skill bundle's `/<name>`
 would load it). Where Hermes has the setting it also keeps Hermes' session search to the profile's own sessions
-(`session_search.allow_cross_profile: false`). It routes members only to a profile that passes the member-profile check below, and asks
+(`session_search.allow_cross_profile: false`), and it sets `auth.inherit_default_logins: false`. It routes members only to a profile that passes the member-profile check below, and asks
 Hermes' own toolset resolver what a turn there would get.
 
 Members' text and images go to the model endpoints the member profile configures: its model, its `auxiliary.*`
@@ -121,7 +121,11 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   `session_search.allow_cross_profile: false`, is asked for only where the running Hermes has that setting (its main branch since
   2026-12-28): after an update to such a Hermes the profile fails until the next Apply has written it, or you have
   (`hermes -p <profile> config set session_search.allow_cross_profile false`, also before the update). The line an Apply wrote stays
-  when an older Hermes runs again; what somebody else wrote there an Apply on such a Hermes leaves as it is;
+  when an older Hermes runs again; what somebody else wrote there an Apply on such a Hermes leaves as it is.
+  `auth.inherit_default_logins: false` is asked for in the same way, only where the running Hermes has that setting
+  (`hermes -p <profile> config set auth.inherit_default_logins false`); where it does not, any value there passes but a `${...}` reference.
+  `check-profile` asks for this value and nothing more: it does not say whether the profile has a login, or whose it is. Write to the
+  bot once as a member after the restart;
 - **every other key is one you allowed** in the setting `member_profile_keys` (below). Everything else, a key no
   one classified included, is a finding: `hermes ctx-discord-policy check-profile <profile>` names each. An empty value
   (`null`, `""`, `[]`, `{}`) counts there like any other: Hermes puts it in place of the key's default (it ignores only
@@ -501,6 +505,7 @@ operator action runs.
 | | `display.credits_notices: false` | Hermes' notices about the provider account (with a Nous provider: credits used of the cap, a spent grant, depletion) are not sent into members' chats |
 | | `plugins.auto_apply: false` | Hermes does not update the profile's plugins by itself: without the key, Hermes 1.0.4 and newer apply each update the gateway's daily check finds for the profile and load the new code into the running gateway. Update the member profile's plugins yourself (`hermes -p <profile> plugins update ctx_discord_policy`, in the order the upgrade notes give) |
 | | `session_search.allow_cross_profile: false` | only where Hermes has the setting (its main branch since 2026-12-28): its session search reads no other profile's sessions from the member profile, and none of the member profile's from another, your own profile included. Members' turns have no session search either way |
+| | `auth.inherit_default_logins: false` | only where Hermes has the setting; what the check does not say is in "The member-profile check" |
 | | `skills.disabled`, `skills.platform_disabled.discord` | every skill Hermes finds for the profile (a member who types `/<skill>` or a skill bundle's `/<name>` would load it; only the first list stops Hermes' own skill `hermes-agent`) |
 | | `agent.disabled_toolsets` | every toolset Hermes could give a member's Discord turn but the plugin's own: the toolsets Hermes knows and what its resolver adds for the profile (`x_search` with xAI credentials, other plugins' toolsets, newly shipped ones), computed anew on every apply; an entry stays, also when an older Hermes runs that does not know the toolset, and so do your own |
 | | `plugins.disabled` | every plugin Hermes' default installer put into the profile that is not a quiet platform plugin (since Hermes 1.0.0 the Google model provider `google` and Hermes Mobile `hermes-mobile-app-connector`, which a new profile gets installed and enabled): Hermes' disable wins over `plugins.enabled`, so none of their code runs for members' turns. Hermes keeps them in `plugins.enabled` and `hermes doctor` notes that both lists name them: in a member profile, do not follow its advice to enable them. A member profile whose model runs through `google` (Gemini since Hermes 1.0.0) then gets no answer from it: give member profiles another provider. Your own entries stay |
@@ -722,8 +727,8 @@ these turns on every Hermes, for the releases before.
 
 - Hermes 0.23.2 or newer with the Discord platform (Discord's role allowlist follows `config.yaml` from there on).
 - One Hermes profile for members: `hermes profile create <name>` (a new one, not a clone of yours), with a model
-  it may use (`hermes -p <name> model`). The plugin does not copy credentials; members' turns run on that
-  profile's provider and bill. `hermes profile create` itself copies your default profile's `.env` (without the
+  it may use (`hermes -p <name> model`). The plugin does not copy credentials; members' turns run with that
+  profile's model settings. `hermes profile create` itself copies your default profile's `.env` (without the
   bot's tokens), its `auth.json` and its `stt`, `tts` and `voice` settings into the new profile (read:
   `hermes_cli/profile_provision.py`, `mirror_launch_credentials`): expect the check to name what of that a member
   profile may not carry, such as a speech provider that is a command or a key that is not a model provider's, and
@@ -1315,9 +1320,8 @@ What happens then:
 - **Your member profile holds the settings, and nobody's turn runs in it.** The plugin makes a second profile,
   `members-front`, and members' routes lead there. It holds the plugin and the address Hermes' proxy mode
   (`gateway.proxy_url`) sends its messages to, a port of 127.0.0.1 in the gateway. It has no key of a provider and no
-  login, and because Hermes gives such a profile the default profile's logins, it names a model at an address where there
-  is none. Do not edit it: a front that is not what the plugin wrote lets nobody through, and the gateway writes it again
-  when the bot connects and every half minute.
+  login, and it names a model at an address where there is none. Do not edit it: a front that is not what the plugin
+  wrote lets nobody through, and the gateway writes it again when the bot connects and every half minute.
 - **From your member profile the second Hermes gets** its `model`, its providers and fallbacks, `agent`, `auxiliary`,
   `compression` and the like, `SOUL.md`, and the keys in its `.env`, with the administrator's settings (`/etc/hermes`)
   over them. A key written into `config.yaml` itself is handed over like one in `.env`, and so is an address with a
@@ -1607,10 +1611,12 @@ What there is on your machine then:
   reason within those 10 seconds, and one that somebody else kills within 10 seconds after the system ended something else in the same
   container or service because there was no memory left. (All but the first are counted on Linux only, the last where the system keeps
   such a count: cgroup v2. How much one has left is looked at ten times a second: one that is full and gone between two looks is not
-  counted, and the log says how it ended. Where what one has left or the system's count cannot be read at a moment, or that count
-  begins again, the number can be too low or too high: an end for want of memory can be missing in it, and one that somebody else
-  kills can be in it. What the log says of such an end can be wrong in the same way. The numbers begin again with the plugin's
-  process.) It is a number and nothing more:
+  counted, and the log says how it ended. Where what one has left cannot be read at a moment, an end for want of memory can be missing
+  in the number. That the system has ended one is told from its count, which has to have grown in those 10 seconds. Where it has not
+  been seen to and cannot be read when one is killed, or never could be before that, nobody can say who it was: that end is not
+  counted, and the log says that the count could not be read. Where it could not be read for a while, what the system ended meanwhile
+  counts from when it can be again: one that somebody else kills within 10 seconds after that is counted, too. The numbers begin
+  again with the plugin's process.) It is a number and nothing more:
   one that breaks off with its memory full is started again like one that breaks off for another reason, and where
   `member_new_folders` is above 0 it is one of those in a row after which a new folder is tried (above). What a request leaves in
   memory is taken away after it, so many pictures alone do not bring that about.
@@ -1719,8 +1725,8 @@ Tested on Linux only.
   channels (at most two) and an earlier media message pointed at (`^`) are read with the rights of the person
   who wrote the message, from the same server only; in members' turns only what everyone who sees the answer
   may read; in your own turns only where you switch that on (`/policy` → Operator turns → Message links).
-- **Members' turns run on your account.** Every message of a member that reaches the bot starts a turn on the
-  member profile's provider and bill; the plugin has no rate limit of its own. The member profile's memory is off
+- **Members' turns run on your account.** Every message of a member that reaches the bot starts a turn with the
+  member profile's model settings, at your cost; the plugin has no rate limit of its own. The member profile's memory is off
   for members' turns (`memory.memory_enabled` and `memory.user_profile_enabled` are false there, so its
   `MEMORY.md` and `USER.md`, which a clone of your profile would carry, are not in their system prompt); an
   external memory provider is refused there. Hermes' notices about the provider account (with a Nous provider: the

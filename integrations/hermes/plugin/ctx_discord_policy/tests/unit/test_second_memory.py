@@ -572,23 +572,26 @@ def test_one_that_is_ended_for_its_silence_with_its_memory_full_is_counted_as_we
 
 
 def test_the_kernel_says_how_many_it_ended_for_want_of_memory(tmp_path):
-    """Of the container or service this process is in, or the first one around it that has such a count."""
+    """Of the container or service this process is in, or the first one around it that has such a count. Where it cannot be read that is
+    not said to be none."""
     (tmp_path / "mine").write_text("12:cpu:/x\n0::/a.slice/b.service\n")
     here = tmp_path / "groups" / "a.slice" / "b.service"
     here.mkdir(parents=True)
 
     def kills():
         return second_hermes.kills_for_memory(second_hermes.memory_events(str(tmp_path / "mine"), str(tmp_path / "groups")))
-    assert kills() == 0
+    assert kills() is None
     (here.parent / "memory.events").write_text("low 0\noom 7\noom_kill 2\noom_group_kill 1\n")
     assert kills() == 2
     (here / "memory.events").write_text("oom 0\noom_kill 1\n")
     assert kills() == 1
+    (here / "memory.events").write_text("oom 0\noom_kill 0\n")
+    assert kills() == 0
     for text in ("oom 1\n", "oom_kill many\n", ""):
         (here / "memory.events").write_text(text)
-        assert kills() == 0
+        assert kills() is None
     (tmp_path / "mine").write_text("12:memory:/x\n")
-    assert kills() == 0 and second_hermes.memory_events(str(tmp_path / "none")) is None
+    assert kills() is None and second_hermes.memory_events(str(tmp_path / "none")) is None
 
 
 def test_it_is_full_for_as_long_as_it_is_and_an_end_takes(tmp_path, monkeypatch):
@@ -643,9 +646,74 @@ def test_a_count_that_cannot_be_read_for_a_moment_is_no_end_for_want_of_memory(t
     monkeypatch.setattr(second_hermes, "time", SimpleNamespace(monotonic=lambda: now[0]))
     life = second_hermes.Life(second_hermes.Member(name="m", folder=tmp_path, key="k"), second_hermes.Settings(), 0, None, 0)
     life.look()
-    kills[0] = 0                                        # what kills_for_memory answers where the file cannot be read
+    kills[0] = None                                     # what kills_for_memory answers where the file cannot be read
     life.look()
     life.exit = -9
     assert not life.broke_off_full()
     kills[0] = then
     assert life.broke_off_full() is counts
+
+
+NOT = None                      # the kernel's count cannot be read at that look
+
+
+@pytest.mark.parametrize("last, read, counts, said", [
+    ([], [NOT, 3, 3], False, True), ([], [NOT, NOT, 3], False, False), ([], [3, 3, NOT], False, False), ([], [NOT, NOT, NOT], False, False),
+    ([], [3, NOT, 3], False, True), ([], [3, NOT, 4], True, True), ([], [NOT, 3, 4], True, True), ([], [3, 4, NOT], True, True),
+    ([], [3, 0, 0, 1], True, True), ([], [3, 1], True, True), ([], [3, 0, 0], False, True), ([], [0, NOT, 0], False, True),
+    ([], [NOT, 4], False, False), ([3, 3], [NOT, 4], True, True), ([3, 3], [NOT, NOT, 3], False, True), ([3, NOT], [NOT, NOT], False, False)])
+def test_only_two_counts_that_could_be_read_say_whether_the_kernel_ended_one(tmp_path, monkeypatch, caplog, last, read, counts, said):
+    """``read``: at its start, at each look and once it is gone, killed; ``last``: the same of the one before it. The count can begin again,
+    and then it says what has been since. Where nobody can say it, it is not counted, and the log says so. For the rest it ends like any
+    other that is killed: the state says the same, and its folder is not blamed."""
+    second = second_hermes.SecondHermes(second_hermes.Member(name="m", folder=tmp_path, key="k"), second_hermes.Settings())
+    after, kills = [], []
+    second._after = lambda life, outside: after.append(outside)
+    monkeypatch.setattr(second_hermes, "memory_events", lambda: tmp_path)
+    monkeypatch.setattr(second_hermes, "kills_for_memory", lambda events: kills.pop(0))
+
+    async def lives(counted, before):
+        lines = [json.dumps({"exit": -9}).encode() + b"\n", b""]
+
+        async def line():
+            return lines.pop(0)
+
+        async def nothing():
+            return 0
+        kills[:] = counted
+        second.life = life = second_hermes.Life(second.member, second.settings, 0, SimpleNamespace(
+            stdout=SimpleNamespace(readline=line), wait=nothing, pid=0), 0, before)
+        while len(kills) > 1:
+            life.look()
+        await second._listen(life)
+        return life
+    before = asyncio.run(lives(last, None)) if last else None
+    second.ran_out = 0
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        why = asyncio.run(lives(read, before)).why
+    assert second.ran_out == counts and ("its count of such ends could not be read; not counted" in caplog.text) is not said
+    assert why == ("the system ended it, as this machine or container had no memory left (exit -9)" if counts else "it ended by itself (exit -9)")
+    assert after == [True] * (1 + bool(last)) and kills == []
+
+
+@pytest.mark.parametrize("before, counts", [("none", True), ("there", True), ("elsewhere", False)])
+def test_a_count_that_could_not_be_found_at_the_start_is_looked_for_again(tmp_path, monkeypatch, before, counts):
+    """As where this process has no file left to open just then. ``before``: where the one before it had found one and read 3. What was
+    read of another container's or service's says nothing here."""
+    found = {"none": [None, tmp_path], "there": [tmp_path, None], "elsewhere": [tmp_path / "other", tmp_path]}[before]
+    count = {tmp_path: 3, tmp_path / "other": 3}
+    monkeypatch.setattr(second_hermes, "memory_events", lambda: found.pop(0))
+    monkeypatch.setattr(second_hermes, "kills_for_memory", count.get)
+
+    def one(*last):
+        return second_hermes.Life(second_hermes.Member(name="m", folder=tmp_path, key="k"), second_hermes.Settings(), 0, None, 0, *last)
+    if before == "none":
+        life = one()
+        life.look()                                     # this is the first it reads
+    else:
+        last = one()
+        del count[tmp_path]
+        life = one(last)
+    count[tmp_path], life.exit = 4, -9
+    assert life.broke_off_full() is counts and life.unsure is not counts and found == []

@@ -389,12 +389,13 @@ def memory_events(mine: str = "/proc/self/cgroup", groups: str = "/sys/fs/cgroup
     return None
 
 
-def kills_for_memory(events: Optional[Path]) -> int:
-    """How many processes there the kernel has ended for want of memory, that of the container or that of the machine."""
+def kills_for_memory(events: Optional[Path]) -> Optional[int]:
+    """How many processes there the kernel has ended for want of memory, that of the container or that of the machine. None where that
+    cannot be read, which is not the same as none."""
     with suppress(OSError, ValueError, StopIteration):
         if events is not None:
             return int(next(line.split()[1] for line in events.read_text(encoding="ascii").splitlines() if line.startswith("oom_kill ")))
-    return 0
+    return None
 
 
 def wants_to_run(pid: int) -> bool:
@@ -493,7 +494,8 @@ class Life:
     """One running second Hermes, from its start to its end."""
 
     def __init__(self, member: Member, settings: Settings, port: int, process: asyncio.subprocess.Process,
-                 pid: int) -> None:
+                 pid: int, last: Optional["Life"] = None) -> None:
+        """``last``: the one before it, for what that has read of the kernel's count where it cannot be read now."""
         self.member, self.settings, self.port, self.process, self.pid = member, settings, port, process, pid
         self.watch = Watch(pid, settings.member_silence_seconds)
         self.limits: dict[str, Any] = {}
@@ -502,8 +504,12 @@ class Life:
         self.over = asyncio.Event()                     # the keeper has said that nothing of it is left
         self.why = ""
         self.full = False                               # it ended for want of memory and could not say so itself
+        self.unsure = False                             # it was killed, and whether by the kernel for that cannot be said
         self._events = memory_events()
         self._peak, self._kills = 0, kills_for_memory(self._events)
+        if self._kills is None and last is not None and self._events in (None, last._events):
+            self._events, self._kills = last._events, last._kills
+        self._compared = False                          # at the last look the count could be held against an earlier one
         self._full_at = self._kill_at = -math.inf       # when that was last seen, and when the kernel last ended somebody for it
         self.exit: Optional[int] = None
         self.asked = self.answered = 0                  # turns
@@ -567,8 +573,12 @@ class Life:
             if may - (peak if peak > self._peak else has) < takes_of():
                 self._full_at = now
             self._peak = peak
-        if (kills := kills_for_memory(self._events)) > self._kills:      # none where it cannot be read just now
-            self._kills, self._kill_at = kills, now
+        self._events = self._events or memory_events()
+        kills, before = kills_for_memory(self._events), self._kills
+        self._compared = None not in (kills, before)    # one that could be read says nothing by itself
+        if self._compared and kills not in (0, before):                 # more, or some since the count began again
+            self._kill_at = now
+        self._kills = before if kills is None else kills
 
     def broke_off_full(self) -> bool:
         """Whether it has just ended for want of memory without saying so. A library that gets none aborts the process, a stack that
@@ -578,6 +588,7 @@ class Life:
         self.look()
         lately = time.monotonic() - max(self.settings.member_end_seconds, 1.0)
         if self.exit == KILLED:
+            self.unsure = self._kill_at < lately and not self._compared
             return self._kill_at >= lately
         return self.exit not in FROM_OUTSIDE and self._full_at >= lately
 
@@ -649,6 +660,7 @@ class SecondHermes:
         self.limit = self.folder / "run.limit.json"
         self.open_to_us()
         self.life: Optional[Life] = None
+        self._last: Optional[Life] = None               # that, or the one before it, also where it was never up
         self.state = "down"                             # down, starting, up, paused, held, asleep, closed
         self.since = time.time()                        # when it came to that
         self.why = ""                                   # the last end or failure, in words
@@ -837,7 +849,7 @@ class SecondHermes:
             process.stdin.write(json.dumps(orders).encode() + b"\n")
             await process.stdin.drain()
             first = await self._first_word(process)
-            life = Life(member, settings, port, process, int(first["pid"]))
+            life = self._last = Life(member, settings, port, process, int(first["pid"]), self._last)
             life.limits["first_out_of_memory"] = bool(first.get("first_out_of_memory"))
             self._keep(self._listen(life))
             self._keep(self._look_at(life))
@@ -939,6 +951,9 @@ class SecondHermes:
                     life.exit = word["exit"]
                     life.full = life.full or not life.ended.is_set() and life.broke_off_full()
                     self.ran_out += life.full or life.exit == NO_MEMORY         # also where it was being ended anyway
+                    if life.unsure:
+                        logger.warning("%s: process %d was killed, and whether the system did that for want of memory cannot be "
+                                       "said: its count of such ends could not be read; not counted", self.member.name, life.pid)
                     self._ended_by_itself(life)         # what it started may take longer
         finally:
             self._ended_by_itself(life)

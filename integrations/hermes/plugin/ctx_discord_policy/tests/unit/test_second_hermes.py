@@ -125,6 +125,7 @@ def test_a_front_holds_what_the_plugin_writes_for_the_running_hermes(world, monk
         front.write("members", world.root)
         written = json.loads((front.home("members", world.root) / "config.yaml").read_text(encoding="utf-8").split("\n", 1)[1])
         assert written.get("session_search") == line, defaults
+        assert written.get("auth") == ({"inherit_default_logins": False} if defaults is None else None), defaults
         assert front.problems("members", world.root) == [], defaults
 
 

@@ -1344,9 +1344,11 @@ def test_what_the_managed_overlay_adds_is_a_problem_and_shows_no_value(world, mo
     assert all("as Hermes loads it" in found[k].text for k in ("terminal.cwd", "mcp_servers.files.command"))
     monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: dict(config))
     assert check(world).ok, check(world).problems
-    for defaults in ({"session_search": {"allow_cross_profile": True}}, None):          # (a Hermes with that setting; one that cannot say)
+    search, logins = "session_search.allow_cross_profile", "auth.inherit_default_logins"
+    for defaults, asked in (({"session_search": {"allow_cross_profile": True}}, [search]), ({"auth": {"inherit_default_logins": True}}, [logins]),
+                            (None, [logins, search])):                  # (a Hermes with that setting; one that cannot say)
         monkeypatch.setattr(hermes_api, "default_config", lambda defaults=defaults: defaults)
-        assert [f.path for f in check(world).findings] == ["session_search.allow_cross_profile"], defaults
+        assert [f.path for f in check(world).findings] == asked, defaults
     monkeypatch.setattr(hermes_api, "default_config", dict)
     monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: None)
     assert any("cannot say how it loads" in p for p in check(world).problems)
@@ -2345,12 +2347,13 @@ GOOGLE = frozenset({"gemini", "google", "google-ai-ultra"})
 def providers(world, monkeypatch):
     """Hermes there, with the two model providers that left its core (``hermes_api.left_core_providers``); a home's
     ``used`` is what the case says, its .env names ``env``."""
-    def put(config, *, used=False, env=None, own=(), chain=(), auth=None, root_auth=None, channels=None):
+    def put(config, *, used=False, env=None, own=(), chain=(), auth=None, root_auth=None, channels=None, defaults={}):
         rows = [hermes_api.PluginProvider("google", "Google (Gemini & Google AI Ultra)", GOOGLE,
                                           frozenset({"GOOGLE_API_KEY", "GEMINI_API_KEY"}), used),
                 hermes_api.PluginProvider("github-copilot", "GitHub Copilot", frozenset({"copilot", "github"}),
                                           frozenset(), False)]
         monkeypatch.setattr(hermes_api, "hermes_available", lambda: True)
+        monkeypatch.setattr(hermes_api, "default_config", lambda: defaults)
         monkeypatch.setattr(hermes_api, "left_core_providers", lambda home: rows)
         monkeypatch.setattr(hermes_api, "effective_config", lambda config, distinct=True: config)
         monkeypatch.setattr(hermes_api, "names_own_endpoint", lambda name, config: name in own)
@@ -2406,6 +2409,21 @@ def test_a_main_provider_from_a_plugin_no_member_profile_runs_is_a_problem(provi
 ])
 def test_a_model_that_answers_without_such_a_plugin_is_none(providers, model, kw):
     assert providers(model, **kw) == []
+
+
+def test_what_a_profile_does_not_inherit_is_no_credential_hermes_could_pick_a_provider_by(providers):
+    """An OpenRouter credential of the Hermes root's keeps the finding away only where the check does not ask for
+    ``auth.inherit_default_logins: false``. One of the profile's own does on every Hermes."""
+    rows = '{"credential_pool": {"openrouter": [{"access_token": "k"}]}}'
+    case = {"used": True, "env": {"GEMINI_API_KEY": "k"}}
+    for defaults in ({}, {"auth": {"adopt_external_logins": True}}):
+        assert providers({"default": "m"}, root_auth=rows, defaults=defaults, **case) == [], defaults
+    for defaults in ({"auth": {"inherit_default_logins": True}}, {"auth": {"inherit_default_logins": False}}, None):
+        (problem,) = providers({"default": "m"}, root_auth=rows, defaults=defaults, **case)
+        assert "the only credential Hermes could pick one by" in problem, defaults
+        assert len(providers({"default": "m"}, root_auth="{broken", defaults=defaults, **case)) == 1, defaults       # nor is it read
+    assert providers({"default": "m"}, root_auth="{broken", defaults={}, **case) == []
+    assert providers({"default": "m"}, root_auth=rows, auth=rows, defaults={"auth": {"inherit_default_logins": True}}, **case) == []
 
 
 def test_a_fallback_from_a_plugin_no_member_profile_runs_does_not_answer_either(providers):

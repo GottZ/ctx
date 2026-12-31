@@ -36,7 +36,7 @@ empty value at a key whose default is no block takes the place of that default. 
   nothing (``null``, ``{}``), whatever the operator allows: any other value takes the place of all its defaults and
   escapes the reading key by key;
 * at a deliberately unclassified key (:data:`UNCLASSIFIED_KNOWN`) an empty value is no finding only where it leaves
-  Hermes' own default standing or Hermes has none (:func:`_as_absent`);
+  Hermes' own default standing or Hermes has none (:func:`_as_absent`; at the keys of :data:`SET_WHEN_EMPTY` it is one);
 * a mapping that holds a key is no empty value, also where the key holds nothing: at a key left to the operator whose
   default is no block it is a finding, and a rule that looks at values looks at it whole;
 * at every other key no rule reads, a finding, as any value there.
@@ -46,7 +46,7 @@ commit; the per-key reasoning is in the four classification reports of the 4.1.0
 ``tests/contract/test_config_keys.py`` checks that every key of the tested Hermes' ``DEFAULT_CONFIG`` (and every
 subkey of a mixed block) is classified here, and that every key and default value of it, at any depth, is one this
 classification was checked against (``tests/contract/hermes_defaults.json`` names each Hermes, ``refs``: 0.23.2, 1.0.4 to
-1.0.6, 1.0.8, 1.1.0 to 1.1.2 and main up to 6cc1b6f55310).
+1.0.6, 1.0.8, 1.1.0 to 1.1.2 and main up to 733cb93ef362).
 """
 
 from __future__ import annotations
@@ -498,7 +498,11 @@ RULES += _rules(ALLOWED, "attachments desktop bot_desktop bot_mode max_live_sess
 RULES += _rules(ALLOWED, "dashboard", f"{_N}: only the server of the dashboard, the Desktop app and the terminal client",
                 "hermes_cli/web_server_lifecycle.py:build_listener_server; hermes_cli/web_server.py:_build_uvicorn_server; "
                 "tui_gateway/event_replay.py:configure (main 03c5a0cdb689)")
-RULES += _rules(ALLOWED, "auth", f"{_N}: provider access", "agent/credential_sources.py:30-47")
+# auth: key by key where Hermes has auth.inherit_default_logins, which is a required value there (REQUIRED_VALUES), so a key
+# nobody has read is a finding beside it; on a Hermes without that key the whole block passes (:func:`findings`).
+RULES += _rules(ALLOWED, "auth", f"{_N}: provider access", "agent/credential_sources.py:30-47", exact=True)
+RULES += _rules(ALLOWED, "auth.adopt_external_logins auth.codex_login_flow", f"{_N}: provider access",
+                "agent/credential_sources.py:42-45; hermes_cli/auth_codex_browser.py:53-54")
 RULES += _rules(ALLOWED, "auxiliary", f"{_N}: model and provider of side tasks", "agent/auxiliary_client.py:2420-2428")
 RULES += _rules(ALLOWED, "bedrock vertex nous openrouter prompt_caching credential_pool_strategies model_catalog "
                          "model_overrides models_dev fallback",
@@ -1137,12 +1141,14 @@ class Required:
     at_least: bool = False
     # Not every Hermes has the setting: it is written, and has to be there, only where the running Hermes' own defaults
     # name it, or where Hermes cannot say them (:func:`asked_for`); a line an earlier apply wrote stays on every Hermes
-    # (:func:`required_values`). What the file holds there has to be the value everywhere.
+    # (:func:`required_values`). What the file holds there has to be the value everywhere, but for :data:`INHERITS`.
     where_known: bool = False
 
 
 WORKSPACE = object()       # the profile's workspace path (Context.workspace)
 TOOLSETS_OFF = object()    # every toolset Hermes could give a member's Discord turn but the plugin's (Context)
+
+INHERITS: Path_ = ("auth", "inherit_default_logins")
 
 REQUIRED_VALUES: dict[Path_, Required] = {
     ("platform_toolsets", "discord"): Required(
@@ -1190,6 +1196,10 @@ REQUIRED_VALUES: dict[Path_, Required] = {
         False, "Hermes' session search reads no other profile's sessions from the member profile, and none of the member "
         "profile's from another",
         "tools/session_search_tool.py:_allows_cross_profile,_resolve_profile_db", where_known=True),
+    # The value and nothing more: the check does not say whether the profile has a login.
+    INHERITS: Required(
+        False, "a member profile has to carry this value; the check does not say whether the profile has a login, or whose",
+        "hermes_cli/login_inheritance.py:inherits_default_logins", where_known=True),
 }
 
 
@@ -1276,6 +1286,8 @@ UNCLASSIFIED_KNOWN: dict[str, str] = {
     "local_runtime": "can start Hermes' local model server",
     "mcp_servers": "no MCP tool reaches a member's turn (no_mcp), but serving the profile starts stdio servers",
     "quick_commands": "read from the launch profile; not examined for the member profile",
+    # browser/launcher.py:chromium_sandbox_required (main 733cb93ef362). No tool of a member's turn starts that browser.
+    "browser.chromium_sandbox": "whether the browser of Hermes' browser tools and Bot Desktop may start without its sandbox",
     "display.runtime_footer": "the footer field cwd shows a host path in members' answers",
     "agent.environment_hint": "the operator's text in the system prompt; HERMES_ENVIRONMENT_HINT wins over it",
     "agent.coding_instructions": "the operator's text; takes effect only with coding_context on, which is refused",
@@ -1301,6 +1313,9 @@ UNCLASSIFIED_KNOWN: dict[str, str] = {
     "honcho": "no reader found",
     "session_reset": "no reader found",
 }
+# Those of them where an empty value is a finding on every Hermes: one without the key does not read the line, and one that
+# has it puts the value in place of its default.
+SET_WHEN_EMPTY = frozenset({("browser", "chromium_sandbox")})
 
 
 # ── matching ─────────────────────────────────────────────────────────────────────────────────────────
@@ -1702,13 +1717,13 @@ def _as_absent(path: Path_, value: Any, defaults: Optional[Mapping[str, Any]]) -
     its own merge of a profile's file over ``defaults`` (its ``DEFAULT_CONFIG``; ``hermes_cli/config.py:_deep_merge``):
     null or ``{}`` over a block of defaults leaves the block standing, and where Hermes has no default, or an empty one,
     nothing is set either way. Any other empty value takes the place of the default (``security.redact_secrets: ""``
-    is falsy where the default is true). Not, where Hermes cannot say its defaults (None).
+    is falsy where the default is true). Not, where Hermes cannot say its defaults (None), nor at :data:`SET_WHEN_EMPTY`.
 
     ``path`` can lead below the key the operator has (into a mapping the file holds there). That is looked at key by key
     only where the default is a block of settings: at a key with another default, or with none, the mapping is itself the
     value, set and not empty whatever its keys hold."""
     node: Any = defaults
-    if node is None:
+    if node is None or path in SET_WHEN_EMPTY:
         return False
     itself = path == _known_key(path)
     for size, key in enumerate(path, 1):
@@ -1789,6 +1804,8 @@ def findings(config: Mapping[str, Any], *, context: Context = Context(),
             out.append(Finding(dotted(path), LOCKED, text, path))
 
     def visit(path: Path_, value: Any) -> None:
+        if path == INHERITS[:1] and not asked_for(INHERITS, REQUIRED_VALUES[INHERITS], context.defaults):
+            return                      # a Hermes without that setting: the block passes whole
         if path in REQUIRED_VALUES:
             seen_required.add(path)
             spec = REQUIRED_VALUES[path]

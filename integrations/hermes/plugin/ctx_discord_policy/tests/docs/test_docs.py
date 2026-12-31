@@ -258,10 +258,23 @@ def test_readme_names_every_key_the_plugin_writes():
 
 def test_readme_discloses_cost_memory_and_member_text():
     section = " ".join(_readme_section("Safety in short").split())
-    assert "member profile's provider and bill" in section and "no rate limit of its own" in section
+    assert "Members' turns run on your account" in section and "at your cost" in section and "no rate limit of its own" in section
     assert "member profile's memory" in section and "external memory provider is refused" in section
     assert "the message you reply to" in section and "linked messages" in section
     assert "not a tenant boundary" in section
+
+
+def test_no_text_says_that_a_member_profile_has_a_login_or_answers_with_one_of_its_own():
+    """The check asks for ``auth.inherit_default_logins: false`` and says nothing of the logins of the profile. The README and the
+    changelog each say so once, in the sentence that names the value."""
+    readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+    changes = " ".join((ROOT / "CHANGELOG.md").read_text(encoding="utf-8").split("## 4.2.28\n")[0].split())
+    for text in (readme, changes):
+        assert text.count("`check-profile` asks for this value and nothing more: it does not say whether the profile has a login, "
+                          "or whose it is") == 1
+        for promise in ("login of its own", "logins of its own", "its own login", "own logins", "profile's own login", "provider and bill",
+                        "signs in with"):
+            assert promise not in text, promise
 
 
 def test_readme_says_each_member_has_an_own_session_until_hermes_shares_one():
@@ -305,6 +318,7 @@ def test_the_update_order_has_member_profiles_pass_their_check_before_the_restar
         "README Upgrading from 4.2.5": _readme_section("Upgrading from 4.2.5"),
         "README Upgrading from 4.2.4": _readme_section("Upgrading from 4.2.4"),
         "README Upgrading from 4.2.3": _readme_section("Upgrading from 4.2.3"),
+        "CHANGELOG 4.2.29": changelog[changelog.index("## 4.2.29"):changelog.index("\n## ", changelog.index("## 4.2.29"))],
         "CHANGELOG 4.2.28": changelog[changelog.index("## 4.2.28"):changelog.index("\n## ", changelog.index("## 4.2.28"))],
         "CHANGELOG 4.2.27": changelog[changelog.index("## 4.2.27"):changelog.index("\n## ", changelog.index("## 4.2.27"))],
         "CHANGELOG 4.2.26": changelog[changelog.index("## 4.2.26"):changelog.index("\n## ", changelog.index("## 4.2.26"))],

@@ -516,7 +516,7 @@ def test_the_discord_pages_name_every_key_the_plugin_writes_into_a_member_profil
     from dsp.managed.desired import member_wish
     from dsp.ui import managed_view
 
-    wish = member_wish("members", tmp_path / "members", ["a-skill"], defaults={"session_search": {"allow_cross_profile": True}})
+    wish = member_wish("members", tmp_path / "members", ["a-skill"], defaults=None)
     named = [entry.split(":", 1)[0] for entry in managed_view.MEMBER_PROFILE_ENTRIES]
     assert sorted(named) == sorted(set(wish.scalars) | set(wish.lists)), named
 

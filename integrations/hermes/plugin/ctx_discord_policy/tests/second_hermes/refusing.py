@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import copy
+import datetime
 import importlib.util
 import io
 import json
@@ -200,14 +202,20 @@ def memory(pid) -> "list[int] | None":
 
 
 def ends(known: list = []) -> list[str]:
-    """Asked after each turn: the log of a second Hermes is there until the second one after it is started."""
+    """Asked after each turn: the log of a second Hermes is there until the second one after it is started. Which of the two files it is
+    depends on whether the next one has begun its own by now: it is the one written last after the one before was gone and before it was."""
     log = whole.ROOT / "plugin-data" / "ctx_discord_policy" / "broker" / "broker.log"
     gone = [line for line in log.read_text(encoding="utf-8").splitlines() if " is gone: " in line]
-    for line in gone[len(known):]:
-        printed = whole.RUN.parent / "second.log.1"     # the next one has begun a log of its own, or does so now
-        words = printed.read_text(encoding="utf-8", errors="replace") if printed.exists() else "(no log of it)"
+    at = [0.0, *(datetime.datetime.strptime(line[:23], "%Y-%m-%d %H:%M:%S,%f").timestamp() for line in gone)]
+    for number in range(len(known), len(gone)):
+        words = "(no log of it)"
+        for name in ("second.log", "second.log.1"):     # in this order: it can be put aside between the two looks
+            with contextlib.suppress(FileNotFoundError), open(whole.RUN.parent / name, encoding="utf-8", errors="replace") as printed:
+                if at[number] < os.fstat(printed.fileno()).st_mtime <= at[number + 1]:
+                    words = printed.read()
+                    break
         broke = words.rfind("Fatal Python error")       # with what a library said right before, and where each thread was
-        known.append(f"{line}\n{words[max(broke - 500, 0):][:4000] if broke >= 0 else words[-3000:]}")
+        known.append(f"{gone[number]}\n{words[max(broke - 500, 0):][:4000] if broke >= 0 else words[-3000:]}")
     return known
 
 

@@ -57,6 +57,9 @@ def test_required_values_are_what_the_table_asks_for():
     ("agent.max_turns", ALLOWED), ("model.default", ALLOWED), ("model", ALLOWED), ("providers.x.base_url", ALLOWED),
     ("hooks.output_spill.enabled", ALLOWED), ("platform_toolsets.telegram", ALLOWED), ("personalities.pirate", ALLOWED),
     ("session_search.allow_cross_profile", REQUIRED), ("session_search", UNCLASSIFIED),
+    ("auth.inherit_default_logins", REQUIRED), ("auth", ALLOWED), ("auth.adopt_external_logins", ALLOWED),
+    ("browser.chromium_sandbox", UNCLASSIFIED), ("dashboard.hsts", ALLOWED), ("stt.local.model", ALLOWED),
+    ("discord.allow_all_mentions_in_direct_sends", LOCKED),
     ("session_search.something_new", UNCLASSIFIED), ("agent.codex_websocket", ALLOWED),
     ("approvals.mode", ALLOWED), ("discord.require_mention", ALLOWED), ("context.engine", ALLOWED),
     ("hooks", LOCKED), ("hooks.pre_llm_call", LOCKED), ("hooks.output_spill.directory", LOCKED),
@@ -762,13 +765,14 @@ def test_hermes_does_not_update_the_plugins_of_a_member_profile_by_itself():
 # ── Hermes main be67ceb3adc1 against 1.1.2: whether Hermes' session search crosses profiles (4.2.25) ─────────
 
 SEARCH = "session_search.allow_cross_profile"
+OTHER = {"inherit_default_logins": False}            # the other setting not every Hermes has, as the plugin writes it (auth)
 HAS_IT = [{"session_search": {"allow_cross_profile": True}}, {"session_search": {"allow_cross_profile": False}}]
 HAS_IT_NOT = [{}, {"session_search": {}}, {"session_search": None}, {"session_search": {"something_new": True}}, {"agent": {}}]
 ENTRIES_FOR_IT = [[], ["session_search"], [SEARCH], ["session_search", SEARCH, "curator"]]
 
 
 def _searches(section, defaults, unlocked=()):
-    config = base(hermes={}, **({} if section is None else {"session_search": section}))     # (without the plugin's own)
+    config = base(hermes={}, auth=OTHER, **({} if section is None else {"session_search": section}))     # (without the plugin's own)
     return findings(config, context=Context(workspace=WS, defaults=defaults), unlocked=unlocked)
 
 
@@ -838,14 +842,15 @@ def test_no_finding_promises_a_value_below_something_an_apply_does_not_replace(p
 
 def test_the_plugin_writes_the_setting_only_where_hermes_has_it():
     for defaults in (*HAS_IT, None):
-        assert allowed.required_values(WS, defaults) == {**allowed.required_values(WS), SEARCH: False}, defaults
+        assert allowed.required_values(WS, defaults) == {**allowed.required_values(WS), SEARCH: False,
+                                                         **({LOGINS: False} if defaults is None else {})}, defaults
     for defaults in HAS_IT_NOT:
         assert allowed.required_values(WS, defaults) == allowed.required_values(WS) and SEARCH not in allowed.required_values(WS)
         # what the plugin wrote before it writes on any Hermes; what somebody else wrote there makes no difference
         assert allowed.required_values(WS, defaults, {SEARCH: {}, "model.default": {}}) == {**allowed.required_values(WS), SEARCH: False}
         assert allowed.required_values(WS, defaults, ["session_search"]) == allowed.required_values(WS)
     known = [path for path, spec in allowed.REQUIRED_VALUES.items() if spec.where_known]
-    assert known == [("session_search", "allow_cross_profile")]                  # every other value is asked for on every Hermes
+    assert known == [("session_search", "allow_cross_profile"), ("auth", "inherit_default_logins")]     # the others: on every Hermes
     assert "set by the plugin" in allowed.unlock_problem(SEARCH)
 
 
@@ -1892,3 +1897,75 @@ def test_a_finding_at_a_key_left_to_the_operator_says_why_and_that_it_may_be_all
 def test_a_dotted_key_does_not_pass_for_a_deliberately_unclassified_nested_one():
     """``stt: {"openai.base_url": ...}`` is no key Hermes reads; its text path equalled the nested key's."""
     assert allowed._known(("stt", "openai.base_url")) is None and allowed._known(("stt", "openai", "base_url"))
+
+
+# ── auth.inherit_default_logins, and the other keys of that Hermes (4.2.29) ──────────────────────────
+
+LOGINS = "auth.inherit_default_logins"
+HAS_LOGINS = [{"auth": {"inherit_default_logins": True}}, {"auth": {"inherit_default_logins": False}}]
+HAS_THEM_NOT = [{}, {"auth": {}}, {"auth": None}, {"auth": {"adopt_external_logins": True}}, *HAS_IT]
+BY_HAND = f"; an apply writes it, and so does `hermes -p <profile> config set {LOGINS} false`"
+SAYS = "a member profile has to carry this value; the check does not say whether the profile has a login, or whose"
+
+
+def _inherits(section, defaults, unlocked=()):
+    config = {**base(hermes={}), "session_search": {"allow_cross_profile": False}, **({} if section is None else {"auth": section})}
+    return findings(config, context=Context(workspace=WS, defaults=defaults), unlocked=unlocked)
+
+
+@pytest.mark.parametrize("unlocked", [[], ["auth"], [LOGINS], ["auth", LOGINS, "curator"]], ids=len)
+@pytest.mark.parametrize("defaults", [*HAS_LOGINS, None], ids=["on", "off", "cannot say"])
+def test_where_hermes_has_the_setting_only_false_passes_and_the_finding_says_what_to_set(defaults, unlocked):
+    """Exactly ``false``, whatever Hermes' own default is and whatever the operator allows. The finding says what the value does and
+    who writes it, word for word, and nothing of a login the profile has or lacks. Red on 4.2.28: every value passed, and none."""
+    assert _inherits({"inherit_default_logins": False}, defaults, unlocked) == []
+    assert _inherits({"inherit_default_logins": False, "codex_login_flow": "browser"}, defaults, unlocked) == []
+    for missing in (None, {}, {"adopt_external_logins": False}):
+        (found,) = _inherits(missing, defaults, unlocked)
+        assert (found.path, found.kind, found.unlockable) == (LOGINS, REQUIRED, False), (missing, found)
+        assert found.text == f"{LOGINS} is not set (the plugin sets it to False): {SAYS}{BY_HAND}"
+    for value in (True, "true", "false", "off", "no", 0, 1, 0.0, None, "", [], {}, [False], {"enabled": False}, "${X}"):
+        (found,) = _inherits({"inherit_default_logins": value}, defaults, unlocked)
+        assert (found.path, found.kind, found.unlockable) == (LOGINS, REQUIRED, False), (value, found)
+        assert found.text.endswith(f", not False: {SAYS}{BY_HAND}"), (value, found)
+    found = _inherits({"inherit_default_logins": False, "something_new": 1}, defaults)          # a key nobody has read
+    assert [(f.path, f.kind, f.unlockable) for f in found] == [("auth.something_new", UNCLASSIFIED, True)], found
+    assert _inherits({"inherit_default_logins": False, "something_new": 1}, defaults, ["auth.something_new"]) == []
+    for section in (False, "", "a text", ["a"]):                     # none is a block of settings: an apply does not write into it
+        (found,) = _inherits(section, defaults, unlocked)
+        assert (found.path, found.kind) == (LOGINS, REQUIRED) and "(not while auth is no block of settings" in found.text, found
+    assert "set by the plugin" in allowed.unlock_problem(LOGINS)
+
+
+@pytest.mark.parametrize("defaults", HAS_THEM_NOT, ids=repr)
+def test_where_hermes_does_not_have_it_every_line_of_auth_passes_that_passed(defaults):
+    """What passed under 4.2.28 on such a Hermes passes: nothing is asked for, and the value may be any. A ``${...}`` stays refused."""
+    for section in (None, {}, False, "", "a text", {"adopt_external_logins": True}, {"codex_login_flow": "browser"}, {"something_new": 1},
+                    *({"inherit_default_logins": value} for value in (True, False, "false", 0, None, "", [], {}, {"enabled": True}))):
+        assert _inherits(section, defaults) == [], section
+    assert paths(_inherits({"inherit_default_logins": "${X}"}, defaults)) == [(LOGINS, LOCKED)]
+
+
+@pytest.mark.parametrize("defaults", [{"browser": {"chromium_sandbox": "auto"}}, {"browser": {"cdp_url": ""}}, {}, None], ids=repr)
+def test_whether_the_browser_may_start_without_its_sandbox_is_the_operators_to_allow(defaults):
+    """``browser.chromium_sandbox``: every value is a finding, as under 4.2.28, an empty one too, also on a Hermes without the key,
+    and an entry opens it, as under 4.2.28. New is the reason in the text."""
+    path, context = "browser.chromium_sandbox", Context(workspace=WS, defaults=defaults)
+    for value in ("auto", "required", "x", False, 0, None, "", [], {}, {"a": ""}, {"a": {"b": None}}, ["x"]):
+        found = findings(_at(path, value), context=context)
+        assert [(f.kind, f.unlockable) for f in found] == [(UNCLASSIFIED, True)] and "without its sandbox" in found[0].text, (value, found)
+        for entry in (path, "browser"):
+            assert findings(_at(path, value), context=context, unlocked=[entry]) == [], (value, entry)
+    assert [f.kind for f in findings(_at(path, "${X}"), context=context, unlocked=[path])] == [LOCKED]
+    assert allowed.unlock_problem(path) is None
+    assert allowed.SET_WHEN_EMPTY <= {allowed.split(key) for key in allowed.UNCLASSIFIED_KNOWN}
+
+
+def test_every_mention_in_a_message_past_the_bots_connection_is_nobodys_to_open_for_a_member_profile():
+    key = "discord.allow_all_mentions_in_direct_sends"
+    for value in (False, None, "", [], {}):
+        assert findings(_at(key, value), context=CTX) == [], value
+    for value in (True, "true", "false", 1, 0, {"enabled": False}):
+        (found,) = findings(_at(key, value), context=CTX, unlocked=["discord", key])
+        assert (found.path, found.kind) == (key, LOCKED), (value, found)
+    assert "is locked" in allowed.unlock_problem(key)
