@@ -829,15 +829,15 @@ func TestTidyKeepsWhatItCannotRemove(t *testing.T) {
 }
 
 // TestTidyLeavesARun: a run in progress is not what Tidy is for, and without
-// anything left it does not touch the directory.
+// anything left it does not touch the directory, once the catalog knows it.
 func TestTidyLeavesARun(t *testing.T) {
 	f := newPackFixture(t)
 	f.seed(t, 12)
 	if kept, err := Tidy(context.Background(), f.options(testHooks{})); err != nil || kept == nil {
 		t.Fatal(kept, err)
 	}
-	if _, err := os.Stat(filepath.Join(f.dir, markerName)); !os.IsNotExist(err) {
-		t.Errorf("Tidy used the directory: %v", err)
+	if kept, err := Tidy(context.Background(), Options{Pool: f.pool, Dir: filepath.Join(f.dir, "nope")}); err != nil || kept == nil {
+		t.Errorf("Tidy used the directory: %v %v", kept, err)
 	}
 	res := f.pack(t, testHooks{after: func(n int, _ attempt) error {
 		if n == 3 {
@@ -859,10 +859,10 @@ func TestTidyLeavesARun(t *testing.T) {
 // stays. A day with a damaged file stays whole, a day nobody packed goes.
 func TestJanitorDropsThroughTheFile(t *testing.T) {
 	f := newPackFixture(t)
-	ids := f.seed(t, 12) // and a row in each neighbour
+	ids := f.seed(t, 12)
+	f.alone(t)
 	res := f.pack(t, testHooks{})
 	late := f.row(t, packDay.Add(time.Hour), 1)
-	f.exec(t, `INSERT INTO context_call_archive (created_at, pipeline, scopes) VALUES (now(), 'pk', '{pk-a}')`)
 	days := int(time.Since(packDay)/(24*time.Hour)) - 2
 	if days < 1 {
 		t.Skip("the day is too young for a retention")
@@ -883,7 +883,7 @@ func TestJanitorDropsThroughTheFile(t *testing.T) {
 		}
 		return rec.Stats()
 	}
-	if s := janitor(); s.DaysKept != 1 || s.ChunksDropped != 2 {
+	if s := janitor(); s.DaysKept != 1 || s.ChunksDropped != 0 {
 		t.Errorf("with a damaged file: %+v", s)
 	}
 	f.once(t, append(slices.Clone(ids), late))

@@ -77,6 +77,26 @@ func PackCommand(day time.Time) string {
 	return fmt.Sprintf(`ctx manage call-archive-offload '' '{"day":"%s","drop":false}'`, day.UTC().Format(time.DateOnly))
 }
 
+// EntryOfDay: the entry f of the catalog says what became of its day, so that the day does
+// not go as one that nobody packed: a file has it, had it, or is owed. Of the parts behind
+// the first a packing entry is only a note of late rows, and an expired file was given up.
+const EntryOfDay = `(f.state IN ('packed', 'cold', 'empty') OR f.state = 'packing' AND f.part = 1)`
+
+// GiveUpSQL takes the UTC day that begins at day out of the table for good, and its entry
+// as one that is owed a file, whose attempt is as said, out of the catalog. The erase lock
+// comes first, as for everything that moves a day, and the entry last: the janitor asks for
+// it behind the chunk (record, dropUnpacked). The statement can be older than what became
+// of the day, so behind the lock it asks as the janitor does, and any other entry keeps the
+// day: a file can have it by now, and not the rows that came after it. The catalog is closed
+// to writers before that look (SHARE), as by the janitor, so a run that takes the day up is
+// seen, or comes when the day is gone, and finds no row. Whoever has the entry locked, to
+// publish or to clear its attempt, waits for one of these locks: the entry is left to that
+// run then, which finds the day gone.
+func GiveUpSQL(day time.Time, attempt string) string {
+	from, to := day.UTC().Format(time.DateOnly), day.UTC().AddDate(0, 0, 1).Format(time.DateOnly)
+	return fmt.Sprintf(`BEGIN ISOLATION LEVEL READ COMMITTED; SELECT pg_advisory_xact_lock(hashtext('ctx:archive-erase'), 0); LOCK TABLE context_call_archive_cold IN SHARE MODE; SELECT drop_chunks('context_call_archive', newer_than => timestamptz '%[1]sZ', older_than => timestamptz '%[2]sZ') WHERE NOT EXISTS (SELECT 1 FROM context_call_archive_cold f WHERE f.range_start < '%[2]sZ' AND f.range_end > '%[1]sZ' AND `+EntryOfDay+` AND (f.state = 'packing' AND f.attempt %[3]s) IS NOT TRUE); DELETE FROM context_call_archive_cold WHERE id IN (SELECT id FROM context_call_archive_cold WHERE state = 'packing' AND attempt %[3]s AND part = 1 AND range_start = '%[1]sZ' FOR UPDATE SKIP LOCKED); COMMIT`, from, to, attempt)
+}
+
 // adoptCommand says what a directory has that the catalog does not know, and with -apply
 // enters it there (cold.Adopt).
 const adoptCommand = `ctx-callarchive adopt -cold-dir <its directory>`
@@ -100,7 +120,7 @@ func (d *OwedArchiveDay) Explain(directory bool, kept map[string]callarchive.Kep
 	}
 	// The way of docs/operations.md for a day that cannot be packed any more.
 	giveUp := func(attempt string) string {
-		return fmt.Sprintf("To give the day up, so that it goes for its age or size and NO copy of it is left that the catalog knows: DELETE FROM context_call_archive_cold WHERE state = 'packing' AND attempt %s AND part = 1 AND range_start = '%sZ'", attempt, d.Day.UTC().Format(time.DateOnly))
+		return "To give the day up, so that it leaves the table now and NO copy of it is left that the catalog knows: " + GiveUpSQL(d.Day, attempt)
 	}
 	switch file := kept[attempt]; {
 	case file.File != "" && !d.inTable:

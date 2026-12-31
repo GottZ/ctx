@@ -69,6 +69,7 @@ func TestADayThatWasToBePackedStays(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newPackFixture(t)
 			ids := f.seed(t, 12)
+			f.alone(t)
 			f.row(t, packDay.AddDate(0, 0, 10), 1)
 			slices.Sort(ids)
 			o := f.options(testHooks{})

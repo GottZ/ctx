@@ -132,6 +132,15 @@ func (f *packFixture) seed(t testing.TB, n int) (ids []string) {
 	return ids
 }
 
+// alone leaves packDay as the one old day of the table, beside the running one: another
+// would be due as well, and no file has it.
+func (f *packFixture) alone(t testing.TB) {
+	t.Helper()
+	f.exec(t, `SELECT drop_chunks('context_call_archive', older_than => $1::timestamptz)`, packDay)
+	f.exec(t, `SELECT drop_chunks('context_call_archive', newer_than => $1::timestamptz, older_than => date_trunc('day', now(), 'UTC'))`, packDay.AddDate(0, 0, 1))
+	f.row(t, time.Now(), 0)
+}
+
 func (f *packFixture) options(h testHooks) Options {
 	return Options{Pool: f.pool, Dir: f.dir, Memory: 64 << 20, test: h}
 }
