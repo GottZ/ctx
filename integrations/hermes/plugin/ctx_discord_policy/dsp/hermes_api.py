@@ -36,8 +36,8 @@ profile's plugins, which Hermes' gateway does with the same call),
 ``speech.transcription.settings.BUILTIN_STT_PROVIDERS``, ``speech.command_provider.BUILTIN_TTS_PROVIDERS``,
 ``tools.transcription_common.BUILTIN_STT_PROVIDERS`` and ``tools.tts_tool.BUILTIN_TTS_PROVIDERS``
 (:func:`builtin_speech_providers`: Hermes' own speech providers), and ``hermes_cli.left_core_migration.LEFT_CORE``,
-``hermes_cli.left_core_migration.feature_in_use`` and ``hermes_cli.left_core_migration.retired_platform_keys``
-(:func:`left_core_installs`, :func:`left_core_platforms`, :func:`platform_env_names`: the features that left Hermes' core,
+``hermes_cli.left_core_migration.feature_in_use`` (:func:`left_core_installs`, :func:`left_core_platforms`,
+:func:`platform_env_names`: the features that left Hermes' core,
 which Hermes installs into a home that uses one, and the platforms among them), and
 ``hermes_cli.left_core_migration.migrate`` (on 0.23.2 the module above: its ``_read_config``, ``_marked``,
 ``_predates_split``, ``_INSTALLED_KEY``, ``_DEFAULT_INSTALLED_KEY`` and the names ``_pending``'s code refers to;
@@ -1379,7 +1379,7 @@ def platform_names() -> frozenset[str]:
     """Every name the running Hermes takes as a platform (as ``Platform(key)`` compares keys: stripped, lower case),
     read anew on each call: ``gateway.config.Platform``'s members, the bundled platform plugins its ``_missing_``
     accepts by directory and by manifest name (:func:`bundled_platforms`), the platforms that left core and the keys
-    they were configured under (``hermes_cli.left_core_migration``: ``LEFT_CORE``, ``retired_platform_keys``) and the
+    they were configured under (``hermes_cli.left_core_migration.LEFT_CORE``) and the
     names Hermes' platform registry knows in this process's scope (``registered_names``). Each source is read alone,
     and one that cannot be read adds nothing (the allowlist keeps its own reviewed list and locks ``enabled``,
     ``token``, ``api_key`` and a ``gateway.<name>`` block of a name it does not know). Empty without Hermes."""
@@ -1460,30 +1460,50 @@ def bundled_platforms() -> tuple[frozenset[str], dict[str, str]]:
     return frozenset(dirs), aliases
 
 
-def left_core_platforms() -> Optional[frozenset[str]]:
-    """The platforms that left the running Hermes' core for a catalog plugin
-    (``hermes_cli.left_core_migration.LEFT_CORE``, ``platform`` of each row: empty for a feature that is no platform). Empty
-    where this Hermes has no such table (or no Hermes), None where it has one and cannot say: also where a row has no field
-    of that name, which says nothing about its platform."""
+# What the plugin reads of each row of Hermes' left-core table, there on every Hermes from 0.23.2 on: a text, several texts.
+_LEFT_CORE_TEXT = ("plugin", "platform", "plugin_key")
+_LEFT_CORE_TEXTS = ("plugin_names", "enable_env", "secret_env", "private_env", "providers")
+
+
+def _left_core_rows() -> tuple[Any, ...]:
+    """The features that left the running Hermes' core for a catalog plugin (``hermes_cli.left_core_migration.LEFT_CORE``), for
+    every reader here. Empty without Hermes. Raises :class:`LeftCoreUnknown` where Hermes is there and they cannot be read
+    from it: no such module or table (every Hermes from 0.23.2 on has one), a row without a field the plugin reads or with
+    another kind of value in it, or no row that names a platform. The member-profile check then has a finding
+    (:func:`left_core_installs`), so a reader that only adds names goes on without them."""
     try:
         from hermes_cli.left_core_migration import LEFT_CORE
-        return frozenset(str(row.platform) for row in LEFT_CORE if row.platform)
-    except ModuleNotFoundError as exc:
-        return frozenset() if exc.name in ("hermes_cli", "hermes_cli.left_core_migration") else None
-    except Exception:
+        rows = tuple(LEFT_CORE)
+        for row in rows:
+            fields = [(getattr(row, name),) for name in _LEFT_CORE_TEXT] + [getattr(row, name) for name in _LEFT_CORE_TEXTS]
+            if not all(isinstance(f, (tuple, list, frozenset)) and all(type(text) is str for text in f) for f in fields):
+                raise TypeError("a row of LEFT_CORE holds another kind of value")
+        if not any(row.platform.strip() for row in rows):
+            raise ValueError("no row of LEFT_CORE names a platform")
+    except Exception as exc:
+        missing = isinstance(exc, ModuleNotFoundError) and exc.name in ("hermes_cli", "hermes_cli.left_core_migration")
+        if missing and not hermes_available():
+            return ()
+        raise LeftCoreUnknown(True, exc) from exc
+    return rows
+
+
+def left_core_platforms() -> Optional[frozenset[str]]:
+    """The platforms that left the running Hermes' core (:func:`_left_core_rows`, ``platform``: empty for a feature that is
+    no platform). None where that cannot be read from Hermes. Empty without Hermes."""
+    try:
+        return frozenset(row.platform.strip().lower() for row in _left_core_rows() if row.platform.strip())
+    except LeftCoreUnknown:
         return None
 
 
 def _left_core_platform_names() -> set[str]:
-    """The platforms of Hermes' left-core rows and the keys they were configured under while bundled."""
-    names = set(left_core_platforms() or ())
+    """The platforms of Hermes' left-core rows and the keys they were configured under while bundled (folder, manifest)."""
     try:
-        from hermes_cli.left_core_migration import retired_platform_keys
-        for key, value in retired_platform_keys().items():
-            names |= {str(key), str(value)}
-    except Exception:
-        pass
-    return names
+        return {name for row in _left_core_rows() if row.platform
+                for name in (row.platform, row.plugin_key.rpartition("/")[2], *row.plugin_names)}
+    except LeftCoreUnknown:
+        return set()
 
 
 @once
@@ -1517,14 +1537,9 @@ def platform_env_names() -> frozenset[str]:
         names |= {str(n) for n in platform_registry.required_env_names() if isinstance(n, str)}
     except Exception:
         pass
-    try:
-        from hermes_cli.left_core_migration import LEFT_CORE
-        for row in LEFT_CORE:
-            if getattr(row, "platform", ""):
-                for key in ("enable_env", "secret_env", "private_env"):
-                    names |= {str(n) for n in (getattr(row, key, None) or ()) if isinstance(n, str)}
-    except Exception:
-        pass
+    with contextlib.suppress(LeftCoreUnknown):
+        names |= {name for row in _left_core_rows() if row.platform
+                  for name in (*row.enable_env, *row.secret_env, *row.private_env)}
     return frozenset(names | _catalog_platform_default_env(root / "plugin-catalog"))
 
 
@@ -1635,9 +1650,9 @@ def catalog_default_written(default: Any) -> bool:
 
 
 class LeftCoreUnknown(RuntimeError):
-    """Hermes has a left-core migration and :func:`left_core_installs` cannot say what it would install into a home:
+    """:func:`left_core_installs` cannot say what Hermes would install into a home:
     ``api`` where this plugin version does not fit that Hermes (a name it imports is missing, the predicate's
-    signature differs, a row lacks its fields, or the module does not import), else Hermes' own predicate failed
+    signature differs, its rows cannot be read, or the module is not there or does not import), else Hermes' own predicate failed
     reading the home. ``cause`` is the exception (for the log; the finding names its type only)."""
 
     def __init__(self, api: bool, cause: BaseException) -> None:
@@ -2723,24 +2738,21 @@ def left_core_installs(home: Path) -> list[tuple[str, str]]:
     environment) where Hermes' own records in the home do not rule the install out (:func:`_left_core_ruled_out`).
     Hermes installs such a plugin at the next agent start there (``agent/agent_init.py:_load_tools``, also in a
     member's routed turn) and for every served profile at gateway start (``gateway/run_startup.py:
-    recover_left_core_in``). ``[]`` where this Hermes has no such mechanism (or no Hermes). Raises
-    :class:`LeftCoreBlocked`, before Hermes is asked, where a file of the home its reading opens is no regular file
-    (:func:`left_core_unreadable`), and :class:`LeftCoreUnknown` where it has one and cannot answer, by cause."""
+    recover_left_core_in``). ``[]`` without Hermes. Raises :class:`LeftCoreBlocked`, before Hermes is asked, where a file of
+    the home its reading opens is no regular file (:func:`left_core_unreadable`), and :class:`LeftCoreUnknown`, by cause,
+    where Hermes cannot answer or its rows cannot be read (:func:`_left_core_rows`)."""
+    table = _left_core_rows()
+    if not table:
+        return []
     try:
-        from hermes_cli.left_core_migration import LEFT_CORE, feature_in_use
-    except ModuleNotFoundError as exc:
-        # only the module itself missing means this Hermes has no such mechanism; a name it lacks, or an import of its
-        # own that fails, is a Hermes that has one and cannot answer
-        if exc.name in ("hermes_cli", "hermes_cli.left_core_migration"):
-            return []
-        raise LeftCoreUnknown(True, exc) from exc
+        from hermes_cli.left_core_migration import feature_in_use
     except Exception as exc:
         raise LeftCoreUnknown(True, exc) from exc
     unreadable = left_core_unreadable(Path(home))
     if unreadable:
         raise LeftCoreBlocked(unreadable)
     try:
-        rows = [(row, str(row.plugin), str(getattr(row, "label", "") or row.plugin)) for row in LEFT_CORE]
+        rows = [(row, str(row.plugin), str(getattr(row, "label", "") or row.plugin)) for row in table]
         try:
             import inspect
 
@@ -2803,17 +2815,17 @@ def left_core_providers(home: Path) -> list[PluginProvider]:
     (``hermes_cli.left_core_migration.LEFT_CORE``, the rows with ``providers``: Google and GitHub Copilot on main
     7945d567ccb), each with whether Hermes counts the profile whose home is ``home`` as using it (``feature_in_use``, the
     home's files only). Without its plugin such a name resolves to no provider (``provider_left_core``: no other source
-    may stand in for it). ``[]`` where this Hermes has no such table, and where it cannot answer
-    (:func:`left_core_installs`, asked before, says so: a finding of its own)."""
+    may stand in for it). ``[]`` where Hermes cannot answer (a finding of :func:`left_core_installs`, asked before)."""
     try:
-        from hermes_cli.left_core_migration import LEFT_CORE, feature_in_use
+        table = _left_core_rows()
+        from hermes_cli.left_core_migration import feature_in_use
     except Exception:
         return []
     if left_core_unreadable(Path(home)):
         return []
     out = []
     try:
-        for row in LEFT_CORE:
+        for row in table:
             names = frozenset(str(n).strip().lower() for n in getattr(row, "providers", ()) or ())
             if names:
                 env = frozenset(str(n) for key in ("secret_env", "private_env") for n in getattr(row, key, ()) or ())
@@ -3373,7 +3385,7 @@ def managed_env_values() -> Optional[dict[str, str]]:
     try:
         from hermes_cli.managed_scope import load_managed_env
     except ImportError:
-        return {}
+        return None if hermes_available() else {}
     try:
         return {str(k): str(v) for k, v in (load_managed_env() or {}).items()}
     except Exception:

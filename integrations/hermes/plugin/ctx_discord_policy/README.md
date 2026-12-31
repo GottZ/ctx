@@ -232,7 +232,11 @@ adds keeps member profiles closed until it is classified. A profile passes only 
   home never ran the feature in Hermes' core (for the few features with a version they left core at: a config stamped
   at or above it, or for a Hermes Labs feature no stamp). A plugin folder in the home, a failed install or
   `security.allow_lazy_installs` do not count: each can change without the file. The check asks Hermes
-  (`hermes_cli/left_core_migration`) and names each feature it would install with what selects it;
+  (`hermes_cli/left_core_migration`) and names each feature it would install with what selects it. Where it cannot read
+  from Hermes which features left its core, every member profile fails. The toolset
+  `hermes-<platform>` of a platform that Hermes says is not in its core is refused in `toolsets` and in another platform's row
+  of `platform_toolsets`, whatever the file rules out (not that of Weixin and WeCom, which Hermes does not count), and where
+  the check cannot read from Hermes which these are, every `hermes-<name>` there but `hermes-cli`;
 - **the plugin itself runs there**: its copy is installed in the member profile's home (`plugins/ctx_discord_policy`
   with its `plugin.yaml` and `__init__.py`, as `hermes -p <profile> plugins install` places it, or a link to such a
   folder) and enabled there (`plugins.enabled` names it exactly as written, `plugins.disabled` does not), in the file
@@ -1777,7 +1781,7 @@ Tested on Linux only.
   (`agent.secret_scope`) to find server members and user names on Discord when you add an operator
   (`member_search: off` turns that off), and the dashboard's public URL (`HERMES_DASHBOARD_PUBLIC_URL` or
   `dashboard.public_url`) for its origin check.
-- **Thirty-five names outside Hermes' published plugin API** (`hermes_cli/data/plugin_api.json`), all in
+- **Thirty-four names outside Hermes' published plugin API** (`hermes_cli/data/plugin_api.json`), all in
   `dsp/hermes_api.py` and all read-only but the two of one write; `hermes plugins validate` lists them as warnings:
   - `gateway.profile_routing`: the field list of its `ProfileRoute` and its `ROUTES_FOLLOW_CONFIG` flag
     (capability probe): the plugin uses a route's `history_backfill` field and live route reloading as soon as
@@ -1806,11 +1810,10 @@ Tested on Linux only.
     (`tools.transcription_common.BUILTIN_STT_PROVIDERS` and `tools.tts_tool.BUILTIN_TTS_PROVIDERS` on 0.23.2):
     Hermes' own speech providers, so a member profile names only one the running Hermes ships; where they cannot be
     read, the plugin's reviewed lists count alone;
-  - `hermes_cli.left_core_migration.LEFT_CORE`, `hermes_cli.left_core_migration.feature_in_use` and
-    `hermes_cli.left_core_migration.retired_platform_keys`: the features that left Hermes' core and Hermes' own reading
-    of whether a home uses one (for such a home Hermes installs the feature's plugin by itself), asked for each member
-    profile's home, and the platforms among them; there is no public way to ask what Hermes will install into a
-    profile; where it cannot answer, that is a finding;
+  - `hermes_cli.left_core_migration.LEFT_CORE` and `hermes_cli.left_core_migration.feature_in_use`: the features that
+    left Hermes' core and Hermes' own reading of whether a home uses one (for such a home Hermes installs the feature's
+    plugin by itself), asked for each member profile's home, and the platforms among them; there is no public way to ask
+    what Hermes will install into a profile; where it cannot answer, or the plugin cannot read them, that is a finding;
   - `hermes_cli.left_core_migration.migrate` (on 0.23.2 the module above): the records its installer reads before it
     installs (`_read_config`, `_marked`, `_predates_split`, `_INSTALLED_KEY`, `_DEFAULT_INSTALLED_KEY`), so a feature
     Hermes counts as used whose plugin it never installs there is no finding. A record counts only where the

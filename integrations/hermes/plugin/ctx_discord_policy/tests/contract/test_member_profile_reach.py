@@ -71,9 +71,6 @@ PLATFORM_BLOCKS = [
     # Platform(key) compares stripped and lower case: gateway.Discord is Discord's block
     ("gateway_key_in_another_case", {"gateway": {"Discord": {"enabled": True}}}, "discord",
      ["gateway.Discord", "gateway"], {"gateway.Discord.enabled"}),
-    # a bundled platform plugin's manifest name names its directory's platform (Platform._missing_)
-    ("gateway_key_by_manifest_name", {"gateway": {"Irc-Platform": {"enabled": True}}}, "irc",
-     ["gateway.Irc-Platform"], {"gateway.Irc-Platform.enabled"}),
     # credentials alone: Teams' is_connected accepts them, the plugin-enable pass switches Teams on
     ("credentials_in_a_top_level_block", {"teams": {"client_id": "a", "client_secret": "b", "tenant_id": "c"}},
      "teams", ["teams"], {"teams.client_id", "teams.client_secret", "teams.tenant_id"}),
@@ -98,6 +95,36 @@ def test_red_a_platform_block_switches_a_bot_on_by_any_key_hermes_reads_and_the_
     assert platform in _enabled_platforms(w, 431)                       # the gap: a bot of the member profile's own
     result = _check(w, unlocked)
     assert {(f.path, f.kind) for f in result.findings} == {(p, "locked") for p in paths}, result.problems
+
+
+def test_red_a_platform_block_by_any_manifest_name_of_the_running_hermes_is_refused(hermes, tmp_path, monkeypatch):
+    """A bundled platform plugin's manifest name names its directory's platform (``Platform._missing_``: ``Irc-Platform`` is
+    IRC): for every one the running Hermes ships, ``gateway.<manifest name>`` in another case switches the platform on, and
+    the check refuses it. The manifest name of a platform that left core (``retired_platform_keys``) switches none on
+    without its plugin, and is refused all the same."""
+    from gateway.config import Platform
+
+    _test_home(tmp_path, monkeypatch)
+    w = build_world(hermes, tmp_path, monkeypatch)
+    shipped = dict(Platform._scan_bundled_plugin_platforms()[1])
+    try:
+        from hermes_cli.left_core_migration import retired_platform_keys
+        left = {key: value for key, value in retired_platform_keys().items() if key.endswith("-platform")}
+    except ImportError:
+        left = {}
+    assert shipped and "irc-platform" in {**shipped, **left} and not set(shipped) & set(left)
+    before = _enabled_platforms(w, 432)
+    own = dict(_member_plain(w)["gateway"])                             # what the plugin prepares there stays
+    paths = {}
+    for number, (key, platform) in enumerate(sorted({**shipped, **left}.items())):
+        paths[f"gateway.{key.title()}.enabled"] = key
+        _edit_member_config(w, lambda doc: doc.update(gateway={**own, key.title(): {"enabled": True}}))
+        on = _enabled_platforms(w, 7000 + number) - before
+        assert on == ({platform} - before if key in shipped else set()), (key, on)   # the gap: a bot of the profile's own
+    _edit_member_config(w, lambda doc: doc.update(gateway={**own, **{key.title(): {"enabled": True} for key in paths.values()}}))
+    result = _check(w, ["gateway", *(f"gateway.{key.title()}" for key in paths.values())])
+    assert {(f.path, f.kind) for f in result.findings} == {(path, "locked") for path in paths}, result.problems
+    hermes.write_report("manifest-names", {"shipped": sorted(shipped), "left_core": sorted(left)})
 
 
 # ── top-level blocks under a key Hermes does not read ─────────────────────────────────────────────────────
@@ -333,13 +360,13 @@ def test_red_what_hermes_counts_as_use_of_a_feature_that_left_its_core_is_refuse
 
 @pytest.mark.parametrize("stamp", ["before", "current"])
 @pytest.mark.parametrize("place", ["another platform's row", "toolsets"])
-@pytest.mark.parametrize("platform", ["raft", "simplex", "sms"])
+@pytest.mark.parametrize("platform", ["raft", "simplex", "sms", "irc"])
 def test_the_toolset_of_a_platform_is_refused_where_the_platform_left_hermes_core_and_only_there(
         hermes, tmp_path, monkeypatch, platform, place, stamp):
     """``hermes-<platform>`` selected for the command line or in ``toolsets``. Where Hermes' core ships the platform (0.23.2
     to 1.1.2) that is a toolset of its own: a member profile with it passes. Where the platform left core (main since
-    config version 66), Hermes counts it as use of the platform's plugin: refused, whatever the operator allows, also
-    where the profile's stamp rules out that Hermes installs the plugin."""
+    config version 66, IRC since 68), Hermes counts it as use of the platform's plugin: refused, whatever the operator
+    allows, also where the profile's stamp rules out that Hermes installs the plugin."""
     _test_home(tmp_path, monkeypatch)
     w = build_world(hermes, tmp_path, monkeypatch)
     row = _rows().get(platform)

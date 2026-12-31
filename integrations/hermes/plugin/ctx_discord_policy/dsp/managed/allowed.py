@@ -46,7 +46,7 @@ commit; the per-key reasoning is in the four classification reports of the 4.1.0
 ``tests/contract/test_config_keys.py`` checks that every key of the tested Hermes' ``DEFAULT_CONFIG`` (and every
 subkey of a mixed block) is classified here, and that every key and default value of it, at any depth, is one this
 classification was checked against (``tests/contract/hermes_defaults.json`` names each Hermes, ``refs``: 0.23.2, 1.0.4 to
-1.0.6, 1.0.8, 1.1.0 to 1.1.2 and main up to 733cb93ef362).
+1.0.6, 1.0.8, 1.1.0 to 1.1.2 and main up to cfa7979e4503).
 """
 
 from __future__ import annotations
@@ -116,7 +116,7 @@ class Context:
     ``Required.where_known``; empty without Hermes, None where Hermes cannot say), what
     says why the folder ``browser.user_data_dir`` names is refused (``browser_folder``: ``restricted.browser_folder_problem``
     for the profile's home; None: the folder is not looked at), and the platforms that left this Hermes' core
-    (``left_core``, for :data:`LEFT_CORE_LATER`; None where it is not known: then each of those names counts)."""
+    (``left_core``, for :func:`left_core_toolset`; None where it is not known: then every ``hermes-<name>`` counts)."""
     workspace: Optional[str] = None
     platform_plugins: frozenset[str] = frozenset()
     platforms: frozenset[str] = frozenset()
@@ -303,18 +303,32 @@ _INSTALLS = ("Hermes counts that as use of a feature that left its core and inst
              "itself at the next agent or gateway start (hermes_cli/left_core_migration), code and tools no operator "
              "moved there")
 # Toolsets whose selection Hermes counts as use (``spotify_in_use``, ``homeassistant_in_use``, ``platform_in_use``'s
-# ``toolsets``, main 6cc1b6f55310; 0.23.2 to 1.1.2 a subset): selected in a row of ``platform_toolsets`` or in
+# ``toolsets``, main cfa7979e4503; 0.23.2 to 1.1.2 a subset): selected in a row of ``platform_toolsets`` or in
 # the top-level ``toolsets`` list. Name -> the platform whose own row Hermes does not count ("" for none:
-# ``_toolset_listed(own_platform=...)``).
+# ``_toolset_listed(own_platform=...)``). These count on every Hermes; the ``hermes-<platform>`` of any other platform counts
+# where the running Hermes' own rows name the platform (``Context.left_core``, :func:`left_core_toolset`).
 LEFT_CORE_TOOLSETS: dict[str, str] = {
     "spotify": "", "homeassistant": "homeassistant", "hermes-homeassistant": "homeassistant",
     "yuanbao": "yuanbao", "hermes-yuanbao": "yuanbao", "hermes-qqbot": "qqbot", "hermes-dingtalk": "dingtalk",
-    "feishu_doc": "feishu", "feishu_drive": "feishu", "hermes-feishu": "feishu",
-    "hermes-raft": "raft", "hermes-simplex": "simplex", "hermes-sms": "sms"}
-# Those of platforms that left core after 1.1.2 (main 2f7ebc8b332e, ``_labs_platform``). Where the running Hermes' core still
-# ships the platform the name is a toolset of its own and passes: counted only where its rows name it (``Context.left_core``).
-LEFT_CORE_LATER = frozenset({"hermes-raft", "hermes-simplex", "hermes-sms"})
+    "feishu_doc": "feishu", "feishu_drive": "feishu", "hermes-feishu": "feishu"}
+# The platforms that left core whose ``hermes-<platform>`` Hermes does not count (``weixin_in_use``, ``wecom_in_use``,
+# ``wecom_callback_in_use`` read no toolset).
+LEFT_CORE_NOT_COUNTED = frozenset({"weixin", "wecom", "wecom_callback"})
 _NAME_PART = re.compile(r"[A-Za-z0-9_.-]+")
+
+
+def left_core_toolset(name: str, left_core: Optional[frozenset[str]]) -> Optional[str]:
+    """The platform whose own row Hermes does not count ("" for none) where the toolset ``name`` is use of a feature that
+    left its core, None where it is not: a name of :data:`LEFT_CORE_TOOLSETS`, or the ``hermes-<platform>`` of a platform
+    in ``left_core`` (``Context.left_core``). Where Hermes' core ships the platform, that name is a toolset of its own and
+    passes. Where ``left_core`` is not known (None), any ``hermes-<name>`` counts but ``hermes-cli``, the command line's."""
+    if name in LEFT_CORE_TOOLSETS:
+        return LEFT_CORE_TOOLSETS[name]
+    platform = name.removeprefix("hermes-")
+    if platform == name:
+        return None
+    left = platform != "cli" if left_core is None else platform in left_core - LEFT_CORE_NOT_COUNTED
+    return platform if left else None
 
 
 def _toolset_names(value: Any) -> Optional[list[str]]:
@@ -353,8 +367,7 @@ def _left_core_toolsets(path: Path_, value: Any, ctx: Context) -> Optional[str]:
         return ("is text Hermes' toolset parser cannot take apart (a list literal it fails on): whether it names a "
                 "toolset of a feature that left Hermes' core, whose plugin Hermes then installs into the profile by "
                 "itself, cannot be known; write it as a YAML list")
-    hit = sorted({n for n in (_text(v) for v in names) if n in LEFT_CORE_TOOLSETS and LEFT_CORE_TOOLSETS[n] != row
-                  and (n not in LEFT_CORE_LATER or ctx.left_core is None or LEFT_CORE_TOOLSETS[n] in ctx.left_core)})
+    hit = sorted({n for n in (_text(v) for v in names) if left_core_toolset(n, ctx.left_core) not in (None, row)})
     return f"names {', '.join(hit)}: {_INSTALLS}" if hit else None
 
 
