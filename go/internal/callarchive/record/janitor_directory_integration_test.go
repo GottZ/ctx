@@ -106,6 +106,31 @@ func TestNoDayGoesWithoutAFile(t *testing.T) {
 	}
 }
 
+// TestAChunkOfDaysIsGivenUpAsAWhole: a chunk that is longer than a day, which only an
+// operator can make, stays until each of its days was given up, with the rows of all.
+func TestAChunkOfDaysIsGivenUpAsAWhole(t *testing.T) {
+	ctx := context.Background()
+	f := newCatalogFixture(t, true, 3)
+	f.exec(t, `SELECT set_chunk_time_interval('context_call_archive', interval '2 days')`)
+	f.exec(t, `INSERT INTO context_call_archive (created_at, pipeline, scopes, stored_bytes) VALUES ($1, 'jd', '{jd}', 10)`, day(60))
+	var start time.Time
+	var days int
+	if err := f.pool.QueryRow(ctx, `SELECT range_start, extract(day FROM range_end - range_start)::int FROM timescaledb_information.chunks WHERE hypertable_name = 'context_call_archive' ORDER BY range_start LIMIT 1`).Scan(&start, &days); err != nil || days != 2 {
+		t.Fatalf("a chunk of %d days (%v)", days, err)
+	}
+	f.exec(t, `DELETE FROM context_call_archive WHERE created_at < $1`, day(30))
+	f.exec(t, `INSERT INTO context_call_archive (created_at, pipeline, scopes, stored_bytes) SELECT $1::timestamptz + n * interval '1 day', 'jd', '{jd}', 10 FROM generate_series(0, 1) n`, start)
+	f.setPolicy(limits["by age"])
+	for given, left := range []int{3, 3, 1} { // days that have rows
+		if given > 0 {
+			testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: start.AddDate(0, 0, given-1), State: "expired", Rows: 1})
+		}
+		if s := f.janitor(t); len(f.ages(t)) != left {
+			t.Errorf("%d of 2 days given up: left %v, %+v", given, f.ages(t), s)
+		}
+	}
+}
+
 // TestADirectoryDoesNotKeepAnEmptyDay: nothing leaves unpacked with a chunk without rows.
 func TestADirectoryDoesNotKeepAnEmptyDay(t *testing.T) {
 	for name, limit := range limits {

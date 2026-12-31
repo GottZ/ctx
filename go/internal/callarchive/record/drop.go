@@ -99,8 +99,11 @@ const (
 	// but the rows that came after it are in none, as before its last row went.
 	filesOfSQL = `SELECT CASE WHEN bool_or(f.state = 'packed') THEN 'packed' WHEN bool_or(f.state <> 'packing') THEN 'late' ELSE 'owed' END
   FROM context_call_archive_cold f WHERE f.range_start < %[2]s AND f.range_end > %[1]s AND ` + store.EntryOfDay + ` HAVING count(*) > 0`
-	givenUpSQL = `EXISTS (SELECT 1 FROM context_call_archive_cold g WHERE g.range_start < %[2]s AND g.range_end > %[1]s AND g.state = 'expired')`
-	daysSQL    = `SELECT c.range_start, c.range_end, format('%%I.%%I', c.chunk_schema, c.chunk_name), coalesce(%s, '') FROM timescaledb_information.chunks c
+	// givenUpSQL: every part of the range [$1, $2) was given up. A chunk can be longer than a
+	// day, and goes as a whole: one day of it that nobody gave up keeps it.
+	givenUpSQL = `coalesce((SELECT range_agg(tstzrange(g.range_start, g.range_end)) @> tstzrange(%[1]s, %[2]s)
+  FROM context_call_archive_cold g WHERE g.range_start < %[2]s AND g.range_end > %[1]s AND g.state = 'expired'), false)`
+	daysSQL = `SELECT c.range_start, c.range_end, format('%%I.%%I', c.chunk_schema, c.chunk_name), coalesce(%s, '') FROM timescaledb_information.chunks c
  WHERE c.hypertable_schema = current_schema() AND c.hypertable_name = 'context_call_archive' ORDER BY c.range_end`
 )
 
