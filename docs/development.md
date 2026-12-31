@@ -86,7 +86,7 @@ bash go/gates.sh wave               # Gates selected by the diff (see "Gates by 
 bash coverage.sh                    # Go coverage across all suites (see Coverage below)
 ```
 
-`deadcode.sh` needs `go install golang.org/x/tools/cmd/deadcode@v0.50.0` (the same
+`deadcode.sh` needs `go install golang.org/x/tools/cmd/deadcode@v0.52.0` (the same
 pin the CI `lint` job installs). It also runs from `.hooks/pre-push` — as a hint,
 not a block, when the tool is missing locally. CI is the authority.
 
@@ -364,10 +364,10 @@ the exit code is the first red tier (1 quick, 2 wave, 3 full; 4/5 for `mutant`; 
 when an integration package found no room on the host, see below),
 and a red tier stops the run unless `--keep-going`. A step whose tool is missing
 is red: without `deadcode`, `uv` (the Python half), `shellcheck` (`selfcheck`) or
-`bun` its console line ends with `… not on PATH`. A missing tool of the selection
+`bun` its console line (for `deadcode` only while `CI` is unset) ends with `… not on PATH`. A missing tool of the selection
 itself (`awk`, `sort`, …) ends the run with 64 before any step. Logs go to
 `${CTX_GATES_LOG:-$TMPDIR/gates}`. The local `-race` and integration runs use a
-60 m timeout (a loaded dev host); CI's unit job allows 5 m per test binary, and
+60 m timeout (a loaded dev host); CI's unit job allows 12 m per test binary (18 m at night), and
 the race step warns when a package took longer than that.
 
 **When `full`:** before a release, when `go.mod` changes, or when you want the
@@ -375,7 +375,7 @@ complete list for a reason the trigger table does not know. It is the template,
 not a duty: **CI stays the authority** — every PR runs the whole matrix, the
 nightly runs the unit tests with `-race -covermode=atomic`, and the script never
 touches `ci.yml`. The Python conformance, the fuzzer, the heap gates and the CPU
-gates `-count=20` are local measurement steps that CI never runs.
+gates `-count=20` are local measurement steps; no pull request runs the Python half, the nightly does.
 
 **Shared build cache.** `GOCACHE` defaults to `<main checkout>/.gotmp/gocache-shared`
 when unset, so a new worktree does not build cold. The lint cache stays per

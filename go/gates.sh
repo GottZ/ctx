@@ -846,8 +846,8 @@ plan() {
   else skip integration "no package with a reason"; fi
   python=0; [ -n "${EXTRA[python]:-}" ] && python=1; [ "$st" = full ] && python=1
   if [ "$python" = 1 ]; then
-    if [ "$st" = full ]; then step 2 python "measurement (CI never runs it): full form" step_python
-    else step 2 python "measurement (CI never runs it): ${EXTRA_WHY[python]}; the rest of the package runs in its integration step" step_python -run '^TestConformancePython'; fi
+    if [ "$st" = full ]; then step 2 python "measurement (CI runs it only at night): full form" step_python
+    else step 2 python "measurement (CI runs it only at night): ${EXTRA_WHY[python]}; the rest of the package runs in its integration step" step_python -run '^TestConformancePython'; fi
   else skip python "no wire-facing file changed"; fi
   if [ -n "${EXTRA[differential]:-}" ] || [ "$st" = full ]; then
     fuzz=60s; { [ "$FINAL" = 1 ] || [ "$st" = full ]; } && fuzz=300s
