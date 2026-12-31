@@ -611,15 +611,23 @@ func testRelayCloseJoinsTheWriter(t *testing.T) {
 // the writer leaves run, within the time dispatch gives the same latency, a
 // canceled run's way back (PreemptReleaseTimeout: healthy in milliseconds).
 // Red with a close() or a writer's end that takes longer. close() waits in
-// join before the writer is released, so the path is the one without wait.
+// join before the writer is released, so the path is the one without wait. The
+// writer is parked where that test parks it, before its write, so what it does
+// after the release and what lifts the write cap are measured too.
 func TestRelayCloseReturnsInRealTime(t *testing.T) {
 	bound := dispatch.DefaultSettings().PreemptReleaseTimeout
 	base := testgoroutine.Take()
 	sw := newStreamWriter(httptest.NewRecorder(), Settings{}, func(error) {}, func() http.Header { return http.Header{} })
 	ctx, cancel := context.WithCancelCause(context.Background())
 	entered, release := make(chan struct{}), make(chan struct{})
-	write := func(b []byte) error { close(entered); <-release; return sw.frame(b) }
-	rl := newStreamRelay(time.Time{}, make([]byte, 1<<10), write, ctx.Done(), cancel, drainMeter{}, nil)
+	var once sync.Once
+	capAt := func(at time.Time) {
+		if !at.IsZero() {
+			once.Do(func() { close(entered); <-release })
+		}
+		sw.capWrites(at)
+	}
+	rl := newStreamRelay(time.Time{}, make([]byte, 1<<10), sw.frame, ctx.Done(), cancel, drainMeter{rate: 1024, window: time.Second}, capAt)
 	if err := rl.put([]byte(`{"parked":"chunk"}`)); err != nil {
 		t.Fatal(err)
 	}
