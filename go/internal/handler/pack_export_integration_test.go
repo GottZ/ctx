@@ -258,7 +258,7 @@ func TestPackExportDefault_Integration(t *testing.T) {
 		// What links_outward would have added (first>beside and the parent of
 		// first, beside), and the link of the refused leaky. The links to
 		// blocks above the ceiling and to the archived one are not counted:
-		// no flag admits them.
+		// links_outward would not write them.
 		packexport.CodeLinkOutside: 1, packexport.CodeParentOutside: 1, packexport.CodeLinkOfRefused: 2,
 	}
 	for code, n := range wantLeft {
