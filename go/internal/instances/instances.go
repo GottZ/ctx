@@ -56,35 +56,43 @@ var (
 // the highest migration this binary ships, cosineEnv its
 // config.CosineEnvOverrides, archiveDir whether it has archive.cold_dir.
 func NameSessions(schema int, cosineEnv []string, archiveDir bool) {
-	self, selfDir = rand.Text()[:idLen], archiveDir
-	_ = os.Setenv(envAppName, sessionName(self, schema, cosineEnv, archiveDir, os.Getenv(envAppName))) // fails for no name of this form
+	self, selfDir = newID(archiveDir), archiveDir
+	_ = os.Setenv(envAppName, sessionName(self, schema, cosineEnv, os.Getenv(envAppName))) // fails for no name of this form
 }
 
 // idLen is the length of the id in a name.
 const idLen = 8
 
-// The word of a name behind the variables: the process has a directory for the
-// call archive's files, or has none. A release before it says neither.
+// The first letter of an id: the process has a directory for the call archive's
+// files, or has none. The id of a release before it is all of rand.Text, which
+// has no small letter, so it says neither, whatever its operator named its
+// sessions: behind the variables such a release has the operator's text alone.
 const (
-	hasDir = "dir"
-	noDir  = "-"
+	hasDir = "d"
+	noDir  = "n"
 )
 
-// sessionName is "ctxd <id> v<schema> env=<variables> <directory>": those of
-// cosineEnv without their CTX_ prefix, nothing after the "=" when there are none,
-// and hasDir or noDir. Then comes what the operator named the sessions, as far as
-// it fits: behind the two that are always there, no text of the operator's reads
-// as one. A list of variables that is cut short still says that there are some.
-func sessionName(id string, schema int, cosineEnv []string, archiveDir bool, operator string) string {
+// newID makes up the id of a process that has a directory for the call archive's
+// files, or has none.
+func newID(archiveDir bool) string {
+	word := noDir
+	if archiveDir {
+		word = hasDir
+	}
+	return word + rand.Text()[:idLen-len(word)]
+}
+
+// sessionName is "ctxd <id> v<schema> env=<variables>": those of cosineEnv
+// without their CTX_ prefix, nothing after the "=" when there are none. Then
+// comes what the operator named the sessions, as far as it fits: behind the
+// "env=" that is always there, no text of the operator's reads as one. A list
+// of variables that is cut short still says that there are some.
+func sessionName(id string, schema int, cosineEnv []string, operator string) string {
 	short := make([]string, len(cosineEnv))
 	for i, v := range cosineEnv {
 		short[i] = strings.TrimPrefix(v, "CTX_")
 	}
-	name, dir := fmt.Sprintf("ctxd %s v%d env=%s", id, schema, strings.Join(short, ",")), " "+noDir
-	if archiveDir {
-		dir = " " + hasDir
-	}
-	name = name[:min(len(name), maxName-len(dir))] + dir
+	name := fmt.Sprintf("ctxd %s v%d env=%s", id, schema, strings.Join(short, ","))
 	if operator != "" {
 		name += " " + operator
 	}
@@ -206,8 +214,8 @@ func parse(name string) (id string, schema int, env []string, dir string, ok boo
 	if err != nil {
 		return "", 0, nil, "", false
 	}
-	if len(f) > 4 && (f[4] == hasDir || f[4] == noDir) {
-		dir = f[4]
+	if word := f[1][:1]; word == hasDir || word == noDir {
+		dir = word
 	}
 	list, ok := strings.CutPrefix(f[3], "env=")
 	if ok && list != "" {

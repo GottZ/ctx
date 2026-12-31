@@ -29,7 +29,7 @@ func TestSessionsSayWhatTheInstanceIs(t *testing.T) {
 	if keys := config.CosineScaleKeys(); len(keys) != 2 {
 		t.Errorf("cosine-scale keys = %v: set the variable of each here", keys)
 	}
-	want := regexp.MustCompile(`^ctxd [A-Z2-7]{8} v[0-9]+ env=SEMANTIC_FLOOR,RECALL_CHECK_EPSILON dir$`)
+	want := regexp.MustCompile(`^ctxd d[A-Z2-7]{7} v[0-9]+ env=SEMANTIC_FLOOR,RECALL_CHECK_EPSILON$`)
 	var names map[string]int
 	var listens int
 	for deadline := time.Now().Add(30 * time.Second); listens == 0 && time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {

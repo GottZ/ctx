@@ -28,10 +28,10 @@ func (f *catalogFixture) exec(t *testing.T, sql string, args ...any) {
 }
 
 // otherCtxd is a session of another instance, as its name says it (internal/instances).
-func (f *catalogFixture) otherCtxd(t *testing.T, directory string) {
+func (f *catalogFixture) otherCtxd(t *testing.T, id string) {
 	t.Helper()
 	c := f.pool.Config().ConnConfig.Copy()
-	c.RuntimeParams["application_name"] = "ctxd ABCD2345 v217 env= " + directory
+	c.RuntimeParams["application_name"] = "ctxd " + id + " v217 env="
 	conn, err := pgx.ConnectConfig(context.Background(), c)
 	if err != nil {
 		t.Fatal(err)
@@ -60,9 +60,9 @@ func TestNoDayGoesWithoutAFile(t *testing.T) {
 			"this instance's":             {true, func(*testing.T, *catalogFixture) {}, true, "this instance has /archive (archive.cold_dir)"},
 			"one the catalog knows":       {false, func(t *testing.T, f *catalogFixture) { f.exec(t, enterPlace, false) }, true, `the catalog knows /archive, and this instance has no archive.cold_dir. If there is to be no such directory any more, take it out of the catalog (ctx manage call-archive-store-retire '' '{"place":"/archive"}')`},
 			"one that is retired":         {false, func(t *testing.T, f *catalogFixture) { f.exec(t, enterPlace, true) }, false, ""},
-			"another ctxd's":              {false, func(t *testing.T, f *catalogFixture) { f.otherCtxd(t, "dir") }, true, "another one has: ctxd ABCD2345 (pid "},
-			"another ctxd's without one":  {false, func(t *testing.T, f *catalogFixture) { f.otherCtxd(t, "-") }, false, ""},
-			"another ctxd's, unsaid":      {false, func(t *testing.T, f *catalogFixture) { f.otherCtxd(t, "") }, false, ""},
+			"another ctxd's":              {false, func(t *testing.T, f *catalogFixture) { f.otherCtxd(t, "dBCD2345") }, true, "another one has: ctxd dBCD2345 (pid "},
+			"another ctxd's without one":  {false, func(t *testing.T, f *catalogFixture) { f.otherCtxd(t, "nBCD2345") }, false, ""},
+			"another ctxd's, unsaid":      {false, func(t *testing.T, f *catalogFixture) { f.otherCtxd(t, "ABCD2345") }, false, ""},
 			"retired here, and yet given": {true, func(t *testing.T, f *catalogFixture) { f.exec(t, enterPlace, true) }, true, "this instance has /archive"},
 			"the file was given up": {true, func(t *testing.T, f *catalogFixture) {
 				testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), State: "expired", Rows: 1})

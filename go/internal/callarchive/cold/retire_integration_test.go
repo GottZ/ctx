@@ -81,10 +81,13 @@ func TestAPlaceInUseIsNotRetired(t *testing.T) {
 			f.exec(t, `UPDATE context_call_archive_cold SET attempt = gen_random_uuid()`)
 		}, func(u store.ArchiveStoreUse) bool { return len(u.Files) == 1 && len(u.Attempts) == 1 }, "were stopped"},
 		"another ctxd with a directory": {func(t *testing.T, f *packFixture) {
-			t.Cleanup(f.called(t, "ctxd ABCD2345 v217 env= dir"))
-		}, func(u store.ArchiveStoreUse) bool { return len(u.Instances) == 1 }, "1 ctxd have archive.cold_dir, or do not say whether they have (ctxd ABCD2345 (pid"},
+			t.Cleanup(f.called(t, "ctxd dBCD2345 v217 env="))
+		}, func(u store.ArchiveStoreUse) bool { return len(u.Instances) == 1 }, "1 ctxd have archive.cold_dir, or do not say whether they have (ctxd dBCD2345 (pid"},
 		"a ctxd that does not say": {func(t *testing.T, f *packFixture) {
 			t.Cleanup(f.called(t, "ctxd ABCD2345 v217 env="))
+		}, func(u store.ArchiveStoreUse) bool { return len(u.Instances) == 1 }, "does not say whether it has one"},
+		"a ctxd that does not say, under a name of its operator's": {func(t *testing.T, f *packFixture) {
+			t.Cleanup(f.called(t, "ctxd ABCD2345 v217 env= -"))
 		}, func(u store.ArchiveStoreUse) bool { return len(u.Instances) == 1 }, "does not say whether it has one"},
 		"a run at work": {func(t *testing.T, f *packFixture) {
 			_, unlock, err := lockRun(ctx, f.pool)
