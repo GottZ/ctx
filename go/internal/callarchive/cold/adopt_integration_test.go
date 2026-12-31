@@ -96,8 +96,8 @@ func TestAdoptAfterARestore(t *testing.T) {
 	if _, err := Pack(ctx, g.options(testHooks{}), packDay.AddDate(0, 0, -3)); !errors.As(err, &no) || !strings.Contains(no.Reason, "belongs to another database") {
 		t.Fatalf("pack: %v", err)
 	}
-	if _, err := Tidy(ctx, g.options(testHooks{})); err != nil {
-		t.Fatal(err)
+	if _, err := Tidy(ctx, g.options(testHooks{})); !errors.As(err, &no) || !strings.Contains(no.Reason, "belongs to another database") {
+		t.Fatalf("the start of ctxd: %v", err)
 	}
 	g.exec(t, `DELETE FROM context_call_archive WHERE id = $1::uuid`, id)
 	// The refusal left the day owed a file, as it has since #934.

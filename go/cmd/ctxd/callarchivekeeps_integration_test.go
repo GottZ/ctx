@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -90,7 +91,7 @@ func (r *keepRig) owes(t *testing.T, when string, back int) {
 	if n := r.left(t, back); n != 5 {
 		t.Fatalf("%s: a janitor's run has left %d of 5 rows of the day that somebody wanted packed, and no file has them", when, n)
 	}
-	if len(s.OwedDays) != 1 || !s.OwedDays[0].Day.Equal(r.day(back)) || !strings.Contains(s.OwedDays[0].Reason, "archive.retention_days") || len(s.KeptDays) != 1 {
+	if len(s.OwedDays) != 1 || !s.OwedDays[0].Day.Equal(r.day(back)) || !strings.Contains(s.OwedDays[0].Reason, "archive.retention_days") || !slices.ContainsFunc(s.KeptDays, func(k record.KeptDay) bool { return k.Day.Equal(r.day(back)) }) {
 		t.Errorf("%s: the status: owed %+v, kept %+v", when, s.OwedDays, s.KeptDays)
 	} else if why := s.OwedDays[0].Reason; strings.HasPrefix(why, "the run at work has been silent since") != (r.w.Watch.Silent() != nil) {
 		t.Errorf("%s: the day waits because %s", when, why)
@@ -147,7 +148,7 @@ func (r *keepRig) ended(t *testing.T, reason string) {
 // does not answer when the packing asks whose it is, long before there is a file. The day
 // is due. No janitor takes it out of the table, not beside the silence, not when the call
 // has come back with an error, before it is in a file. A day that nobody wanted packed
-// goes as ever.
+// stays as well: the archive has a directory, also while that does not answer.
 func TestAPackingThatHangsBeforeItsFileKeepsItsDay(t *testing.T) {
 	r := newKeepRig(t, 45, 40, 39)
 	if _, err := r.w.Pack(context.Background(), r.day(45)); err != nil {
@@ -162,8 +163,8 @@ func TestAPackingThatHangsBeforeItsFileKeepsItsDay(t *testing.T) {
 	}
 	r.silentPack(t, 40)
 	r.owes(t, "beside the silence", 40)
-	if n := r.left(t, 39); n != 0 {
-		t.Errorf("%d rows are left of the day that nobody wanted packed", n)
+	if n := r.left(t, 39); n != 5 {
+		t.Errorf("%d of 5 rows are left of the day that nobody wanted packed, and no file has them", n)
 	}
 	w, err := os.OpenFile(marker, os.O_WRONLY, 0) // the call comes back, with nothing in the marker
 	if err != nil {

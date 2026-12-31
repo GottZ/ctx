@@ -9,7 +9,8 @@
 // events.NewPgxlistenListener). The name carries what does not change while
 // the process runs: an id, the highest migration it ships, and the
 // environment variables that set a cosine of the embedding model's space
-// (config.CosineEnvOverrides).
+// (config.CosineEnvOverrides), and whether it has a directory for the call
+// archive's files (archive.cold_dir, issue #698).
 //
 // A ctxd of a release before this name is told by its listener: the last
 // statement of that session is pgxlisten's `listen "ctx_…"`, for as long as it
@@ -42,21 +43,44 @@ const envAppName = "PGAPPNAME"
 // maxName is what PostgreSQL keeps of an application_name (NAMEDATALEN - 1).
 const maxName = 63
 
-// self is the id in this process's name, "" before NameSessions.
-var self string
+// self is the id in this process's name, "" before NameSessions; selfDir says
+// that it has a directory for the call archive's files.
+var (
+	self    string
+	selfDir bool
+)
 
 // NameSessions names the database sessions this process opens from now on.
 // ctxd calls it once, before its first connection; a child process inherits
 // the name with the environment and counts as the same instance. schema is
 // the highest migration this binary ships, cosineEnv its
-// config.CosineEnvOverrides.
-func NameSessions(schema int, cosineEnv []string) {
-	self = rand.Text()[:idLen]
+// config.CosineEnvOverrides, archiveDir whether it has archive.cold_dir.
+func NameSessions(schema int, cosineEnv []string, archiveDir bool) {
+	self, selfDir = newID(archiveDir), archiveDir
 	_ = os.Setenv(envAppName, sessionName(self, schema, cosineEnv, os.Getenv(envAppName))) // fails for no name of this form
 }
 
 // idLen is the length of the id in a name.
 const idLen = 8
+
+// The first letter of an id: the process has a directory for the call archive's
+// files, or has none. The id of a release before it is all of rand.Text, which
+// has no small letter, so it says neither, whatever its operator named its
+// sessions: behind the variables such a release has the operator's text alone.
+const (
+	hasDir = "d"
+	noDir  = "n"
+)
+
+// newID makes up the id of a process that has a directory for the call archive's
+// files, or has none.
+func newID(archiveDir bool) string {
+	word := noDir
+	if archiveDir {
+		word = hasDir
+	}
+	return word + rand.Text()[:idLen-len(word)]
+}
 
 // sessionName is "ctxd <id> v<schema> env=<variables>": those of cosineEnv
 // without their CTX_ prefix, nothing after the "=" when there are none. Then
@@ -89,6 +113,10 @@ type Others struct {
 	// BeforeReference are the named processes of a release before
 	// referenceSchema.
 	BeforeReference []string
+	// ArchiveDir are the processes with a directory for the call archive's files,
+	// ArchiveDirUnsaid the named ones of a release that does not say whether it
+	// has one; those in Older do not say it either.
+	ArchiveDir, ArchiveDirUnsaid []string
 }
 
 // referenceSchema is the migration from which a ctxd holds the vectors its
@@ -128,7 +156,7 @@ func ReadOthers(ctx context.Context, q pgxdb.Querier) (Others, error) {
 		if since != nil {
 			at += ", connected since " + since.UTC().Format(time.RFC3339)
 		}
-		id, schema, env, ok := parse(name)
+		id, schema, env, dir, ok := parse(name)
 		switch {
 		case !ok && !listens: // some other client that calls itself "ctxd …"
 		case !ok:
@@ -145,6 +173,13 @@ func ReadOthers(ctx context.Context, q pgxdb.Querier) (Others, error) {
 			if schema < referenceSchema {
 				o.BeforeReference = append(o.BeforeReference, fmt.Sprintf("ctxd %s of schema %d %s)", id, schema, at))
 			}
+			switch dir {
+			case noDir:
+			case hasDir:
+				o.ArchiveDir = append(o.ArchiveDir, fmt.Sprintf("ctxd %s %s)", id, at))
+			default:
+				o.ArchiveDirUnsaid = append(o.ArchiveDirUnsaid, fmt.Sprintf("ctxd %s of a release that does not say whether it has one %s)", id, at))
+			}
 		}
 		return nil
 	}); err != nil {
@@ -153,16 +188,34 @@ func ReadOthers(ctx context.Context, q pgxdb.Querier) (Others, error) {
 	return o, nil
 }
 
-// parse reads a name sessionName made: its id, the highest migration it ships
-// and its environment variables. ok is false for any other name.
-func parse(name string) (id string, schema int, env []string, ok bool) {
+// ArchiveDirs reads which ctxd processes have a directory for the call archive's files,
+// this one included, or may have one without saying so.
+func ArchiveDirs(ctx context.Context, q pgxdb.Querier) ([]string, error) {
+	o, err := ReadOthers(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	have := []string{}
+	if selfDir {
+		have = append(have, "the ctxd that answers")
+	}
+	return append(have, slices.Concat(o.ArchiveDir, o.ArchiveDirUnsaid, o.Older)...), nil
+}
+
+// parse reads a name sessionName made: its id, the highest migration it ships,
+// its environment variables and its word about the directory of the call archive's
+// files ("": it has none of the two). ok is false for any other name.
+func parse(name string) (id string, schema int, env []string, dir string, ok bool) {
 	f := strings.Split(name, " ")
 	if len(f) < 4 || f[0] != "ctxd" || len(f[1]) != idLen || !strings.HasPrefix(f[2], "v") {
-		return "", 0, nil, false
+		return "", 0, nil, "", false
 	}
 	schema, err := strconv.Atoi(f[2][1:])
 	if err != nil {
-		return "", 0, nil, false
+		return "", 0, nil, "", false
+	}
+	if word := f[1][:1]; word == hasDir || word == noDir {
+		dir = word
 	}
 	list, ok := strings.CutPrefix(f[3], "env=")
 	if ok && list != "" {
@@ -170,5 +223,5 @@ func parse(name string) (id string, schema int, env []string, ok bool) {
 			env = append(env, "CTX_"+v)
 		}
 	}
-	return f[1], schema, env, ok
+	return f[1], schema, env, dir, ok
 }

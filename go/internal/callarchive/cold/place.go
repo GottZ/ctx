@@ -126,7 +126,7 @@ func enterPlace(ctx context.Context, pool *pgxpool.Pool, id, dir string) error {
 		return fmt.Errorf("call archive: enter the place: %w", err)
 	}
 	if retired {
-		return refuse("the catalog has retired %s", dir)
+		return refuse("the catalog has retired %s: give this instance a new, empty directory, or unset CTX_ARCHIVE_COLD_DIR", dir)
 	}
 	return nil
 }
