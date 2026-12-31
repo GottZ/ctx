@@ -138,6 +138,7 @@ type Config struct {
 	Federation     FederationConfig
 	MCP            MCPServerConfig
 	Search         SearchConfig
+	Pack           PackConfig
 	Guard          GuardConfig
 	Archive        ArchiveConfig
 
@@ -3219,6 +3220,21 @@ type MCPServerConfig struct {
 	// the default. global-only: the record is one table for every tenant, and
 	// its volume is the server's to bound.
 	ReadLogTypes []string `key:"mcp.read_log_types" env:"CTX_MCP_READ_LOG_TYPES" default:"checkpoint,insight" mut:"hot" tenancy:"global-only"`
+}
+
+// PackConfig is the export of knowledge packs (POST /api/pack/export, ctx pack
+// export).
+type PackConfig struct {
+	// ExportCeiling is the highest sensitivity level an export admits when the
+	// request names none: a block above it stays out of the pack. A request
+	// may name another level for that one export, up to credentials. The
+	// level is compared with a block's effective level, the higher of its own
+	// and its scope's floor (pool.scope_sensitivity_floor), as the ceiling of
+	// a search is.
+	//
+	// tenant-overridable: it is the default for exports of that tenant's own
+	// scopes, and an admin of the tenant can name any level per export anyway.
+	ExportCeiling backends.Sensitivity `key:"pack.export_ceiling" env:"-" default:"public" mut:"hot" tenancy:"tenant-overridable"`
 }
 
 // SearchConfig is the block search surface (REST /api/search, the MCP search

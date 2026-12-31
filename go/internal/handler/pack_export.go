@@ -1,0 +1,403 @@
+package handler
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/GottZ/ctx/internal/auth"
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/blocktype"
+	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/derived"
+	"github.com/GottZ/ctx/internal/packexport"
+	"github.com/GottZ/ctx/internal/packfmt"
+	"github.com/GottZ/ctx/internal/provenance"
+	"github.com/GottZ/ctx/internal/sensitivity"
+	"github.com/GottZ/ctx/internal/store"
+)
+
+// PackExportHandler handles POST /api/pack/export: the one place the blocks
+// of a scope leave an instance as a pack. It reads one snapshot of the store
+// and answers with the lines of internal/packexport, which a receiver turns
+// into a pack directory (packexport.Receive); the command line is one such
+// receiver.
+//
+// The caller is an admin of the tenant that owns the scope and reads the
+// scope with this key. What goes into the pack is decided here and in the
+// statement, never by the receiver: the ceiling, the kinds of block that stay
+// out, the credentials detector and which links travel.
+type PackExportHandler struct {
+	pool       *pgxpool.Pool
+	cfg        ConfigStore
+	blocktypes *blocktype.Registry
+}
+
+// NewPackExportHandler creates the handler.
+func NewPackExportHandler(pool *pgxpool.Pool, cfg ConfigStore, blocktypes *blocktype.Registry) *PackExportHandler {
+	return &PackExportHandler{pool: pool, cfg: cfg, blocktypes: blocktypes}
+}
+
+// packExportBodyCap bounds the request: a name, a scope and a few filters.
+const packExportBodyCap = 1 << 20
+
+// packExportWriteWindow is how long one line of the answer may take to reach
+// the client before the connection is given up.
+const packExportWriteWindow = 2 * time.Minute
+
+// packExportRequest is the body of the route.
+type packExportRequest struct {
+	// Name is the pack's name; the pack id is derived from it.
+	Name  string `json:"name"`
+	Scope string `json:"scope"`
+	// Sensitivity is the ceiling of this export; absent, the settings key
+	// pack.export_ceiling decides.
+	Sensitivity *string  `json:"sensitivity"`
+	Tags        []string `json:"tags"`
+	TagsAll     []string `json:"tags_all"`
+	Category    string   `json:"category"`
+	Types       []string `json:"types"`
+	// IncludeDerived admits insights, catalogs and blocks with a provenance;
+	// IncludeIssues admits issues and comments.
+	IncludeDerived bool `json:"include_derived"`
+	IncludeIssues  bool `json:"include_issues"`
+	// LinksOutward lets a link travel whose other end is outside the pack,
+	// and a parent that is, when that block is one the key reads at or below
+	// the ceiling.
+	LinksOutward bool `json:"links_outward"`
+	// DryRun answers every line without the content of the blocks.
+	DryRun bool `json:"dry_run"`
+}
+
+func packExportRefuse(w http.ResponseWriter, status int, text string) {
+	writeJSON(w, status, map[string]any{"success": false, "error": text})
+}
+
+// HandleExport answers one export.
+func (h *PackExportHandler) HandleExport(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	ar := AuthResultFromContext(ctx)
+	if ar == nil || !ar.IsValid {
+		packExportRefuse(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	cfgSnap := h.cfg.SnapshotForRequest(ctx)
+	if rateLimitBlocked(w, ctx, h.pool, ar.ApiKeyID, "query", "pack export: read rate limit check error", "reads", cfgSnap.Query.RateLimitRead) {
+		return
+	}
+	var req packExportRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, packExportBodyCap)).Decode(&req); err != nil {
+		packExportRefuse(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	if !packfmt.ValidName(req.Name) {
+		packExportRefuse(w, http.StatusBadRequest, fmt.Sprintf("name must be lowercase [a-z0-9-], at most %d characters, no hyphen at either end", packfmt.MaxNameLen))
+		return
+	}
+	ceiling := cfgSnap.Pack.ExportCeiling
+	if req.Sensitivity != nil {
+		ceiling = backends.Sensitivity(*req.Sensitivity)
+	}
+	if !backends.ValidSensitivity(ceiling) {
+		packExportRefuse(w, http.StatusBadRequest, "sensitivity must be one of public, internal, personal, credentials")
+		return
+	}
+	tenant, ok := h.exportTenant(w, r, ar, req.Scope)
+	if !ok {
+		return
+	}
+	// The floor of every read scope, as a search under a ceiling takes it. No
+	// level lies above credentials, so no floor is resolved under it.
+	var floor config.ScopeFloor
+	if ceiling != backends.SensCredentials {
+		var err error
+		if floor, err = searchCeilingFloor(ctx, h.cfg, h.pool, cfgSnap, ar.ReadScopes); err != nil {
+			internalError(w, ctx, "pack export: sensitivity ceiling floor", err)
+			return
+		}
+	}
+	q := store.PackExportQuery{
+		Scope: req.Scope, Ceiling: store.SearchSensitivityCeiling{Max: ceiling, Floor: floor},
+		Tags: req.Tags, TagsAll: req.TagsAll, Category: req.Category, Types: req.Types,
+	}
+	// The types marked untrusted hold text an agent produced; a block header
+	// has no line for that mark, so such a block would arrive as the
+	// instance's own word. The derived types are judged by their own rule and
+	// flag, whatever the registry says of them.
+	if h.blocktypes != nil {
+		for _, name := range h.blocktypes.SnapshotForRequest(ctx).UntrustedTypes() {
+			if !derived.IsDerivedType(name) {
+				q.UntrustedTypes = append(q.UntrustedTypes, name)
+			}
+		}
+	}
+	if !req.IncludeDerived {
+		q.DerivedTypes = []string{derived.TypeInsight, derived.TypeCatalog}
+	}
+	if !req.IncludeIssues {
+		q.IssueTypes = []string{store.IssueTypeName, store.CommentTypeName}
+	}
+	if req.LinksOutward {
+		q.OutwardScopes = ar.ReadScopes
+	}
+
+	// From here on the answer is the stream: a failure is its error line.
+	w.Header().Set("Content-Type", packexport.ContentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	rc := http.NewResponseController(w)
+	emit := func(line packexport.Line) error {
+		_ = rc.SetWriteDeadline(time.Now().Add(packExportWriteWindow))
+		return packexport.Encode(w, line)
+	}
+	err := ExportPack(ctx, h.pool, q, packExportIdentity{Name: req.Name, Tenant: tenant, DryRun: req.DryRun}, emit)
+	if err != nil {
+		logRequestError(ctx, "pack export: failed", "error", err, "request_id", RequestIDFromContext(ctx))
+		_ = emit(packexport.Line{Kind: packexport.KindError, Error: "the export failed on the server; its log has the cause"})
+	}
+	_ = rc.Flush()
+}
+
+// exportTenant answers the tenant that owns scope when ar may export it: the
+// key reads the scope, and it is an admin of that tenant. A scope no tenant
+// owns is the server admin's. ok is false after a refusal was written.
+func (h *PackExportHandler) exportTenant(w http.ResponseWriter, r *http.Request, ar *auth.AuthResult, scope string) (tenant string, ok bool) {
+	if scope == "" {
+		packExportRefuse(w, http.StatusBadRequest, "scope is required: a pack is taken from one scope")
+		return "", false
+	}
+	// One answer for a scope the key does not read and for one that does not
+	// exist: the route does not say which scopes there are.
+	const refused = "this key does not export that scope: it takes a key that reads the scope and is an admin of the tenant that owns it"
+	if !slices.Contains(ar.ReadScopes, scope) {
+		packExportRefuse(w, http.StatusForbidden, refused)
+		return "", false
+	}
+	tenant, _, owned, err := store.TenantOfScope(r.Context(), h.pool, scope)
+	if err != nil {
+		internalError(w, r.Context(), "pack export: tenant of the scope", err)
+		return "", false
+	}
+	if owned && !ar.IsTenantAdminOf(tenant) || !owned && !ar.IsServerAdmin() {
+		packExportRefuse(w, http.StatusForbidden, refused)
+		return "", false
+	}
+	return tenant, true
+}
+
+// packExportIdentity is what names a pack beside its selection.
+type packExportIdentity struct {
+	// Name is the pack's name and Tenant the id of the tenant that owns the
+	// scope, "" for a scope no tenant owns.
+	Name, Tenant string
+	DryRun       bool
+}
+
+// The namespaces of the two identities a pack carries. Both are UUIDs of
+// version 5 under the instance id, so the instance writes the same ones into
+// every export and no reader learns the instance id from them.
+const (
+	packSourceLabel = "ctx-pack/source"
+	packIDLabel     = "ctx-pack/id/"
+)
+
+// packIdentities derives the source pseudonym of the instance and the id of
+// the pack name of tenant. Two tenants of one instance that export a pack of
+// one name export two packs.
+func packIdentities(instanceID, tenant, name string) (packID, source string, err error) {
+	ns, err := uuid.Parse(instanceID)
+	if err != nil {
+		return "", "", fmt.Errorf("instance id: %w", err)
+	}
+	return uuid.NewSHA1(ns, []byte(packIDLabel+tenant+"/"+name)).String(), uuid.NewSHA1(ns, []byte(packSourceLabel)).String(), nil
+}
+
+// ExportPack reads one snapshot for q and hands emit the lines of the export
+// in their order: the head, each block or its refusal, each link, the end. It
+// is the whole of an export but the transport, so that another surface than
+// the route answers the same pack. An error of emit ends it.
+func ExportPack(ctx context.Context, pool *pgxpool.Pool, q store.PackExportQuery, id packExportIdentity, emit func(packexport.Line) error) error {
+	return store.WithPackExportSnapshot(ctx, pool, q, func(snap *store.PackExportSnapshot) error {
+		packID, source, err := packIdentities(snap.InstanceID, id.Tenant, id.Name)
+		if err != nil {
+			return err
+		}
+		if err := emit(packexport.Line{Kind: packexport.KindHead, Head: &packexport.Head{
+			PackID: packID, Source: source, Ceiling: string(q.Ceiling.Max), CtxVersion: provenance.BuildVersion(),
+			GeneratedAt: snap.At.UTC().Format("2006-01-02T15:04:05Z"), Scope: q.Scope,
+		}}); err != nil {
+			return err
+		}
+		leftOut, err := snap.LeftOut(ctx)
+		if err != nil {
+			return err
+		}
+		end := packexport.End{LeftOut: leftOut}
+		refuse := func(r packexport.Refusal) error {
+			end.LeftOut[r.Code]++
+			return emit(packexport.Line{Kind: packexport.KindRefused, Refused: &r})
+		}
+		// The blocks the detector or the format refuses are selected rows, so
+		// the statement of the links counts them in; their links fall here.
+		refused := map[string]bool{}
+		detect := q.Ceiling.Max != backends.SensCredentials
+		err = snap.Blocks(ctx, func(row store.PackExportBlock) error {
+			block, refusal := packExportBlock(row, detect)
+			if refusal != nil {
+				refused[row.ID] = true
+				return refuse(*refusal)
+			}
+			if id.DryRun {
+				block.Content = ""
+			}
+			end.Blocks++
+			return emit(packexport.Line{Kind: packexport.KindBlock, Block: block})
+		})
+		if err != nil {
+			return err
+		}
+		err = snap.Links(ctx, func(row store.PackExportLink) error {
+			if refused[row.Source] || refused[row.Target] {
+				return nil
+			}
+			link, detail := packExportLink(row)
+			if detail != "" {
+				return refuse(packexport.Refusal{ID: row.Source + " -> " + row.Target, Code: packexport.CodeUnrepresentable, Detail: detail})
+			}
+			if detail := packLinkSecret(link, detect); detail != "" {
+				return refuse(packexport.Refusal{ID: row.Source + " -> " + row.Target, Code: packexport.CodeDetectorHit, Detail: detail})
+			}
+			end.Links++
+			return emit(packexport.Line{Kind: packexport.KindLink, Link: link})
+		})
+		if err != nil {
+			return err
+		}
+		return emit(packexport.Line{Kind: packexport.KindEnd, End: &end})
+	})
+}
+
+// packExportBlock is row as a line of the export, or why it is refused.
+func packExportBlock(row store.PackExportBlock, detect bool) (*packexport.Block, *packexport.Refusal) {
+	refusal := func(code, detail string) (*packexport.Block, *packexport.Refusal) {
+		return nil, &packexport.Refusal{ID: row.ID, Title: row.Title, Code: code, Detail: detail}
+	}
+	if detect {
+		for _, text := range append([]string{row.Content, row.Title, row.Category}, row.Tags...) {
+			if m, hit := sensitivity.Scan(text); hit {
+				return refusal(packexport.CodeDetectorHit, m.Kind+": "+m.Reason)
+			}
+		}
+	}
+	created, ok := packStamp(row.CreatedAt)
+	if !ok {
+		return refusal(packexport.CodeUnrepresentable, "created_at is outside the years 0001 to 9999")
+	}
+	updated, ok := packStamp(row.UpdatedAt)
+	if !ok {
+		return refusal(packexport.CodeUnrepresentable, "updated_at is outside the years 0001 to 9999")
+	}
+	metadata, err := packfmt.TravellingMetadata(row.Metadata)
+	if err != nil {
+		return refusal(packexport.CodeUnrepresentable, err.Error())
+	}
+	// The metadata that travels is text of the block as its content is.
+	if detect {
+		if m, hit := sensitivity.Scan(string(metadata)); hit {
+			return refusal(packexport.CodeDetectorHit, "metadata: "+m.Kind+": "+m.Reason)
+		}
+	}
+	return &packexport.Block{
+		ID: row.ID, Category: row.Category, Title: row.Title, Tags: row.Tags, Type: row.Type,
+		Sensitivity: row.Sensitivity, CreatedAt: created, UpdatedAt: updated, Parent: row.Parent,
+		Metadata: metadata, Content: row.Content, Bytes: len(row.Content),
+	}, nil
+}
+
+// packLinkSecret is what the credentials detector finds in the text a link
+// carries beside its two ids, its rationale and its metadata, "" for nothing
+// or when detect is off.
+func packLinkSecret(link *packfmt.Link, detect bool) string {
+	if !detect {
+		return ""
+	}
+	texts := []string{string(link.Metadata)}
+	if link.Rationale != nil {
+		texts = append(texts, *link.Rationale)
+	}
+	for _, text := range texts {
+		if m, hit := sensitivity.Scan(text); hit {
+			return m.Kind + ": " + m.Reason
+		}
+	}
+	return ""
+}
+
+// packStamp is a time of the store in the format's spelling: "" for no time,
+// and not ok for one the format cannot spell (infinity, a year outside 0001
+// to 9999).
+func packStamp(t pgtype.Timestamptz) (string, bool) {
+	if !t.Valid {
+		return "", true
+	}
+	if t.InfinityModifier != pgtype.Finite {
+		return "", false
+	}
+	return packfmt.Stamp(t.Time)
+}
+
+// packUnit reads a REAL column's text as a value of 0 to 1.
+func packUnit(text string) (*float64, bool) {
+	v, err := strconv.ParseFloat(text, 64)
+	if err != nil || math.IsNaN(v) || v < 0 || v > 1 {
+		return nil, false
+	}
+	return &v, true
+}
+
+// packExportLink is row as a link of the format, or why the format has no
+// spelling for it.
+func packExportLink(row store.PackExportLink) (*packfmt.Link, string) {
+	link := &packfmt.Link{Kind: packfmt.KindStructural, Source: row.Source, Target: row.Target, Relationship: row.Relationship}
+	metadata, err := packfmt.TravellingMetadata(row.Metadata)
+	if err != nil {
+		return nil, err.Error()
+	}
+	if string(metadata) != "{}" {
+		link.Metadata = metadata
+	}
+	if created, ok := packStamp(row.CreatedAt); !ok {
+		return nil, "created_at is outside the years 0001 to 9999"
+	} else if created != "" {
+		link.CreatedAt = &created
+	}
+	if !row.Dream {
+		link.Origin = &row.Origin
+		if detail := packfmt.LinkFault(*link); detail != "" {
+			return nil, detail
+		}
+		return link, ""
+	}
+	link.Kind = packfmt.KindDream
+	var ok bool
+	if link.Confidence, ok = packUnit(row.Confidence); !ok {
+		return nil, fmt.Sprintf("confidence %.40q is not a value from 0 to 1", row.Confidence)
+	}
+	if link.RawConfidence, ok = packUnit(row.RawConfidence); !ok {
+		return nil, fmt.Sprintf("raw_confidence %.40q is not a value from 0 to 1", row.RawConfidence)
+	}
+	link.Pinned, link.Rationale, link.DreamVersion = &row.Pinned, row.Rationale, &row.DreamVersion
+	if detail := packfmt.LinkFault(*link); detail != "" {
+		return nil, detail
+	}
+	return link, ""
+}

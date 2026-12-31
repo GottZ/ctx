@@ -175,6 +175,40 @@ func (c *Client) Do(method, path string, body any) ([]byte, int, error) {
 	return respBody, resp.StatusCode, nil
 }
 
+// Stream sends a POST with a JSON body to BaseURL/path and hands back the
+// answer's body unread, for an answer that is read line by line and has no
+// size the read cap could name. The call has no budget of its own: an answer
+// of any length ends when its server ends it. The caller closes the body. A
+// status other than 200 is an error that carries the server's text.
+func (c *Client) Stream(path string, body any) (io.ReadCloser, error) {
+	data, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("marshal body: %w", err)
+	}
+	url := strings.TrimSuffix(c.BaseURL, "/") + path
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("create request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.withTimeout(0).send(req)
+	if err != nil {
+		return nil, fmt.Errorf("request to %s: %w", url, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		defer func() { _ = resp.Body.Close() }()
+		text, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		var envelope struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(text, &envelope) == nil && envelope.Error != "" {
+			return nil, fmt.Errorf("%s (HTTP %d)", envelope.Error, resp.StatusCode)
+		}
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(text)))
+	}
+	return resp.Body, nil
+}
+
 // Get sends a GET request to the given path URL.
 func (c *Client) Get(path string) ([]byte, error) {
 	url := path

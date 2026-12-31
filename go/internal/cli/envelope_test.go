@@ -319,6 +319,11 @@ func envelopeInventory() map[string]inventoryEntry {
 		// #669: the serving model of a store without vectors.
 		"admin embed-migration serving": e1(-1, "admin", "embed-migration", "serving", "m"),
 
+		// ── packs: a new command (no pre-T03-13 exit code) ─────────────────
+		// Its answer is a stream of lines; a refusal is the envelope, and an
+		// envelope where the lines belong is no export either.
+		"pack export": e1(-1, "pack", "export", "--name", "p", "--scope", "s", "--out", "p"),
+
 		// ── #318: ingest leaves the silent group, 0 → 1 ────────────────────
 		// It never ran in a hook. The vault is the one TestEnvelopeContractPerCommand
 		// writes into its working directory; the server's success:false fails the

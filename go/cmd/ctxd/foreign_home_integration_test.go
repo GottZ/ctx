@@ -62,6 +62,9 @@ var routesPastTheHome = map[string]string{
 	"DELETE /api/project/{id}":                "a project of the own tenant",
 	"POST /api/project/{id}/webhook-secret":   "a project of the own tenant",
 	"DELETE /api/project/{id}/webhook-secret": "a project of the own tenant",
+	// It reads and configures nothing: it asks for an admin of the tenant
+	// that owns the scope it exports (TestPackExportMount_Integration).
+	"POST /api/pack/export": "a read of one scope, whose tenant's admin it asks for",
 	// One route, many writes.
 	"POST /api/manage": "per action: TestForeignHomeManageCensus",
 }
