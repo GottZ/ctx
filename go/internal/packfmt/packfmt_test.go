@@ -272,9 +272,6 @@ func TestVerifyBlockFiles(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, want: []string{"file_missing", "file_missing"}},
-		{name: "identity_collision", bend: func(f *fixture) {
-			f.files[blockPath(idB)] = block(idB, "infrastructure", "Proxmox-Host neu starten", "", "zweiter\n")
-		}, want: []string{"identity_collision"}},
 		{name: "id_is_not_the_file_name", bend: func(f *fixture) {
 			f.files[blockPath(idB)] = block(idC, "infrastructure", "Vaultwarden-Backup", "", "x\n")
 		}, want: []string{"id_mismatch"}},
@@ -406,22 +403,62 @@ func TestVerifyBlockFiles(t *testing.T) {
 	}
 }
 
-// Two blocks with one long title collide by the whole of it, two that differ in
-// its last byte do not, and the finding does not carry the title at length.
-func TestVerifyLongTitlesCollideByTheWholeTitle(t *testing.T) {
-	long := strings.Repeat("t", 64<<10)
-	pack := func(last string) *fixture {
-		f := twoBlocks()
-		f.files[blockPath(idA)] = block(idA, "c", long+"a", "", "x\n")
-		f.files[blockPath(idB)] = block(idB, "c", long+last, "", "x\n")
+// The id alone tells the blocks of a pack apart. A store holds one category and
+// title in two scopes, and beside archived blocks, so any number of blocks may
+// share the pair, whatever its length.
+func TestVerifyBlocksMayShareCategoryAndTitle(t *testing.T) {
+	sharing := func(title string, ids ...string) *fixture {
+		f := &fixture{order: ids, files: map[string]string{}}
+		for _, id := range ids {
+			f.files[blockPath(id)] = block(id, "reference", title, "", "Text of "+id+".\n")
+		}
 		return f
 	}
-	wantOnly(t, verifyDir(t, pack("b").write(t)))
-	rep := verifyDir(t, pack("a").write(t))
-	wantOnly(t, rep, "identity_collision")
-	if detail := rep.Findings[0].Detail; len(detail) > 500 || !strings.Contains(detail, blockPath(idA)) {
-		t.Fatalf("a detail of %d bytes: %.300s", len(detail), detail)
+	for name, f := range map[string]*fixture{
+		"two":            sharing("T", idA, idB),
+		"three":          sharing("T", idA, idB, idC),
+		"one_long_title": sharing(strings.Repeat("t", 64<<10), idA, idB),
+	} {
+		t.Run(name, func(t *testing.T) {
+			rep := verifyDir(t, f.write(t))
+			wantOnly(t, rep)
+			if rep.Blocks != len(f.order) {
+				t.Fatalf("blocks = %d, want %d", rep.Blocks, len(f.order))
+			}
+		})
 	}
+	// Each names the other by its id in its text and in a link, the second has
+	// the first as its parent, and each is an end of its own for a link that
+	// leaves the pack.
+	t.Run("and_refer_to_each_other", func(t *testing.T) {
+		textA, textB := "See block "+idB+".\n", "See block "+idA+".\n"
+		links := link(idA, idB, "") + link(idB, idA, "") + structural(idA, idOther, "references", "") + structural(idB, idOther, "references", "")
+		f := sharing("T", idA, idB)
+		f.files[blockPath(idA)] = block(idA, "reference", "T", "", textA)
+		f.files[blockPath(idB)] = block(idB, "reference", "T", "parent: "+idA+"\n", textB)
+		f.links = &links
+		dir := f.write(t)
+		rep := verifyDir(t, dir)
+		wantOnly(t, rep)
+		if rep.Blocks != 2 || rep.Links != 4 {
+			t.Fatalf("%d blocks and %d links, want 2 and 4", rep.Blocks, rep.Links)
+		}
+		for _, want := range []struct{ id, parent, text string }{{idA, "", textA}, {idB, idA, textB}} {
+			data, err := os.ReadFile(filepath.Join(dir, blockPath(want.id)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			fm, content, err := ParseFrontmatter(data)
+			if err != nil || fm.ID != want.id || fm.Parent != want.parent || fm.Category != "reference" || fm.Title != "T" || string(content) != want.text {
+				t.Fatalf("block %s came back as %+v %q (%v)", want.id, fm, content, err)
+			}
+		}
+	})
+	t.Run("but_no_id", func(t *testing.T) {
+		f := sharing("T", idA, idB)
+		f.files[blockPath(idB)] = f.files[blockPath(idA)]
+		wantOnly(t, verifyDir(t, f.write(t)), "id_mismatch")
+	})
 }
 
 // liveHeapAt notes the memory in use at the moment a file is opened.
@@ -1014,7 +1051,7 @@ func TestVerifyQuotedTags(t *testing.T) {
 	}
 }
 
-// The format has no cap on the number of blocks: the live blocks of a scope,
+// The format has no cap on the number of blocks: those of a whole instance,
 // however many, fit in one pack.
 func TestVerifyHasNoBlockCountCap(t *testing.T) {
 	f := &fixture{files: map[string]string{}}

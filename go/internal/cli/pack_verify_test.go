@@ -201,8 +201,8 @@ func TestPackVerifyCommandFiltersWhatThePackSays(t *testing.T) {
 }
 
 // A block header may carry a control or a bidi character as an escape and may
-// not carry one raw. Neither reaches the terminal, whether the finding names
-// the text or refuses its spelling.
+// not carry one raw. The two blocks that carry the same escapes are no finding,
+// and no finding about one of the others shows a control on the terminal.
 func TestPackVerifyCommandShowsNoControlOfABlockHeader(t *testing.T) {
 	blocks := map[string]string{
 		"0198c0de-0000-7000-8000-0000000000b1": `title: "\u001b[2J\u009b\u202e\n  pack.json: ok"`,
@@ -233,8 +233,8 @@ func TestPackVerifyCommandShowsNoControlOfABlockHeader(t *testing.T) {
 			t.Fatalf("stderr carries U+%04X: %q", r, errOut)
 		}
 	}
-	if strings.Count(errOut, "identity_collision") != 1 || strings.Count(errOut, "frontmatter_invalid") != 3 || strings.Count(errOut, "\n") != 5 {
-		t.Fatalf("want one collision, three refused headers and the summary, a line each: %q", errOut)
+	if strings.Count(errOut, "frontmatter_invalid") != 3 || strings.Count(errOut, "\n") != 4 {
+		t.Fatalf("want three refused headers and the summary, a line each: %q", errOut)
 	}
 }
 

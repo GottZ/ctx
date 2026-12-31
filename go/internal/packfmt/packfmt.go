@@ -120,8 +120,8 @@ type Limits struct {
 	// FileBytes is the most the verifier reads of any one file: pack.json,
 	// links.jsonl and each block file; 0 means no bound. The format itself
 	// has no cap on the number of blocks or links nor on the size of a file:
-	// the live blocks of a scope, however many, fit in one pack, and what a
-	// write path takes is for the import to say.
+	// the blocks of a whole instance, however many, fit in one pack, and what
+	// a write path takes is for the import to say.
 	//
 	// Without a bound the files are still read as streams, and the first NUL
 	// or raw control byte that cannot belong to one ends its read, so a
@@ -964,7 +964,6 @@ func validateBlocks(fsys fs.FS, man Manifest, layout packLayout, lim Limits) (ma
 	}
 
 	ceiling := levelRank(man.Ceiling)
-	seenIdentity := map[[sha256.Size]byte]string{}
 	judged := map[string]bool{}
 	for _, e := range man.Blocks {
 		if judged[e.File] || !fileRe.MatchString(e.File) {
@@ -983,7 +982,7 @@ func validateBlocks(fsys fs.FS, man Manifest, layout packLayout, lim Limits) (ma
 			out = append(out, refusal(e.File, kind))
 			continue
 		}
-		id, findings, blockErr := validateBlock(fsys, e, lim, ceiling, seenIdentity)
+		id, findings, blockErr := validateBlock(fsys, e, lim, ceiling)
 		out = append(out, findings...)
 		if blockErr != nil {
 			return ids, out, blockErr
@@ -996,10 +995,10 @@ func validateBlocks(fsys fs.FS, man Manifest, layout packLayout, lim Limits) (ma
 }
 
 // validateBlock checks the file behind one manifest line: its hash, its
-// frontmatter and its fields, its id against the file name, its level against the
-// pack's ceiling, and that no earlier block has its (category, title). It
-// returns the block's id when the header gave a valid one.
-func validateBlock(fsys fs.FS, e ManifestEntry, lim Limits, ceiling int, seenIdentity map[[sha256.Size]byte]string) (string, []Finding, error) {
+// frontmatter and its fields, its id against the file name, and its level
+// against the pack's ceiling. It returns the block's id when the header gave a
+// valid one.
+func validateBlock(fsys fs.FS, e ManifestEntry, lim Limits, ceiling int) (string, []Finding, error) {
 	var out []Finding
 	stem := fileRe.FindStringSubmatch(e.File)[1]
 	data, tooLarge, nul, readErr := readBlock(fsys, e.File, lim.FileBytes)
@@ -1062,15 +1061,6 @@ func validateBlock(fsys fs.FS, e ManifestEntry, lim Limits, ceiling int, seenIde
 	if rank := levelRank(fm.Sensitivity); rank >= 0 && ceiling >= 0 && rank > ceiling {
 		out = append(out, Finding{Code: "sensitivity_above_ceiling", File: e.File,
 			Detail: fmt.Sprintf("the block is %s, the pack's ceiling is %s", fm.Sensitivity, levels[ceiling])})
-	}
-	// A title has no cap, so what is held per block is a hash of the pair, and
-	// the finding shows the beginning of both.
-	key := sha256.Sum256([]byte(fm.Category + "\x00" + fm.Title))
-	if prev, ok := seenIdentity[key]; ok {
-		out = append(out, Finding{Code: "identity_collision", File: e.File,
-			Detail: fmt.Sprintf("(category %.100q, title %.100q) already used by %s — the import writes one scope, where the pair names one block", fm.Category, fm.Title, prev)})
-	} else {
-		seenIdentity[key] = e.File
 	}
 	return id, out, nil
 }

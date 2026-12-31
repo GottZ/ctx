@@ -73,7 +73,8 @@ func (r storeRow) file() string {
 
 // What the store's own writers store is a valid part of a pack and comes back
 // from it byte for byte: a category, a title and a tag with any character but
-// NUL, an empty one, and an updated_at before the created_at.
+// NUL, an empty one, an updated_at before the created_at, and one category and
+// title of an archived block, of a live one and of one in another scope.
 func TestPackCarriesWhatAStoreHolds(t *testing.T) {
 	ctx := context.Background()
 	pool := testdb.SetupTestDB(t)
@@ -115,6 +116,13 @@ func TestPackCarriesWhatAStoreHolds(t *testing.T) {
 	if err := early.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.DeleteBlock(ctx, pool, put("shared", "pair", nil), scopes); err != nil {
+		t.Fatal(err)
+	}
+	put("shared", "pair", nil)
+	if _, err := store.UpsertBlock(ctx, pool, "shared", "pair", "text", nil, nil, "shared", true, store.SensitivityWrite{}, ""); err != nil {
+		t.Fatal(err)
+	}
 	// NUL is the one character no text of the store holds.
 	var pgErr *pgconn.PgError
 	if _, err := store.UpsertBlock(ctx, pool, "nul", "a\x00b", "x", nil, nil, "private", false, store.SensitivityWrite{}, ""); !errors.As(err, &pgErr) || pgErr.Code != "22021" {
@@ -130,10 +138,10 @@ func TestPackCarriesWhatAStoreHolds(t *testing.T) {
 	dir := f.write(t)
 	rep := verifyDir(t, dir)
 	wantOnly(t, rep)
-	if want := 4*len(storeTexts) - 1 + 3 + 2; rep.Blocks != want {
+	if want := 4*len(storeTexts) - 1 + 3 + 2 + 3; rep.Blocks != want {
 		t.Fatalf("%d blocks, want %d", rep.Blocks, want)
 	}
-	before, emptyTitles, emptyCategories := 0, 0, 0
+	before, emptyTitles, emptyCategories, pairs := 0, 0, 0, 0
 	for _, r := range rows {
 		data, err := os.ReadFile(filepath.Join(dir, blockPath(r.id)))
 		if err != nil {
@@ -164,9 +172,12 @@ func TestPackCarriesWhatAStoreHolds(t *testing.T) {
 		if r.category == "" {
 			emptyCategories++
 		}
+		if r.category == "shared" && r.title == "pair" {
+			pairs++
+		}
 	}
 	// The store does hold what this test is about.
-	if before != 1 || emptyTitles != 2 || emptyCategories != 2 {
-		t.Fatalf("%d blocks updated before they were created, %d empty titles, %d empty categories, want 1, 2 and 2", before, emptyTitles, emptyCategories)
+	if before != 1 || emptyTitles != 2 || emptyCategories != 2 || pairs != 3 {
+		t.Fatalf("%d blocks updated before they were created, %d empty titles, %d empty categories, %d blocks of one pair, want 1, 2, 2 and 3", before, emptyTitles, emptyCategories, pairs)
 	}
 }
