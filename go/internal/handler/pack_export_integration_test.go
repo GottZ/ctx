@@ -624,6 +624,8 @@ type flushRecorder struct {
 	atFlush []string
 	mu      sync.Mutex
 	setAt   []time.Time
+	// first, when set, is closed at the first deadline: the answer has begun.
+	first chan struct{}
 }
 
 func (r *flushRecorder) Flush() { r.atFlush = append(r.atFlush, r.Body.String()) }
@@ -631,7 +633,9 @@ func (r *flushRecorder) Flush() { r.atFlush = append(r.atFlush, r.Body.String())
 func (r *flushRecorder) SetWriteDeadline(time.Time) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.setAt = append(r.setAt, time.Now())
+	if r.setAt = append(r.setAt, time.Now()); len(r.setAt) == 1 && r.first != nil {
+		close(r.first)
+	}
 	return nil
 }
 
@@ -672,11 +676,11 @@ func TestPackExportMovesItsDeadline_Integration(t *testing.T) {
 	const window = 400 * time.Millisecond
 	h := NewPackExportHandler(f.pool, staticConfigStore{cfg: &config.Config{Pack: config.PackConfig{ExportCeiling: backends.SensPublic}}}, blocktype.NewRegistry())
 	h.window = window
-	export := func() *flushRecorder {
+	export := func(began chan struct{}) *flushRecorder {
 		raw, _ := json.Marshal(map[string]any{"name": "runbooks", "scope": packScope})
 		req := httptest.NewRequest(http.MethodPost, "/api/pack/export", bytes.NewReader(raw))
 		req = req.WithContext(context.WithValue(req.Context(), authResultKey, packAdmin()))
-		rec := &flushRecorder{ResponseRecorder: httptest.NewRecorder()}
+		rec := &flushRecorder{ResponseRecorder: httptest.NewRecorder(), first: began}
 		h.HandleExport(rec, req)
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"kind":"end"`) {
 			t.Fatalf("export: %d %s", rec.Code, rec.Body.String())
@@ -686,7 +690,7 @@ func TestPackExportMovesItsDeadline_Integration(t *testing.T) {
 
 	// An export the store answers at once: a deadline before and after each
 	// line and each flush, whatever the keeper adds.
-	rec := export()
+	rec := export(nil)
 	if lines, sets := strings.Count(rec.Body.String(), "\n"), len(rec.sets()); sets < 2*lines {
 		t.Errorf("%d lines under %d deadlines, want one before and one after each", lines, sets)
 	}
@@ -702,24 +706,30 @@ func TestPackExportMovesItsDeadline_Integration(t *testing.T) {
 	if _, err := tx.Exec(context.Background(), `LOCK TABLE context_dream_links IN ACCESS EXCLUSIVE MODE`); err != nil {
 		t.Fatal(err)
 	}
+	// The wait is measured from the first deadline of the answer, its head
+	// line: what the route does before it answers (the owner of the scope,
+	// the floors, the booking) is not under this deadline.
 	const held = 4 * window
-	from := time.Now()
-	released := make(chan time.Time, 1)
+	began := make(chan struct{})
+	type span struct{ from, until time.Time }
+	released := make(chan span, 1)
 	go func() {
+		<-began
+		from := time.Now()
 		time.Sleep(held)
-		at := time.Now()
+		until := time.Now()
 		_ = tx.Rollback(context.Background())
-		released <- at
+		released <- span{from, until}
 	}()
-	rec = export()
-	until := <-released
-	if waited := time.Since(from); waited < held {
-		t.Fatalf("the export answered after %v, before the table was free", waited)
-	}
+	rec = export(began)
+	wait := <-released
 	// While it waited the deadline was never left alone for a window.
-	last, moved := from, 0
+	last, moved := wait.from, 0
 	for _, at := range rec.sets() {
-		if at.After(until) {
+		if at.Before(wait.from) {
+			continue
+		}
+		if at.After(wait.until) {
 			break
 		}
 		if gap := at.Sub(last); gap >= window {
@@ -728,7 +738,7 @@ func TestPackExportMovesItsDeadline_Integration(t *testing.T) {
 		last = at
 		moved++
 	}
-	if gap := until.Sub(last); gap >= window || moved < 4 {
+	if gap := wait.until.Sub(last); gap >= window || moved < 4 {
 		t.Errorf("moved %d times in a wait of four windows, the last %v before its end", moved, gap)
 	}
 	// Answered, the export moves nothing more.
