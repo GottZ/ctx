@@ -27,7 +27,7 @@ import (
 // long answer still keeps the cursor, then the rows.
 //
 // The exception: a full-text search that left types out on its own
-// (search.leave_out_never_ranked, off by default) answers that object as well.
+// (search.leave_out_never_ranked) answers that object as well.
 // Its caller, a model, has to read that part of the store was not searched and
 // how to search it, and most clients show a model the text alone: `[]` read as
 // "nothing there" (#342). The object is the form the clients known to parse the

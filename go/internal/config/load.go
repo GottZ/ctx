@@ -368,7 +368,8 @@ func FromEnv() (*Config, []Issue) {
 
 // SourceInstall is the sources label of a key that carries the installation's
 // default instead of the built-in one: the database decided it when it was
-// installed (migration 192, issue #492), the environment did not set the key.
+// installed (migrations 192 and 218, issues #492 and #342), and neither the
+// environment nor a settings row set the key.
 // The settings API passes it through as "install".
 const SourceInstall = "install"
 
@@ -385,14 +386,29 @@ var dreamInstallDefault atomic.Bool
 // (see dreamInstallDefault).
 func SetDreamInstallDefault(on bool) { dreamInstallDefault.Store(on) }
 
+// searchInstallDefault is this process's installation default of
+// search.leave_out_never_ranked: true when the first migration run of the
+// database had migration 218 (context_install.leave_out_never_ranked_default,
+// issue #342). Set and read like dreamInstallDefault. The key is hot and
+// tenant-overridable, so settings rows are laid over it (Build).
+var searchInstallDefault atomic.Bool
+
+// SetSearchInstallDefault records the installation's default of
+// search.leave_out_never_ranked (see searchInstallDefault).
+func SetSearchInstallDefault(on bool) { searchInstallDefault.Store(on) }
+
 // applyInstallDefaults puts the installation's defaults on c. Only a key the
 // environment left unset takes one ("default" in the sources map): an
-// explicit CTX_DREAM_ENABLED decides in both directions, and since booleans
-// match "true" exactly, any other value it carries is an explicit false.
+// explicit CTX_DREAM_ENABLED or CTX_SEARCH_LEAVE_OUT_NEVER_RANKED decides in
+// both directions, and since booleans match "true" exactly, any other value it
+// carries is an explicit false.
 func applyInstallDefaults(c *Config) {
-	const key = "dream.enabled"
-	if dreamInstallDefault.Load() && c.sources[key] == "default" {
-		c.Dream.Enabled = true
-		c.sources[key] = SourceInstall
+	apply := func(key string, on bool, field *bool) {
+		if on && c.sources[key] == "default" {
+			*field = true
+			c.sources[key] = SourceInstall
+		}
 	}
+	apply("dream.enabled", dreamInstallDefault.Load(), &c.Dream.Enabled)
+	apply("search.leave_out_never_ranked", searchInstallDefault.Load(), &c.Search.LeaveOutNeverRanked)
 }

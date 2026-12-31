@@ -3226,8 +3226,11 @@ type SearchConfig struct {
 	// every block's vectors; a caller that wants those types names them in
 	// `types`. A listing (empty query) and recent are not affected.
 	//
-	// The default is meant to flip to true in a later release, once the
-	// clients that look checkpoints up without naming the type are gone: the
+	// A database a release with migration 218 installed runs with the key on
+	// (the installation's default, SetSearchInstallDefault); one an upgrade
+	// reached keeps this built-in false until its operator chooses, and ctxd
+	// says so at boot (logSearchDefaultUnchosen in cmd/ctxd). The clients that
+	// look checkpoints up without naming the type decide that split: the
 	// Hermes plugins name it from ctx_checkpoint 0.16.0 and ctx_handover 0.1.2
 	// on, and an older ctx_checkpoint would not find its chain head with the
 	// key on and would start a new chain at every compaction.
