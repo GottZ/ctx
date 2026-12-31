@@ -447,7 +447,7 @@ race_warnings() { # race_warnings <race step log> [ci.yml]: every package that t
     '/^ok/ { t = $3; sub(/s$/, "", t); if (t + 0 > lim) printf "gates: warning: %s took %ss under -race here; %s\n", $2, t, msg }' "$1"
 }
 
-# the web step installs on every run: a fresh worktree has no node_modules, a failed download leaves an empty one, and
+# the web step installs on every run: a fresh worktree has no node_modules, a failed download leaves an empty or incomplete one, and
 # another branch brings another bun.lock. With every package in place bun install changes nothing and needs no network.
 step_web() { command -v bun >/dev/null 2>&1 || { echo "bun not on PATH"; return 1; }; (cd "$GO_DIR/web" && bun install --frozen-lockfile && bun run check && bun run test); }
 
