@@ -48,6 +48,7 @@ type packFixture struct {
 	blockA     string // in pk-a, shown by every row of that scope
 	enc        *zstd.Encoder
 	lateLogAge time.Duration
+	disk       os.FileInfo // the directory that start takes for the top of a file system
 }
 
 func newPackFixture(t *testing.T) *packFixture {

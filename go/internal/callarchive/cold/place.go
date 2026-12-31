@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -56,17 +57,19 @@ type place struct {
 // the marker of that place is taken.
 //
 // But a place that never had a file gives way to the directory that ctxd is started with
-// (Options.first): it can be the empty directory below a disk that was not mounted at the
-// first start, or a path that somebody mistyped. Nothing is looked for in it, so nothing is
-// lost with its entry, and should the other one have been right, it is taken again at
-// the next start by the marker that it still has. A run that is to write a file does not
-// change places: it would write it below a disk that has just gone.
+// (Options.first, places.giveWay): it can be the empty folder below a disk that was not
+// mounted at the first start, or a path that somebody mistyped. Nothing is looked for in it,
+// so nothing is lost with its entry. A run that is to write a file does not change places: it
+// would write it below a disk that has just gone.
 func openPlace(ctx context.Context, o Options) (*place, func(), error) {
 	var d directory
 	if err := o.life.call("open", o.Dir, func() (err error) { d, err = openDirectory(o.Dir); return err }); err != nil {
 		return nil, nil, err
 	}
 	p, err := &place{disk: d, dir: o.Dir}, error(nil)
+	if o.test.top != nil {
+		d.top = o.test.top(o.Dir)
+	}
 	if o.test.disk != nil {
 		p.disk = o.test.disk(d)
 	}
@@ -102,8 +105,22 @@ func writeMarker(out disk, m marker) (err error) {
 // started with, and that nothing could open yet, is none (store.IntendedStore).
 type places struct {
 	ids    []string
-	at     *string // where the first of them is
-	unused bool    // none of them ever had a file (store.UnusedStore)
+	at     []string // where they are
+	folder []bool   // store.FolderStore
+	unused bool     // none of them ever had a file (store.UnusedStore)
+}
+
+// giveWay: the places can go for the directory d, with which ctxd is started as dir. That is
+// so when none of them ever had a file, and d has another path, or is a disk that was mounted
+// over the folder that had this path. Otherwise d can be the folder below a disk that is not
+// mounted, and the place that disk: the catalog cannot tell, and nothing changes.
+func (p places) giveWay(d directory, dir string) bool {
+	for i, at := range p.at {
+		if filepath.Clean(at) == filepath.Clean(dir) && (!p.folder[i] || !d.top) {
+			return false
+		}
+	}
+	return p.unused
 }
 
 // thisDatabase is the marker of a directory that belongs to this database, without an
@@ -115,8 +132,8 @@ func thisDatabase(ctx context.Context, pool *pgxpool.Pool) (want marker, known p
 		  FROM pg_database WHERE datname = current_database()`).Scan(&want.Cluster, &want.Database, &want.Name); err != nil {
 			return err
 		}
-		return tx.QueryRow(ctx, `SELECT coalesce(array_agg(s.id::text ORDER BY s.created_at, s.id), '{}'), (array_agg(s.place ORDER BY s.created_at, s.id))[1], coalesce(bool_and(`+store.UnusedStore("s")+`), true)
-		  FROM context_call_archive_stores s WHERE s.retired_at IS NULL AND NOT `+store.IntendedStore("s")).Scan(&known.ids, &known.at, &known.unused)
+		return tx.QueryRow(ctx, `SELECT coalesce(array_agg(s.id::text ORDER BY s.created_at, s.id), '{}'), coalesce(array_agg(s.place ORDER BY s.created_at, s.id), '{}'), coalesce(array_agg(`+store.FolderStore("s")+` ORDER BY s.created_at, s.id), '{}'), coalesce(bool_and(`+store.UnusedStore("s")+`), true)
+		  FROM context_call_archive_stores s WHERE s.retired_at IS NULL AND NOT `+store.IntendedStore("s")).Scan(&known.ids, &known.at, &known.folder, &known.unused)
 	}); err != nil {
 		return want, places{}, fmt.Errorf("call archive: place: %w", err)
 	}
@@ -152,17 +169,26 @@ func enterPlace(ctx context.Context, pool *pgxpool.Pool, id, dir string, instead
 		return refuse("the catalog has retired %s: give this instance a new, empty directory, or unset CTX_ARCHIVE_COLD_DIR", dir)
 	}
 	if len(instead) > 0 {
-		slog.Warn("call archive: this directory is the place for the archive's files from now on, in the stead of the one that the catalog knew, which never had a file. If that one is on a disk that is not mounted now, mount it and restart ctxd before a day is packed", "archive.cold_dir", dir)
+		slog.Warn("call archive: this directory is the place for the archive's files from now on, in the stead of the one that the catalog knew, which never had a file. If a disk belongs here that is not mounted now, mount it and restart ctxd before a day is packed", "archive.cold_dir", dir)
 	}
 	return nil
 }
 
-// notYet is what an operator can do about a place that never had a file.
-func (p places) notYet() string {
-	if !p.unused {
-		return ""
+// refuse refuses the directory d, which is none of the places, says why, and what an
+// operator can do.
+func (p places) refuse(d directory, dir, why string) error {
+	before := ""
+	if filepath.Clean(p.at[0]) == filepath.Clean(dir) {
+		before = ", another directory that was at this path before"
 	}
-	return ". The catalog never had a file there: if this is the right directory, it takes the place of that one when ctxd is started with it and no other ctxd that has one is running"
+	what := "The archive's files are there" + before + ": have it back, or, if this is where they belong, copy everything that it holds, " + markerName + " included, into this one while ctxd is stopped"
+	switch {
+	case p.giveWay(d, dir):
+		what = "The catalog never had a file there" + before + ": if this is the right directory, it takes the place of that one when ctxd is started with it and no other ctxd that has one is running"
+	case p.unused:
+		what = "The catalog never had a file there" + before + ": if this one is right all the same, make an empty directory in it, of mode 0700, and start ctxd with that one as archive.cold_dir and with no other ctxd that has one"
+	}
+	return refuse("%s %s. Is the disk mounted? Nothing was written. %s", dir, why, what)
 }
 
 func settleMarker(ctx context.Context, o Options, d directory, out disk) (string, error) {
@@ -172,16 +198,20 @@ func settleMarker(ctx context.Context, o Options, d directory, out disk) (string
 		return "", err
 	}
 	var instead []string // the places that give way
-	if o.first && known.unused {
+	if o.first && known.giveWay(d, dir) {
 		instead = known.ids
 	}
 	var b []byte
 	_, err = o.life.during("read", markerName, func() (n int, err error) { b, err = d.root.ReadFile(markerName); return len(b), err })
 	switch {
 	case errors.Is(err, fs.ErrNotExist) && len(known.ids) > len(instead):
-		return "", refuse("%s has no %s, and the catalog already knows a place for the archive's files (%s). Is the disk mounted? Nothing was written%s", dir, markerName, *known.at, known.notYet())
+		return "", known.refuse(d, dir, "has no "+markerName+", and the catalog already knows a place for the archive's files ("+known.at[0]+")")
 	case errors.Is(err, fs.ErrNotExist):
-		want.ID = uuid.Must(uuid.NewV7()).String()
+		id := uuid.Must(uuid.NewV7())
+		if !d.top {
+			id[6] = id[6]&0x0f | 8<<4 // store.FolderStore
+		}
+		want.ID = id.String()
 		if err := writeMarker(out, want); err != nil {
 			return "", refuse("%s cannot be written: %v", dir, err)
 		}
@@ -199,7 +229,7 @@ func settleMarker(ctx context.Context, o Options, d directory, out disk) (string
 			return m.ID, nil
 		}
 		if len(known.ids) > len(instead) {
-			return "", refuse("%s is not the place the catalog knows for the archive's files (%s). Nothing was written%s", dir, *known.at, known.notYet())
+			return "", known.refuse(d, dir, "is not the place the catalog knows for the archive's files ("+known.at[0]+"): its "+markerName+" is that of another directory")
 		}
 		want.ID = m.ID // written by a run that stopped before the next statement, or a place that has given way
 	}

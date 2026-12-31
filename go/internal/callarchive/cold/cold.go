@@ -181,6 +181,8 @@ type testHooks struct {
 	applied func(n int, tx pgx.Tx) error
 	// disk wraps what the run does to its directory.
 	disk func(disk) disk
+	// top says instead of the kernel whether dir is the top of a file system.
+	top func(dir string) bool
 }
 
 func (h testHooks) step(n int, a attempt) error {

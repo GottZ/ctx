@@ -28,9 +28,17 @@ import (
 
 // IntendedStore is the condition that the row of context_call_archive_stores is such a
 // directory. Its id is made of its path (version 5). That of a place is the one in its marker,
-// which ctx makes up from the clock (version 7).
+// which ctx makes up from the clock (version 7, or 8: FolderStore).
 func IntendedStore(row string) string {
 	return `coalesce(uuid_extract_version(` + row + `.id) = 5, false)`
+}
+
+// FolderStore is the condition that the row of context_call_archive_stores is a place that was
+// a folder in a larger file system when a directory was entered as it, and not the top of one
+// (cold, directory.top): so it can be the folder below a disk that was not mounted. Its id has
+// version 8. One that a release before this one entered has version 7, whatever it was.
+func FolderStore(row string) string {
+	return `coalesce(uuid_extract_version(` + row + `.id) = 8, false)`
 }
 
 // IntendArchiveStore enters the directory dir, which this ctxd is started with, before

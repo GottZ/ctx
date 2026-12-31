@@ -201,7 +201,7 @@ func (a *adoption) claim(ctx context.Context, d directory) error {
 	var instead []string
 	if !slices.Contains(known.ids, m.ID) {
 		if instead = known.ids; !known.unused {
-			return refuse("%s is not the place the catalog knows for the archive's files (%s). Nothing was written", a.place.dir, *known.at)
+			return refuse("%s is not the place the catalog knows for the archive's files (%s). Nothing was written", a.place.dir, known.at[0])
 		}
 	}
 	if a.q.Store != "" && a.q.Store != m.ID {
