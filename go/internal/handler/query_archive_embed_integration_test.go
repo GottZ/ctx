@@ -211,7 +211,7 @@ func (s *qaeSpy) take() []*callarchive.Call {
 // repeated one).
 func qaeQuery(t *testing.T, f *bfsFixture, backend *ownfRecorder, keyCtx context.Context, question, sens string) {
 	t.Helper()
-	base := bw2Config()
+	base := qlNamedPublic(t, bw2Config())
 	base.EmbedBackfill.SyncCap = 4
 	cs := config.NewStore(base)
 	cs.SetOverlay(settings.TenantOverlay(f.pool))

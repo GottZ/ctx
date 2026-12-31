@@ -48,7 +48,7 @@ func TestQueryOwnerFloorReachesSynthesis(t *testing.T) {
 		granted := ownfGrantedCaller(t, f)
 		f.write(t, f.foreignCtx, bfsForeignTitle)
 
-		base := bw2Config()
+		base := qlNamedPublic(t, bw2Config())
 		base.EmbedBackfill.SyncCap = 4
 		base.EmbedBackfill.Interval = 15 * time.Second
 		cs := config.NewStore(base)

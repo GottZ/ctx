@@ -1,9 +1,9 @@
 {
   "manifest_version": 1,
   "generated_against": {
-    "migration_max": 217,
-    "migration_count": 105,
-    "migration_chain_sha256": "1f42ff0e795354d9febd656885a177cf2c871da8c635324162e2c8d46daf1fb8",
+    "migration_max": 218,
+    "migration_count": 106,
+    "migration_chain_sha256": "2fc5fe3f4282fa5763a7ce4408432a55d21bc56f544988b1f26d057f08a1e4e2",
     "pg_major": 18,
     "image": "pgvector-timescaledb:pg18"
   },
@@ -2873,6 +2873,13 @@
           "type": "timestamp with time zone",
           "not_null": true,
           "default": "now()",
+          "storage": "p"
+        },
+        {
+          "name": "leave_out_never_ranked_default",
+          "type": "boolean",
+          "not_null": true,
+          "default": "false",
           "storage": "p"
         }
       ],

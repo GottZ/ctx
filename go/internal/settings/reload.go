@@ -495,7 +495,7 @@ func sourceOf(scope string) string {
 func readOverride(key string, row store.SettingOverride) (config.Override, []config.Issue) {
 	val, err := ScalarValue(row.Value)
 	if err != nil {
-		return config.Override{Key: key, Refused: true}, []config.Issue{{Field: key, Severity: config.SeverityWarn,
+		return config.Override{Key: key, Raise: row.Scope != store.GlobalScope, Refused: true}, []config.Issue{{Field: key, Severity: config.SeverityWarn,
 			Msg: fmt.Sprintf("%v — override ignored, env/default value stays", err)}}
 	}
 	return config.Override{Key: key, Value: val, Source: sourceOf(row.Scope), Raise: row.Scope != store.GlobalScope}, nil

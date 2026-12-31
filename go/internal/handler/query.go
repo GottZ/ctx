@@ -237,7 +237,8 @@ type queryRequest struct {
 	// Precedence: request > settings key pool.default_query_sensitivity
 	// (initial personal — queries are user-typed and rarely carry secrets;
 	// credentials would lock translate/synthesis failover for harmless
-	// questions, decision F3-E2): it replaces that default, up or down. The
+	// questions, decision F3-E2): it replaces the tenant's default, up or
+	// down, but never goes below the key's _global value (questionLevel). The
 	// MCP query tool's field of the same name only raises and does not come
 	// this way (questionRaise).
 	Sensitivity string `json:"sensitivity,omitempty"`
@@ -872,19 +873,15 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Query sensitivity: request > setting (F3 §2.3b). Feeds every chain
-	// resolution on this path — translate/temporal/embed are Q-only, rerank
-	// and synthesis max it with their block sets.
-	querySens := cfg.Pool.DefaultQuerySensitivity
-	if req.Sensitivity != "" {
-		s := backends.Sensitivity(req.Sensitivity)
-		if !backends.ValidSensitivity(s) {
-			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"success": false, "error": "Invalid sensitivity: must be credentials|personal|internal|public",
-			})
-			return
-		}
-		querySens = s
+	// Query sensitivity (questionLevel). Feeds every chain resolution on this
+	// path — translate/temporal/embed are Q-only, rerank and synthesis max it
+	// with their block sets.
+	querySens, ok := questionLevel(cfg, req.Sensitivity)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"success": false, "error": "Invalid sensitivity: must be credentials|personal|internal|public",
+		})
+		return
 	}
 	// The MCP query tool's `sensitivity` raises and never lowers. It is folded
 	// in here and not in the tool, so that the default it is held against is
@@ -897,6 +894,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 			stated = string(raise)
 		}
 	}
+	held := heldQuestionLevel(cfg, querySens, stated)
 
 	// G40 credentials detector: a query carrying a secret must never reach a
 	// lower-trust backend — raise to credentials regardless of the requested or
@@ -1107,7 +1105,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 		slog.Error("embedding failed: no eligible backend", "error", err, "request_id", requestID)
 		var noElig *backends.ErrNoEligibleBackend
 		if errors.As(err, &noElig) {
-			writeNoEligibleBackend(w, noElig, heldQuestionLevel(cfg, stated))
+			writeNoEligibleBackend(w, noElig, held)
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "embedding failed"})
@@ -1753,7 +1751,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 		}
 		var noElig *backends.ErrNoEligibleBackend
 		if errors.As(err, &noElig) {
-			writeNoEligibleBackend(w, noElig, heldQuestionLevel(cfg, stated))
+			writeNoEligibleBackend(w, noElig, held)
 			return
 		}
 		// A question the synthesis prompt cannot hold beside the rest of it

@@ -62,7 +62,7 @@ The mono is **JetBrains Mono v2.304** (SIL Open Font License 1.1; the licence sh
 
 ### Areas
 
-- **Settings** — renders the full [Settings API](api.md#settings-api) catalog generically from registry metadata: one category card per key prefix, widgets dispatched by registry type (an unknown future type degrades to read-only), source badge (`default`/`env`/`db`, and `install` for `dream.enabled` on a database installed with Dream on) and env-var name per field. Hot and `coupled:embed-cache` keys edit live (one `PUT` per changed key, a `422` lands inline); restart/coupled keys render read-only. Fields with a `db` override get a reset affordance. The three cross-field rules (thresholds, dual-runner `num_ctx`, `blend_weight`×graph) are mirrored client-side as inline previews while the server-side candidate build stays authoritative. Includes the **Backends** sub-route (`/settings/backends`) — backend-pool editor with a trust dropdown + elevation-confirm dialog, roles multi-select, model_map line editor with a per-row params JSON editor (free object, validated client-side; any key is meaningful since the generic wire passthrough — `chat_template_kwargs`, `think`, `max_tokens`, provider knobs), priority up/down and per-row reachability test — plus the write-only **secrets vault** with reference tracking.
+- **Settings** — renders the full [Settings API](api.md#settings-api) catalog generically from registry metadata: one category card per key prefix, widgets dispatched by registry type (an unknown future type degrades to read-only), source badge (`default`/`env`/`db`, and `install` for `dream.enabled` and `search.leave_out_never_ranked` on a database installed with them on) and env-var name per field. Hot and `coupled:embed-cache` keys edit live (one `PUT` per changed key, a `422` lands inline); restart/coupled keys render read-only. Fields with a `db` override get a reset affordance. The three cross-field rules (thresholds, dual-runner `num_ctx`, `blend_weight`×graph) are mirrored client-side as inline previews while the server-side candidate build stays authoritative. Includes the **Backends** sub-route (`/settings/backends`) — backend-pool editor with a trust dropdown + elevation-confirm dialog, roles multi-select, model_map line editor with a per-row params JSON editor (free object, validated client-side; any key is meaningful since the generic wire passthrough — `chat_template_kwargs`, `think`, `max_tokens`, provider knobs), priority up/down and per-row reachability test — plus the write-only **secrets vault** with reference tracking.
 - **Graph** (`/graph?focus=<uuid>`, deep-linkable) — renders dream-link ego networks via sigma (WebGL) over one graphology multigraph instance (dream and structural edges can share a directed pair; the client already consumes the additive `structural_edges`/`struct_rels`/`origins` wire fields tolerantly and shows them default-visible — server-side delivery lands with the graph-structural backend waves) (deliberately outside Svelte reactivity — the runes proxy overhead on thousands of node objects is the documented reason). Entry is the FTS search; a hit/node click focuses that block's ego net (`GET /api/graph/ego`, 2 hops). Double-clicking a node expands it (+1 hop merge); the layout is ForceAtlas2 in a web worker (Blob-URL — CSP carries `worker-src blob:`), running 3–10s scaled by graph size after every merge. Client memory is hard-capped: over 5000 nodes / 20000 edges the nodes farthest from focus (BFS distance, LRU tie-break) are evicted down to 4000 — pinned nodes and focus survive. One filter state (link class, min confidence, category, created window) drives both sides: loaded elements filter instantly through the sigma reducers (zero server roundtrips) while new fetches mirror the filters as ego-query params. The link-class (dream + structural) and category filters render as compact multi-select dropdowns — all/none quick actions, per-row `only` isolation, the trigger summarising the selection (accent-marked when filtering); the link-class list doubles as the edge legend (swatches mirror the canvas form language), and the category default (empty allowlist = everything visible) presents as all-checked. A `labels` toggle in the meta-row hides the canvas node labels for dense graphs (display option, survives a filter reset; hover boxes and open-window highlights keep their labels — sigma 4 style rules light them independently of the toggle, `src/lib/graph/sigma-styles.ts`). Single-click opens the node's floating detail window (content lazy through scope-checked `manage get`; content renders as a text node, never `{@html}`); a search-hit pick centres AND opens it through the same path. Shift+mouse-wheel rotates the camera (two-finger touch rotation is native sigma); plain wheel keeps zooming.
   **Pluggable renderers (RV1):** the ego view can render through four engines over the SAME graphology instance, switched live from a meta-row select (choice persists in localStorage; default stays sigma). Each renderer is a lazily imported Svelte component behind a shared contract (`src/lib/graph/renderers.ts`: props + `resetCamera()`/`refresh()`, capability flags `labels`/`ownsLayout`/`threeD`); the buffer renderers consume `src/lib/graph/render-buffers.ts` (graphology → typed arrays with baked colors, filter visibility incl. the hidden-endpoint rule, and `hop`/`createdAt` as semantic z sources) and track FA2 layout motion through graphology attribute events (rAF-throttled). The engines: **sigma** (default, sigma 4 — WebGL labels, theme-fixed hover/highlight backdrops and curved structural arrows as declarative styles, the e2e semantics hook), **cosmos** (`@cosmos.gl/graph`, GPU force layout + rendering; it owns the layout, so the page pauses the FA2 worker while active and positions never write back to graphology), **deck** (deck.gl Orthographic 2D with an optional Orbit 3D toggle — z is semantic: hop rings step downwards), and **three** (three.js 2.5D — instanced spheres + line segments, an in-canvas `z:` select maps depth to hop distance, created-at time, or flat). Non-sigma renderers show labels only as hover tooltips (the `labels` toggle disables itself via the capability flag). Purpose: an in-product shootout of the 2026-08 graph-viz research shortlist on real corpora before committing to a successor stack; the renderer chunks load only when selected (the first-load budget is untouched).
 - **Blocks** — corpus browser: full-text search + category/tag/type/scope facets + a sensitivity-badged, keyset-paginated newest-first list over the scope-gated `/api/search`, a detail panel, and create/edit/delete over `/api/store` + `manage update`/`delete` (sensitivity-downgrade + delete confirms). The type facet lists the registry (`GET /api/types`) and sends the picked names as `types`; none picked leaves the choice to the server, and an empty text search names the types the answer reports as left out (`filters.types_exclude`) and offers them. Everything but the scope chip travels in the URL (`?q=&category=&tag=&type=`): a reload keeps it, a link carries it. The chip narrows only the rows that are loaded. A new search aborts the one it overtakes, also on the server.
@@ -414,21 +414,52 @@ skip on the CI image take minutes there. Its shards are in
 `.github/scripts/production-image.sh`, which makes the matrix from both.
 
 The last step of every integration job, on either image, "The time against the
-package budget", says how much of its budget a package took. Past half of it that
-is an annotation of the run which names the tests that are slower than recorded,
-and the nightly run is red, so the issue of the red nightly opens. Half, because
-the same tests take up to 1.5 times as long from one runner to the next, and in
-the nightly run on the production image up to 1.8 times (three nights of December
-2026). In this order:
+package budget", says how much of its budget a package took, and how fast the
+runner was: how many times its recorded seconds a test took, the median over the
+tests with a row in `test-parts.seconds`. For the parts of `store` that was
+between 0.69 and 1.65 in 27 runs (25 to 31 December 2026). So there are two
+questions, each an annotation of the run with a title of its own, and in the
+nightly run either is red, so the issue of the red nightly opens:
+
+- **"… is past half of its time budget": has the package grown?** Its seconds
+  count without the speed of the runner, divided by that median. A test without a
+  row is no part of the median, so a new test counts in full, and one test that
+  got slow does not move it. With fewer than three such tests in the log (a shard
+  without a record has none) there is no median worth the name: the seconds count
+  as they are, and the log says so. The annotation names the tests that are slower
+  than recorded.
+- **"… is near its time limit": did this run come near the `-timeout`?** Its
+  seconds count as they are. Near is the budget divided by the speed of the
+  slowest runner measured so far, the largest row
+  `Slowest` in `test-parts.seconds`: a package that takes so long on a usual
+  runner runs into the `-timeout` on that one. With 1.65 that is 545 of 900 s.
+  `record` (step 2 below) measures it again from the runs it reads, and a larger
+  row that is there stays (delete it to measure it anew).
+
+If every test of a package gets slower by the same factor, that looks like a slow
+runner in each part. The parts have a runner each, so the job behind them (step
+"The time of the parts together against their budgets") adds their plain seconds
+up: past half of their budgets together the shard has grown, "… is past half of
+its time budget in all its parts". One kind of growth only the second question
+sees: most of the recorded tests of one part slower by the same factor, and the
+other parts as before.
+
+What to do, in this order:
 
 1. A test that got much slower than its record has a cause, in the test or in what
-   it tests. Find that first.
+   it tests. Find that first. One cause is neither: a database that several tests
+   share (`testdb.SetupSeededTestDB`) is built once in every part that runs one of
+   them, and the first of them there has its seconds. After another cut that is
+   another test, with a small record or none.
 2. One part takes much longer than the others: the record is old. Write it anew
-   from the last runs of root, and commit it:
+   from the runs of root since the change that made it old, and commit it. With
+   fewer than three runs the median follows one of their runners, so wait for the
+   third. (The limit of 1000 is all that GitHub lists.)
 
    ```bash
+   since=2026-12-31 # the day of that change
    runs=$(mktemp -d /var/tmp/parts.XXXXXX)
-   gh run list --workflow ci.yml --branch root --event push --status success --limit 5 --json databaseId --jq '.[].databaseId' |
+   gh run list --workflow ci.yml --branch root --event push --status success --created ">=$since" --limit 1000 --json databaseId --jq '.[].databaseId' |
      xargs -I{} gh run download {} --pattern 'integration-tests-*' --dir "$runs/{}"
    bash .github/scripts/test-parts.sh record "$runs"/*
    ```
@@ -436,8 +467,10 @@ the nightly run on the production image up to 1.8 times (three nights of Decembe
    For the rows of the production image take `--event schedule` without
    `--status success`, and `--pattern 'integration-tests-production-*'`: a night
    that is red for its time alone has the seconds that are needed, and `record`
-   leaves out a run in which a part has none.
-3. All parts take about as long: one more part. That is a number in
+   leaves out a run in which a part has none. A shard near its time limit that has
+   not grown past half needs one more part (step 3), not a new record.
+3. All parts take about as long without the speed of their runners, or the parts
+   together are past half: one more part. That is a number in
    `test-parts.sh` plus a row (`part: true`) in the matrix of `integration-tests`;
    `.github/scripts/test-parts.test.sh` (lint job) fails when the two differ. For
    the production image it is the number alone.
