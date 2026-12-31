@@ -64,7 +64,7 @@ func getInBackground(t *testing.T, url string) <-chan error {
 func TestReadEndsWithItsAnswer(t *testing.T) {
 	logs := installRejectLogCapture(t)
 	type end struct {
-		after     time.Duration
+		at        time.Time
 		err       error
 		cause     error
 		clientOn  bool // net/http had not ended the request itself
@@ -72,22 +72,22 @@ func TestReadEndsWithItsAnswer(t *testing.T) {
 	}
 	ended := make(chan end, 1)
 	srv, done := abortServer(t, EndsWithAnswer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
 		<-r.Context().Done()
-		e := end{after: time.Since(start), err: r.Context().Err(), cause: context.Cause(r.Context()), clientOn: loggedRequest(r.Context()).alive()}
+		e := end{at: time.Now(), err: r.Context().Err(), cause: context.Cause(r.Context()), clientOn: loggedRequest(r.Context()).alive()}
 		logRequestError(r.Context(), "probe: read error", "error", errors.Join(errors.New("read"), e.err))
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		e.connWrite = http.NewResponseController(w).Flush()
 		ended <- e
 	})), shortAnswers)
+	sent := time.Now() // before the server's clock and Logger's start
 	got := getInBackground(t, srv.URL)
 
 	e := recvWithin(t, ended, "the read to end with its answer")
 	if e.err != context.Canceled || e.cause != errAnswerDeadline { //nolint:errorlint // the sentinels themselves
 		t.Errorf("the read ended with %v, cause %v; want context.Canceled for the answer's deadline", e.err, e.cause)
 	}
-	if e.after < shortAnswer-20*time.Millisecond { // the handler's clock starts a little after Logger's
-		t.Errorf("the read ended after %v, before the write deadline of %v", e.after, shortAnswer)
+	if after := e.at.Sub(sent); after < shortAnswer {
+		t.Errorf("the read ended after %v, before the write deadline of %v", after, shortAnswer)
 	}
 	if !e.clientOn {
 		t.Error("the request had ended on its own: the test proves nothing about the deadline")
