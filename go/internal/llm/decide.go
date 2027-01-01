@@ -98,6 +98,16 @@ func DecideOptions() Options {
 	}
 }
 
+// DecideBehindMarkupOptions are DecideOptions for a prompt some of whose answers
+// start with markup: the letter is read behind up to two tokens of it
+// (Options.DecideBehindMarkup). A model that answers with the letter at once
+// ends behind it, so the call costs one token more then, the end of the answer.
+func DecideBehindMarkupOptions() Options {
+	opts := DecideOptions()
+	opts.NumPredict, opts.DecideBehindMarkup = 3, true
+	return opts
+}
+
 // DecideThinkingOptions are DecideOptions for a decision the model reasons
 // out before it answers (the guard verdict): the cap holds the reasoning and
 // the answer letter, so it is maxTokens instead of one; the read-out moves to

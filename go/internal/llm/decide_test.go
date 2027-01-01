@@ -320,3 +320,95 @@ func TestChatOpenAI_ReasoningContentIsAThought(t *testing.T) {
 		t.Fatal("Thought = false for an answer with reasoning_content")
 	}
 }
+
+// TestDecideBehindMarkup: the letter of an answer that starts with markup is
+// read at the token behind it, weighed with what the model would have answered
+// at once; markup with no letter behind it is no decision, and neither is
+// anything that holds a letter or a digit but is no label.
+func TestDecideBehindMarkup(t *testing.T) {
+	type tok = openAILogprobToken
+	at := func(sampled string, probs map[string]float64) tok {
+		var out tok
+		raw := []map[string]any{}
+		for token, p := range probs {
+			raw = append(raw, map[string]any{"token": token, "logprob": lp(p)})
+		}
+		b, _ := json.Marshal(map[string]any{"token": sampled, "logprob": lp(probs[sampled]), "top_logprobs": raw})
+		if err := json.Unmarshal(b, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	// The first token as it was measured: markup ahead, the letters behind it.
+	bold := at("**", map[string]float64{"**": 0.7, "A": 0.15, "B": 0.1, "C": 0.05})
+	unknown := at("**", map[string]float64{"**": 0.7, "A": 0.3})
+	unknown.Logprob = nil
+	for name, c := range map[string]struct {
+		content []tok
+		best    string // "" for no decision
+		a, mass float64
+	}{
+		"a letter at once":        {[]tok{at("A", map[string]float64{"A": 0.9, "B": 0.1}), at("<end>", map[string]float64{"<end>": 1})}, "A", 0.9, 1},
+		"in bold":                 {[]tok{bold, at("A", map[string]float64{"A": 0.8, "B": 0.2}), at("**", map[string]float64{"**": 1})}, "A", 0.15 + 0.7*0.8, 1},
+		"in bold, the other one":  {[]tok{bold, at("B", map[string]float64{"A": 0.1, "B": 0.9})}, "B", 0.15 + 0.7*0.1, 1},
+		"two tokens of markup":    {[]tok{at("\n", map[string]float64{"\n": 0.9, "A": 0.1}), bold, at("C", map[string]float64{"C": 1})}, "C", 0.1 + 0.9*0.15, 1},
+		"markup and no more":      {[]tok{bold}, "", 0, 0},
+		"nothing but markup":      {[]tok{at("**", map[string]float64{"**": 1})}, "", 0, 0},
+		"markup and its end":      {[]tok{bold, at("", map[string]float64{"": 1})}, "", 0, 0},
+		"prose behind it":         {[]tok{bold, at("Answer", map[string]float64{"Answer": 0.9, "A": 0.1}), at("A", map[string]float64{"A": 1})}, "", 0, 0},
+		"a letter behind prose":   {[]tok{at("The", map[string]float64{"The": 1}), at("A", map[string]float64{"A": 1})}, "", 0, 0},
+		"a number before it":      {[]tok{at("1", map[string]float64{"1": 1}), at("A", map[string]float64{"A": 1})}, "", 0, 0},
+		"a thinking tag":          {[]tok{at("<think>", map[string]float64{"<think>": 1}), at("A", map[string]float64{"A": 1})}, "", 0, 0},
+		"a part of a character":   {[]tok{at("\ufffd", map[string]float64{"\ufffd": 1}), at("A", map[string]float64{"A": 1})}, "", 0, 0},
+		"a way without its value": {[]tok{unknown, at("A", map[string]float64{"A": 1})}, "", 0, 0},
+		"no tokens":               {nil, "", 0, 0},
+	} {
+		d, err := DecideChoice(behindMarkup(c.content), []string{"A", "B", "C"})
+		// A backend that listed tokens can decide, it only said something else.
+		want := ErrNoLabelMass
+		if c.content == nil {
+			want = ErrNoLogprobs
+		}
+		if (err == nil) != (c.best != "") || d.Best != c.best || err != nil && !errors.Is(err, want) {
+			t.Errorf("%s: %+v, %v; want %q", name, d, err, c.best)
+			continue
+		}
+		if err == nil && (math.Abs(d.Probs["A"]-c.a) > 1e-9 || math.Abs(d.Mass-c.mass) > 1e-9) {
+			t.Errorf("%s: P(A) %v of %v, want %v of %v", name, d.Probs["A"], d.Mass, c.a, c.mass)
+		}
+		sum := 0.0
+		for _, a := range behindMarkup(c.content) {
+			sum += math.Exp(a.Logprob)
+		}
+		if sum > 1+1e-9 {
+			t.Errorf("%s: the list holds a probability of %v", name, sum)
+		}
+	}
+}
+
+// TestDecideBehindMarkupIsAnOption: only a call that asks for it is read behind
+// markup, and one that thinks is read at its answer token.
+func TestDecideBehindMarkupIsAnOption(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, boldAnswer(map[string]float64{"A": lp(1)}))
+	}))
+	t.Cleanup(srv.Close)
+	b := backends.Backend{Host: srv.URL, Protocol: backends.ProtocolOpenAI, Model: "m", Trust: backends.TrustFull}
+	thinks := DecideThinkingOptions(3)
+	thinks.DecideBehindMarkup = true
+	for name, c := range map[string]struct {
+		opts Options
+		read bool
+	}{"asked for": {DecideBehindMarkupOptions(), true}, "not asked for": {DecideOptions(), false}, "after thinking": {thinks, false}} {
+		resp, err := Chat(t.Context(), b, "sys", "usr", c.opts, 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d, err := Decide(resp, []string{"A", "B"}); (err == nil) != c.read || c.read && d.Best != "A" {
+			t.Errorf("%s: %+v, %v; want it read: %v", name, d, err, c.read)
+		}
+		if got := c.opts.archiveDecode("")["decide_behind_markup"]; got != c.opts.DecideBehindMarkup {
+			t.Errorf("%s: the call archive says %v", name, got)
+		}
+	}
+}

@@ -62,6 +62,23 @@ func tokenAnswer(token string, logprobs map[string]float64) string {
 	return string(b)
 }
 
+// boldAnswer is an answer whose first token is markup and its second the letter
+// with these log-probabilities, as "**A**" is.
+func boldAnswer(logprobs map[string]float64) string {
+	var bold, letter struct {
+		Choices []struct {
+			Logprobs struct {
+				Content []any `json:"content"`
+			} `json:"logprobs"`
+		} `json:"choices"`
+	}
+	_ = json.Unmarshal([]byte(tokenAnswer("**", map[string]float64{"**": 0})), &bold)
+	_ = json.Unmarshal([]byte(tokenAnswer("A", logprobs)), &letter)
+	bold.Choices[0].Logprobs.Content = append(bold.Choices[0].Logprobs.Content, letter.Choices[0].Logprobs.Content...)
+	b, _ := json.Marshal(bold)
+	return string(b)
+}
+
 const lnTenth, lnNineTenths = -2.302585092994046, -0.10536051565782628
 
 func answerWith(body string) func(string, http.ResponseWriter) {
@@ -95,6 +112,7 @@ func TestTheModelSaysHowLikelyATimeIsAsked(t *testing.T) {
 		"asked, the token is not": {tokenAnswer("B", map[string]float64{" A": lnNineTenths, "B": lnTenth}), 0.9},
 		"beside the point":        {tokenAnswer("B", map[string]float64{"A": lnTenth, "B": lnNineTenths}), 0.1},
 		"cannot be told":          {tokenAnswer("C", map[string]float64{"C": lnNineTenths}), 0},
+		"asked, in bold":          {boldAnswer(map[string]float64{"A": lnNineTenths, "B": lnTenth}), 0.9},
 	} {
 		s := newPurposeStub(t, answerWith(c.answer))
 		r := NormalizeTemporalRules(question, periodNow)
@@ -105,9 +123,20 @@ func TestTheModelSaysHowLikelyATimeIsAsked(t *testing.T) {
 			t.Errorf("%s: asked for with %v after %d calls, want %v after one", name, got, len(s.asks), c.asked)
 			continue
 		}
-		if ask := s.asks[0]; ask["max_tokens"] != float64(1) || ask["logprobs"] != true {
-			t.Errorf("%s: asked for max_tokens %v, logprobs %v; want one token and its probabilities", name, ask["max_tokens"], ask["logprobs"])
+		if ask := s.asks[0]; ask["max_tokens"] != float64(3) || ask["logprobs"] != true {
+			t.Errorf("%s: asked for max_tokens %v, logprobs %v; want the letter, room for markup before it and the probabilities", name, ask["max_tokens"], ask["logprobs"])
 		}
+	}
+}
+
+// TestTemporalJudgeBindsItsCalls: what every judgement has beside its prompt,
+// its own time limit among it, which no test waits for.
+func TestTemporalJudgeBindsItsCalls(t *testing.T) {
+	j := TemporalJudge{Pool: questionPool(nil), Quota: backends.NewQuotaAccountant(nil, 0), QuotaScope: "t", APIKeyID: "k"}
+	call := j.bind(ChainCall{User: "u", WindowFallback: 7})
+	if call.Pool != j.Pool || call.Quota != j.Quota || call.QuotaScope != "t" || call.APIKeyID != "k" ||
+		call.Role != backends.RoleTranslate || call.DefTimeout != TemporalTimeout || !call.Opts.DecideBehindMarkup || call.User != "u" || call.WindowFallback != 7 {
+		t.Errorf("bound to %+v", call)
 	}
 }
 
