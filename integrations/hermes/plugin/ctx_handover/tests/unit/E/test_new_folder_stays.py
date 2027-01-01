@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 import shutil
-import subprocess
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -22,6 +21,7 @@ from ctx_handover.engine import filetree, materialize, newfolder
 from ctx_handover.engine.ignore import IgnoreMatcher
 from ctx_handover.engine.model import ItemKind
 from ctx_handover.tests.fakes.git_fake import RecordingJournal
+from ctx_handover.tests.fakes.plain_git import run_git
 
 from .test_materialize import _decision, _item, build_mixed, pack
 
@@ -117,7 +117,7 @@ def trip(git, user_home, tmp_path, staging, cfg, store, handover_root):
 def _git(dest: Path, *args: str, text: str | None = None) -> None:
     env = {"PATH": os.environ["PATH"], "HOME": str(dest.parent), "GIT_CONFIG_NOSYSTEM": "1"}
     who = ["-c", "user.name=U", "-c", "user.email=u@example.invalid", "-c", "commit.gpgsign=false"]
-    subprocess.run(["git", *who, *args], cwd=dest, env=env, check=True, capture_output=True, input=text, text=True)  # noqa: S603, S607
+    run_git([*who, *args], cwd=dest, env=env, check=True, capture_output=True, input=text, text=True)
 
 
 def _same_size_and_time(dest: Path) -> None:
@@ -260,6 +260,18 @@ def test_a_folder_that_was_only_looked_at_goes(trip, kind):
         assert (t.dest / ".git/index").read_bytes() != before
     assert t.take_back() == ""
     assert os.listdir(t.dest.parent) == []
+
+
+def test_git_is_done_in_the_folder_when_a_commit_returns(trip):
+    """``git commit`` starts its maintenance and does not wait for it: that would still change ``.git`` while the tests
+    look. Mutant: ``run_git`` without its setting."""
+    t = trip(GIT)
+    trace = t.dest.parent / "trace"
+    (t.dest.parent / ".gitconfig").write_text(f"[trace2]\n\teventTarget = {trace}\n")
+    _commit(t.dest)
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert any(e["event"] == "start" and "commit" in e["argv"] for e in events)
+    assert [e["argv"] for e in events if e["event"] == "child_start" and {"maintenance", "gc"} & {*e["argv"]}] == []
 
 
 @BOTH
