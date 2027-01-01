@@ -66,6 +66,10 @@ func TestPackChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	stop, _ := strconv.Atoi(os.Getenv("PACK_CHILD_STEP"))
+	if stop == copyingOrders {
+		c, err := CopyOrders(context.Background(), Options{Pool: pool, Dir: os.Getenv("PACK_CHILD_DIR"), test: testHooks{disk: func(d disk) disk { return standsStill{d} }}})
+		t.Fatalf("the child was not killed: %+v %v", c, err)
+	}
 	if stop >= applying+inSettle {
 		res, err := Apply(context.Background(), Options{Pool: pool, Dir: os.Getenv("PACK_CHILD_DIR"), Memory: 64 << 20, test: testHooks{applied: func(n int, _ pgx.Tx) error {
 			if n == stop-applying {
@@ -109,6 +113,10 @@ const dropping = 100
 
 // applying and a step of a rewrite is what a child stops at that applies orders.
 const applying = 200
+
+// copyingOrders is a child that copies the erasure orders and stops before the first file is
+// on the disk.
+const copyingOrders = 300
 
 type child struct {
 	cmd *exec.Cmd
@@ -767,7 +775,7 @@ func TestOneRunAtATime(t *testing.T) {
 		o.Pool = other
 		_, err := Pack(context.Background(), o, packDay)
 		var no *Refusal
-		if !errors.As(err, &no) || !strings.Contains(no.Reason, "being packed or dropped already") {
+		if !errors.As(err, &no) || !strings.Contains(no.Reason, "is at work already, here or by another instance") {
 			t.Errorf("at step %d the other instance: %v", n, err)
 		}
 		asked++

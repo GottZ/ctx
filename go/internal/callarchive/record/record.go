@@ -130,6 +130,11 @@ type Options struct {
 	// and returns which, and those that did not pass their last check; nil: that is not
 	// known (cold.Checker). Nil without a directory.
 	Check func(ctx context.Context) (callarchive.FileCheck, []callarchive.UnfitFile, error)
+	// CopyOrders copies the erasure orders that the directory lacks into it, after each run
+	// of the janitor and when a deletion has ended (OrdersGiven, cold.CopyOrders). An error,
+	// ErrBusy and ErrSilent among them, is that not all of them were looked at. Nil without
+	// a directory.
+	CopyOrders func(ctx context.Context) (CopiedOrders, error)
 }
 
 const (
@@ -209,6 +214,9 @@ type Stats struct {
 	// unreadable, oldest day first. Both only with archive.cold_dir.
 	LastFileCheck *callarchive.FileCheck  `json:"last_file_check,omitempty"`
 	UnfitFiles    []callarchive.UnfitFile `json:"unfit_files,omitempty"`
+	// OrderCopies says how many erasure orders are not in the directory of the archive's
+	// files yet. Only where this instance has archive.cold_dir, or another one has or had it.
+	OrderCopies *callarchive.OrderCopies `json:"order_copies,omitempty"`
 }
 
 // KeptDay is a day that is due and stays in the table.
@@ -267,6 +275,13 @@ type Recorder struct {
 
 	jmu    sync.Mutex
 	jstats janitorStats
+	// copied is what the last copying of the erasure orders found in the directory, under
+	// jmu; ordersGiven wakes the janitor's loop for the next one, orderCount serializes the
+	// counts, and copyFailed is that the log has a failure, of the janitor's loop.
+	copied      CopiedOrders
+	ordersGiven chan struct{}
+	orderCount  sync.Mutex
+	copyFailed  bool
 	// janitorRun serializes janitor runs. measureRun holds the measurement
 	// that runs, the janitor's or the writer's first (ensureMeasured), one at
 	// a time; chunkCache holds the per-pipeline sums of the chunks a run
@@ -320,6 +335,7 @@ func New(opts Options) *Recorder {
 	r.copies.held = map[string]int64{}
 	r.copies.live = map[*tapAttempt]struct{}{}
 	r.parking.groups = map[string]*parkedGroup{}
+	r.ordersGiven = make(chan struct{}, 1)
 	return r
 }
 
@@ -395,6 +411,7 @@ func (r *Recorder) Stats() Stats {
 		OwedDays:           j.owedDays,
 		SilentRun:          r.silent(),
 		UnfitFiles:         j.unfitFiles,
+		OrderCopies:        j.orderCopies,
 	}
 	if j.fileCheck != (callarchive.FileCheck{}) {
 		c := j.fileCheck

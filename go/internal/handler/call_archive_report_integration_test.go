@@ -150,22 +150,42 @@ func TestCallArchiveReport(t *testing.T) {
 		}
 	}
 
-	// The deletions say how many files they reach.
-	want := func(what string, body map[string]any, matched, pending float64) {
+	// The deletions say how many files they reach, and how many orders are to be copied: with
+	// a place in the catalog, whether this instance has the directory or not.
+	want := func(what string, body map[string]any, matched, pending float64, orders any) {
 		t.Helper()
 		cold, _ := body["cold_archives"].(map[string]any)
-		if cold["matched"] != matched || cold["pending"] != pending {
-			t.Errorf("%s: cold_archives %v, want %v matched and %v pending (%v)", what, body["cold_archives"], matched, pending, body)
+		if cold["matched"] != matched || cold["pending"] != pending || cold["orders_not_copied"] != orders {
+			t.Errorf("%s: cold_archives %v, want %v matched, %v pending and %v orders (%v)", what, body["cold_archives"], matched, pending, orders, body)
 		}
 	}
+	if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive_stores (id, place, retired_at) VALUES (gen_random_uuid(), '/mnt/was', now())`); err != nil {
+		t.Fatal(err)
+	}
 	_, body = call(tenantAdmin, "purge", "", map[string]any{"scope": "car-a", "category": "learnings"})
-	want("the dry run of a purge", body, 1, 0)
+	want("the dry run of a purge", body, 1, 0, nil)
 	_, body = call(tenantAdmin, "call-archive-clear", "", map[string]any{"scope": "car-a"})
-	want("a clear", body, 1, 1)
+	want("a clear beside a place that is retired", body, 1, 1, nil)
+	copies := func(context.Context) (record.CopiedOrders, error) { return record.CopiedOrders{}, nil }
+	record.Install(record.New(record.Options{CopyOrders: copies}))
+	_, body = call(tenantAdmin, "purge", "", map[string]any{"scope": "car-a", "category": "learnings"})
+	want("a dry run with a directory", body, 1, 1, nil)
 	_, body = call(tenantAdmin, "purge", "", map[string]any{"scope": "car-a", "category": "learnings", "confirm_blocks": 1})
-	want("a purge", body, 1, 1)
+	want("a purge with a directory", body, 1, 1, 1.0)
+	record.Install(nil)
+	if err := store.IntendArchiveStore(ctx, pool, "/mnt/is"); err != nil { // another ctxd has it, and nothing could open it yet
+		t.Fatal(err)
+	}
+	// An earlier run of the same delete had its own answer.
+	if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive_erasures (deletion_id, reason, covers, scopes, as_of, tenant_id) VALUES (uuidv7(interval '-1 hour'), 'tenant_delete', 'scopes', '{car-a}', now(), $1::uuid)`, tn.ID); err != nil {
+		t.Fatal(err)
+	}
 	_, body = call(server, "tenant-delete", tn.ID, nil)
-	want("the delete of the tenant", body, 1, 1)
+	var given float64
+	if err := pool.QueryRow(ctx, `SELECT count(*) - 1 FROM context_call_archive_erasures WHERE reason = 'tenant_delete' AND tenant_id = $1::uuid`, tn.ID).Scan(&given); err != nil || given < 1 {
+		t.Fatalf("the delete of the tenant gave %v orders (%v)", given, err)
+	}
+	want("the delete of the tenant", body, 1, 1, given)
 
 	var actors int
 	if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM context_call_archive_erasures WHERE actor_key_id = $1::uuid AND reason IN ('clear', 'purge')`, tenantAdmin.ApiKeyID).Scan(&actors); err != nil || actors != 2 {

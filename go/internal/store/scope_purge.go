@@ -164,6 +164,8 @@ type PurgeResult struct {
 	// deletes in the table, or would (call_archive_erasure.go); nil when they
 	// could not be counted.
 	ColdArchives *ColdArchives `json:"cold_archives"`
+	// DeletionID is that of the run in the orders it gave; "": it deleted nothing.
+	DeletionID string `json:"-"`
 	// LeftByAsOf: with PurgeQuery.AsOf, what the purge leaves of the scope for that time
 	// (blocks with their children, blobs, call_archive, cold_archives), each counted as
 	// in Counted; the files are also those that show a block which it left.
@@ -339,6 +341,7 @@ func PurgeScope(ctx context.Context, pool *pgxpool.Pool, q PurgeQuery) (res *Pur
 	if err := writePurgeAudit(ctx, pool, q, tenantID, res); err != nil {
 		return nil, err
 	}
+	res.DeletionID = d.id
 	err = runPurge(ctx, pool, q, d, res, match, args)
 	res.ColdArchives = coldArchives(ctx, pool, countDeletionFilesSQL, d.id)
 	return res, err

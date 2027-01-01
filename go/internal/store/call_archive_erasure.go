@@ -243,6 +243,36 @@ type ColdArchives struct {
 	// order names one, and it can hold rows of the deletion until the run writes
 	// it anew or it is removed (openAttempt).
 	Unpublished int64 `json:"unpublished"`
+	// NotCopied: the orders of the deletion, which are copied into the directory of the
+	// archive's files once it has answered, where there is one (OrdersToCopy).
+	NotCopied *int64 `json:"orders_not_copied,omitempty"`
+}
+
+// OrdersToCopy is c with the number of the orders that the deletion gave, when an instance
+// has a directory to copy them into: this one (here), or another one, whose place the
+// catalog has. An empty deletion gave none.
+func (c *ColdArchives) OrdersToCopy(ctx context.Context, pool *pgxpool.Pool, deletion string, here bool) *ColdArchives {
+	if c == nil || deletion == "" {
+		return c
+	}
+	var given int64
+	var place bool
+	if err := pool.QueryRow(ctx, `SELECT count(*), EXISTS (SELECT 1 FROM context_call_archive_stores WHERE retired_at IS NULL)
+	  FROM context_call_archive_erasures WHERE deletion_id = $1::uuid`, deletion).Scan(&given, &place); err != nil {
+		slog.Warn("call archive: the orders of a deletion could not be counted; order_copies of the status has all that are not copied", "id", deletion, "error", err)
+	} else if given > 0 && (here || place) {
+		c.NotCopied = &given
+	}
+	return c
+}
+
+// TenantDeletion is the last run of the delete of the tenant; "": it gave no order.
+func TenantDeletion(ctx context.Context, pool *pgxpool.Pool, tenantID string) (id string) {
+	if err := pool.QueryRow(ctx, `SELECT coalesce((SELECT deletion_id::text FROM context_call_archive_erasures
+	  WHERE reason = 'tenant_delete' AND tenant_id = $1::uuid ORDER BY deletion_id DESC LIMIT 1), '')`, tenantID).Scan(&id); err != nil {
+		slog.Warn("call archive: the orders of a tenant's delete could not be found", "tenant_id", tenantID, "error", err)
+	}
+	return id
 }
 
 const (

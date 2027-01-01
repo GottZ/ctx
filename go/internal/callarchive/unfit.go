@@ -17,6 +17,20 @@ type UnfitFile struct {
 	Reason   string `json:"reason"` // and what to do
 }
 
+// OrderCopies says how far the erasure orders of the archive are copied into the directory
+// of its files (cold.CopyOrders).
+type OrderCopies struct {
+	// At is when the orders of the catalog were counted: at each run of the janitor, and
+	// behind each deletion of this instance.
+	At     time.Time `json:"at"`
+	Orders int64     `json:"orders"`
+	// NotCopied are those of them that are not known to be in the directory as the catalog
+	// has them. nil: that is not known, and Error says why.
+	NotCopied *int64 `json:"not_copied"`
+	// Error is why the last copying did not do all it had to; "" when it did.
+	Error string `json:"error,omitempty"`
+}
+
 // FileCheck is the last check of a file of the archive. The janitor checks one a run,
 // that whose last check is the longest ago.
 type FileCheck struct {

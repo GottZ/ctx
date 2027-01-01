@@ -366,7 +366,7 @@ func TestAnOwedDayIsNamedAtOnce(t *testing.T) {
 				t.Fatal(err)
 			}
 			says := f.owed(t, f.janitor(t))
-			if len(says) != 2 || !strings.Contains(says[20], "a packing run has it open") || strings.Count(log.String(), "waits to be packed") != 1 {
+			if len(says) != 2 || !strings.Contains(says[20], "a packing run has it open, or a stopped one had while another is at work now: that one clears it, or the next run of the janitor does") || strings.Count(log.String(), "waits to be packed") != 1 {
 				t.Errorf("while a run is at work: %v\n%s", says, log.String())
 			}
 			if _, err := run.Exec(ctx, `SELECT pg_advisory_unlock`+runLock); err != nil {

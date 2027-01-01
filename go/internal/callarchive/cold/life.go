@@ -123,6 +123,15 @@ func (d watchedDisk) Publish(from, to string) error {
 	return d.life.call("name", to, func() error { return d.disk.Publish(from, to) })
 }
 
+func (d watchedDisk) Replace(from, to string) error {
+	return d.life.call("name", to, func() error { return d.disk.Replace(from, to) })
+}
+
+func (d watchedDisk) Names() (names []string, err error) {
+	err = d.life.call("list", "", func() error { names, err = d.disk.Names(); return err })
+	return names, err
+}
+
 func (d watchedDisk) Sync() error { return d.life.call("sync the names", "", d.disk.Sync) }
 
 func (d watchedDisk) Open(name string) (f io.ReadCloser, err error) {

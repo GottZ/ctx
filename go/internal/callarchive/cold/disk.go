@@ -20,8 +20,11 @@ type disk interface {
 	// Publish gives a file its final name and fails when there is a file of
 	// that name already.
 	Publish(from, to string) error
-	// Replace gives a file a name that another one has now. Only the marker is replaced.
+	// Replace gives a file a name that another one can have now: the marker, and a copy
+	// of erasure orders.
 	Replace(from, to string) error
+	// Names are the names in the directory.
+	Names() ([]string, error)
 	// Sync makes the names of the directory last.
 	Sync() error
 	// Open opens a file to be read back from the disk, not from the memory it
@@ -141,6 +144,15 @@ func (d directory) Publish(from, to string) error {
 }
 
 func (d directory) Replace(from, to string) error { return d.root.Rename(from, to) }
+
+func (d directory) Names() ([]string, error) {
+	f, err := d.root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	names, err := f.Readdirnames(-1)
+	return names, errors.Join(err, f.Close())
+}
 
 func (d directory) Sync() error {
 	f, err := d.root.Open(".")

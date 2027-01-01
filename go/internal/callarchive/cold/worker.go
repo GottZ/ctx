@@ -43,6 +43,8 @@ type Request struct {
 	First bool `json:"first,omitempty"`
 	// Check: check one file again (Check), and nothing else.
 	Check *CheckRequest `json:"check,omitempty"`
+	// Orders: copy the erasure orders (CopyOrders), and nothing else.
+	Orders bool `json:"orders,omitempty"`
 	// Pulse is how often the child says what it does (life.go); 0: never.
 	Pulse time.Duration `json:"pulse,omitempty"`
 
@@ -56,6 +58,8 @@ func (q Request) about() []any {
 		return []any{"run", "clear what stopped runs left"}
 	case q.Check != nil:
 		return []any{"run", "check a file"}
+	case q.Orders:
+		return []any{"run", "copy the erasure orders"}
 	case q.Apply != nil:
 		return []any{"run", "apply the erasure orders"}
 	case q.Drop:
@@ -72,13 +76,14 @@ type CheckRequest struct {
 // Answer is a line of what the child writes to stdout: a Pulse, as many as there are, and
 // in the last one of the others.
 type Answer struct {
-	Pulse   *Pulse   `json:"pulse,omitempty"`
-	Result  *Result  `json:"result,omitempty"`
-	Applied *Applied `json:"applied,omitempty"`
-	Tidied  *Tidied  `json:"tidied,omitempty"`
-	Checked *Checked `json:"checked,omitempty"`
-	Refusal string   `json:"refusal,omitempty"`
-	Busy    bool     `json:"busy,omitempty"` // of the refusal
+	Pulse   *Pulse        `json:"pulse,omitempty"`
+	Result  *Result       `json:"result,omitempty"`
+	Applied *Applied      `json:"applied,omitempty"`
+	Tidied  *Tidied       `json:"tidied,omitempty"`
+	Checked *Checked      `json:"checked,omitempty"`
+	Orders  *CopiedOrders `json:"orders,omitempty"`
+	Refusal string        `json:"refusal,omitempty"`
+	Busy    bool          `json:"busy,omitempty"` // of the refusal
 }
 
 // Tidied is what Tidy returned, both at once.
@@ -118,6 +123,8 @@ func RunWorker(ctx context.Context, o Options, q Request, stdout io.Writer) erro
 		}
 	case q.Check != nil:
 		a.Checked, err = Check(ctx, o, q.Check.Tried)
+	case q.Orders:
+		a.Orders, err = CopyOrders(ctx, o)
 	case q.Apply != nil:
 		a.Applied, err = Apply(ctx, o, *q.Apply)
 	case q.Drop:
@@ -136,7 +143,7 @@ func RunWorker(ctx context.Context, o Options, q Request, stdout io.Writer) erro
 	return json.NewEncoder(stdout).Encode(a)
 }
 
-// Worker runs Pack, Drop, Apply, Tidy and Check in a child process of the server.
+// Worker runs Pack, Drop, Apply, Tidy, Check and CopyOrders in a child process of the server.
 type Worker struct {
 	// Argv is the child's command line: this binary and WorkerCommand.
 	Argv []string
@@ -255,6 +262,19 @@ func (w *Worker) Check(ctx context.Context, tried map[string]time.Time) (*Checke
 	return a.Checked, err
 }
 
+// CopyOrders copies the erasure orders, as Pack packs. Without one in the catalog it starts
+// nothing.
+func (w *Worker) CopyOrders(ctx context.Context, pool *pgxpool.Pool) (*CopiedOrders, error) {
+	if all, _, err := store.CountArchiveOrders(ctx, pool, 0, nil); err != nil || all == 0 {
+		return &CopiedOrders{}, err
+	}
+	a, err := w.run(ctx, Request{Orders: true})
+	if err == nil && a.Orders == nil {
+		err = errNoAnswer
+	}
+	return a.Orders, err
+}
+
 var errNoAnswer = errors.New("call archive: the packing process answered something else")
 
 func result(a Answer, err error) (*Result, error) {
@@ -325,7 +345,7 @@ func (w *Worker) child(ctx context.Context, in []byte, out *follower) (a Answer,
 		slog.InfoContext(ctx, "call archive: the packing process", "says", string(other))
 	}
 	answer := append(out.answer, out.line...) //nolint:gocritic // the child has ended
-	if err := json.Unmarshal(answer, &a); err != nil || (a.Result == nil && a.Applied == nil && a.Tidied == nil && a.Checked == nil) == (a.Refusal == "") {
+	if err := json.Unmarshal(answer, &a); err != nil || (a.Result == nil && a.Applied == nil && a.Tidied == nil && a.Checked == nil && a.Orders == nil) == (a.Refusal == "") {
 		return a, fmt.Errorf("call archive: the packing process gave no answer (%v): %.200q", err, answer) //nolint:errorlint // no case of its own
 	}
 	if a.Refusal != "" {

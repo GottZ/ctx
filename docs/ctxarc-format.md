@@ -129,6 +129,36 @@ One frame of a file, by its entry in the index:
 tail -c +$((offset + 1)) day.ctxarc | head -c $bytes | zstd -dc
 ```
 
+## Copies of the erasure orders: .ctxord
+
+The directory of the archive's files also has the erasure orders of the database ([operations](operations.md#erasure-orders-and-the-report-manage-call-archive-report)): which rows were deleted, and must not come back from a file. One file has the orders of one deletion. Its name is `<deletion_id>.o<orders>.c<complete>.ctxord`, with the number of its orders and how many of them are complete. Both only grow. Of several files of one deletion the one with the higher numbers has all that the others have; ctx removes those once it is on the disk. A name that ends in `.ctxord.tmp` is a file that is not finished.
+
+It is text: JSON objects, one a line, each line with an end. The first is the header.
+
+| Name | Meaning |
+|---|---|
+| `format`, `version` | `"ctxord"`, `1` |
+| `about` | what it is, in words |
+| `deletion_id` | the purge, clear or tenant delete that gave the orders |
+| `orders`, `complete` | as in the name |
+
+Then follows a line for each order, in the order they were given in. The names are those of `context_call_archive_erasures`.
+
+| Name | Meaning |
+|---|---|
+| `id` | of the order |
+| `reason` | `purge`, `clear` or `tenant_delete` |
+| `covers` | which rows it takes: `blocks` (every row that shows one of `block_ids`), `scopes` (every row that names one of `scopes`, up to `as_of`) or `scopes_without_blocks` (of those the ones that show no block, whose call began up to `as_of`) |
+| `block_ids`, `scopes` | one of the two, by `covers` |
+| `as_of` | up to when it takes rows |
+| `tenant_id` | the tenant whose data went; null: whoever owned the scopes |
+| `actor_key_id` | the API key that asked for it, or null |
+| `created_at`, `completed_at` | when it was given, and when the deletion was done with it; `completed_at` is null while the deletion runs, and when it stopped part-way |
+
+The id of the request is not there: a caller can write into it what he wants.
+
+The last line is the seal, `{"sha256":"…"}`, with the SHA-256 of all bytes before that line: `head -n -1 FILE | sha256sum`. A file without one that fits is not whole. A reader refuses another `version` and a `covers` it does not know: an order that is misread brings deleted rows back. It passes over other names it does not know.
+
 ## Version 1
 
 What `ctx-callarchive export` wrote before version 2. One frame, no seal. The header has `format`, `version` (`1`), `private` and `filters`. A row has every body in base64 under its plain name, and neither `scope_tenants` nor `log`. The trailer has `trailer` and `counts`, whose `rows` is the number of rows. ctx still reads it.

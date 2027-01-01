@@ -246,6 +246,8 @@ type ArchiveClear struct {
 type ArchiveCleared struct {
 	Rows         int64
 	ColdArchives *ColdArchives
+	// DeletionID is that of its orders; "": it gave none.
+	DeletionID string
 	// AsOf is up to when it took rows: what the same clear is given to be run again.
 	// Zero: nothing was asked for, or the tenant had none of the scopes any more.
 	AsOf time.Time
@@ -298,7 +300,7 @@ func ClearCallArchive(ctx context.Context, pool *pgxpool.Pool, c ArchiveClear) (
 	order := &archiveOrder{archiveDeletion: d, covers: "scopes", scopes: c.Scopes}
 	order.upTo = c.AsOf
 	res.Rows, err = archivePass(ctx, pool, nil, order, clearCallArchiveSQL, c.Scopes, c.TenantID, c.AsOf)
-	res.AsOf = order.at
+	res.AsOf, res.DeletionID = order.at, order.archiveDeletion.id
 	res.ColdArchives = coldArchives(ctx, pool, countDeletionFilesSQL, order.archiveDeletion.id)
 	if err == nil && c.AsOf != nil {
 		rows, uncounted := countCallArchive(ctx, pool, `SELECT count(*) FROM context_call_archive a WHERE `+clearedScopes, c.Scopes, c.TenantID)
