@@ -28,6 +28,8 @@ ROOT = Path(__file__).resolve().parents[2]
 UP = 300            # a first start on a slow runner, nothing compiled yet
 BURNERS = 2 * min(os.cpu_count() or 1, 8)
 LIMIT = 40          # for an answer; the first one of a process loads most of Hermes and took 25 s on a busy machine
+# What Hermes opens as it starts. A FIFO in its place keeps that waiting for somebody at the other end.
+WAITS = (".env", "logs/agent.log", "logs/gateway.log")
 PROBE = '''
 import json, os, resource, socket, subprocess, sys
 
@@ -291,11 +293,12 @@ def test_memory_ends_where_the_limit_is(make, world):
 
 
 def test_one_that_does_not_start_gets_a_new_folder(make, world):
-    """T12: a FIFO where Hermes reads its identity file. Members are told at once; the old folder is kept. That is where the
+    """T12: a FIFO in the place of each file in ``WAITS``. Members are told at once; the old folder is kept. That is where the
     operator allowed it: else it goes on in the old one (``tests/unit``)."""
     stuck = make({"member_start_seconds": 8, "member_lives_before_new_folder": 2, "member_new_folders": 1})
-    stuck.home.mkdir(parents=True)
-    os.mkfifo(stuck.home / "SOUL.md")
+    for name in WAITS:
+        (stuck.home / name).parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(stuck.home / name)
     stuck.broker.start()
     said = stuck.ask("hello", "s")
     assert "not available" in said["text"] and said["seconds"] < 8 + 3
@@ -303,7 +306,7 @@ def test_one_that_does_not_start_gets_a_new_folder(make, world):
     assert status["starts"] == 3
     assert stuck.ask("hello", "s")["text"] == "heard 1"
     time.sleep(0.5)
-    assert [(folder / "hermes" / "SOUL.md").is_fifo() for folder in stuck.aside()] == [True]
+    assert [[(folder / "hermes" / name).is_fifo() for name in WAITS] for folder in stuck.aside()] == [[True] * len(WAITS)]
 
 
 def test_a_slow_healthy_start_is_not_ended(make, world):

@@ -1904,7 +1904,7 @@ def test_a_hermes_that_does_it_in_another_way_does_not_get_to_do_it(shrinks):
     lambda smaller_, messages: smaller_(messages, max_dimension=8000, notify=print)])   # nothing that can be handed on
 def test_a_hermes_that_asks_for_it_in_another_way_gets_an_answer_without_the_pictures(shrinks, monkeypatch, asks, caplog):
     """And no failure of the plugin's, which would be all that whoever wrote gets. What it was is in the log."""
-    smaller_, shrinks.plugin.apart = shrinks.plugin.smaller, smaller.Apart(memory.Memory(), lambda picture: 1)
+    smaller_, shrinks.plugin.apart = shrinks.plugin.smaller, smaller.Apart(memory.Memory(), lambda picture, at_most=True: 1)
     shrinks.plugin.apart.there = True
     monkeypatch.setattr(smaller.subprocess, "Popen", None)
     shrinks.plugin.smaller = lambda messages, **how: asks(smaller_, messages)
@@ -1933,14 +1933,17 @@ def test_without_a_turn_that_is_no_use_either(shrinks):
     assert shrinks.plugin.smaller("nothing", 1) is False
 
 
-@pytest.mark.parametrize("webp, pixels", [
-    (b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0" + (16382).to_bytes(3, "little") + (99).to_bytes(3, "little"), 16383 * 100),
-    (b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f" + (16382 | 99 << 14 | 1 << 28).to_bytes(4, "little") + b"\0" * 5, 16383 * 100),
+@pytest.mark.parametrize("webp, pixels, more", [
+    (b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0" + (16382).to_bytes(3, "little") + (99).to_bytes(3, "little") + b"VP8 ", 16383 * 100, 2),
+    (b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x10\0\0\0" + (16382).to_bytes(3, "little") + (99).to_bytes(3, "little"), 16383 * 100, 5),
+    (b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f" + (16382 | 99 << 14).to_bytes(4, "little") + b"\0" * 5, 16383 * 100, 2),
+    (b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f" + (16382 | 99 << 14 | 1 << 28).to_bytes(4, "little") + b"\0" * 5, 16383 * 100, 5),
     (b"RIFF\0\0\0\0WEBPVP8 \0\0\0\0\0\0\0\x9d\x01\x2a" + (16383 | 1 << 14).to_bytes(2, "little") + (100).to_bytes(2, "little"),
-     16383 * 100)])
-def test_a_webp_is_measured_without_its_decoder(webp, pixels):
+     16383 * 100, 2)])
+def test_a_webp_is_measured_without_its_decoder(webp, pixels, more):
     """That takes eight bytes for each pixel to say how many there are."""
-    assert memory.unpacks(webp) == pixels * memory.WEBP + len(webp) * memory.WRITTEN == pixels * 17 + 480
+    assert memory.unpacks(webp, False) == pixels * memory.WEBP + len(webp) * memory.WRITTEN == pixels * 17 + len(webp) * 16
+    assert memory.unpacks(webp) == memory.unpacks(webp, False) + pixels * more + (1 << 20)
     text = b"data:image/webp;base64," + base64.b64encode(webp)
     assert memory.unpacks(text) == memory.unpacks(base64.b64encode(webp)) == memory.unpacks(webp)
 

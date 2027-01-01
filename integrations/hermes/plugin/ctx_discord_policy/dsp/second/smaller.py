@@ -7,7 +7,8 @@ answer.
 
 * **Memory:** it gets what :func:`.memory.unpacks` says that the picture takes, and is only begun where this process has as much left
   itself, beside all the others (:meth:`.memory.Memory.takes`): together they stay within what the operator gave the profile. A picture
-  that takes more than its beginning says fails there. Where only others are in its way, it waits for them.
+  that takes more than its beginning says fails there. Where only others are in its way, it waits for them. A WebP or a GIF
+  can take more or less by what Hermes does with it: where there is no room for the more, it is tried with the less.
 * **Time:** whoever asks says how much there is (:mod:`.pictures`: a part of what is left of the turn), and ``over``, whether anybody
   still waits. Then it is ended.
 * It has the lowest priority there is, and of this process' environment only what Python and Hermes need to be loaded: no key.
@@ -48,7 +49,7 @@ class Done(NamedTuple):
 
 
 class Apart:
-    def __init__(self, memory: Any, unpacks: Callable[[bytes], float]) -> None:
+    def __init__(self, memory: Any, unpacks: Callable[..., float]) -> None:
         self.memory, self.unpacks = memory, unpacks
         self.there = False                              # it is in the place of Hermes' function
 
@@ -83,7 +84,11 @@ class Apart:
             if fits := self.memory.takes(who, size):
                 break
             if fits is False:
-                return Done()
+                less = self.unpacks(picture, False)
+                if less >= size:
+                    return Done()
+                size = less                             # which does for most of them; one that takes more fails there
+                continue
             time.sleep(LOOKS)
         try:
             return self._run({**order, "bytes": int(size)}, over, until)

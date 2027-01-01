@@ -28,7 +28,15 @@ KINDS.update({"thin": ("RGBA", "PNG", {"thin": 8}), "half as thin": ("RGB", "PNG
               # What is large in these is not the picture: one behind it, what is packed beside it, what is said before it.
               "gif, a larger one behind it": ("P", "GIF", {"behind": (16_000, 10_000)}), "png, packed texts": ("RGB", "PNG", {"texts": 60}),
               "gif, very many words": ("P", "GIF", {"words": 1_500_000}),
-              "jpeg, called a png": ("RGB", "JPEG", {"quality": 8, "all": True})})
+              "jpeg, called a png": ("RGB", "JPEG", {"quality": 8, "all": True}),
+              # A plain shape in front of what is transparent: next to nothing in a file, and all that is large is what is made of it. With the
+              # few pixels, what is needed once however small a picture is counts as well.
+              "gif, transparent": ("P", "GIF", {"plain": (WIDE, HIGH), "transparency": 0, "disposal": 2}),
+              "gif, transparent, few pixels": ("P", "GIF", {"plain": (8100, 100), "transparency": 0, "disposal": 2}),
+              "webp, transparent, a plain shape": ("RGBA", "WEBP", {"plain": (WIDE, HIGH), "lossless": True}),
+              "webp, transparent, few pixels": ("RGBA", "WEBP", {"plain": (8100, 100), "lossless": True}),
+              # Nothing but edges, so that the JPEG of it is as large as it gets, and at this height what holds that grows once more.
+              "webp, exact, all edges": ("RGB", "WEBP", {"high": 2000, "edges": True, "lossless": True, "quality": 0})})
 
 
 def picture(mode: str, kind: str, how: dict, side: int = 64) -> bytes:
@@ -50,6 +58,13 @@ def picture(mode: str, kind: str, how: dict, side: int = 64) -> bytes:
         Image.new(mode, behind).save(out := io.BytesIO(), kind)
         first = picture(mode, kind, {})
         return first[:-1] + out.getvalue()[out.getvalue().index(b"\x2c"):]
+    if plain := how.pop("plain", None):
+        whole = Image.new(mode, plain)
+        if mode == "P":
+            whole.putpalette(bytes(range(256)) * 3)
+        whole.paste(7 if mode == "P" else (200, 30, 30, 255), (100, 10, plain[0] // 2, plain[1] - 10))
+        whole.save(out := io.BytesIO(), kind, **how)
+        return out.getvalue()
     if texts := how.pop("texts", 0):                    # each a mebibyte of letters, and one that makes them take four times that
         Image.new(mode, (WIDE, 128)).save(out := io.BytesIO(), kind)
         text = zlib.compress("\U0001f600".encode() + b"a" * ((1 << 20) - 9), 9)
@@ -63,14 +78,15 @@ def picture(mode: str, kind: str, how: dict, side: int = 64) -> bytes:
     if thin := how.pop("thin", 0):
         Image.frombytes(mode, (thin, HIGH * 4), os.urandom(thin * HIGH * 16)).save(out := io.BytesIO(), kind)
         return out.getvalue()
-    tile = Image.frombytes(mode, (side, side), os.urandom(side * side * len(Image.new(mode, (1, 1)).tobytes())))
-    whole, out = Image.new(mode, (WIDE, HIGH)), io.BytesIO()
+    noise, high = os.urandom(side * side * len(Image.new(mode, (1, 1)).tobytes())), how.pop("high", HIGH)
+    tile = Image.frombytes(mode, (side, side), bytes(255 * (value & 1) for value in noise) if how.pop("edges", False) else noise)
+    whole, out = Image.new(mode, (WIDE, high)), io.BytesIO()
     if mode == "P":
         whole.putpalette(os.urandom(768))
     for x in range(0, WIDE, side):
         whole.paste(tile, (x, 0))
     row = whole.crop((0, 0, WIDE, side))
-    for y in range(side, HIGH, side):
+    for y in range(side, high, side):
         whole.paste(row, (0, y))
     whole.save(out, kind, **how)
     return out.getvalue()
@@ -91,8 +107,7 @@ if __name__ == "__main__":
     url = "data:image/%s;base64,%s" % (called, base64.b64encode(data).decode())
     messages, shrink = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}], getattr(smaller._of_hermes(), smaller.METHOD)
     part = messages[0]["content"][0]
-    import tools.vision_tools  # noqa: F401 -- not part of what a picture takes
-
+    smaller._prepared({"part": part, "how": {}})        # what the plugin's process has loaded before it gets its limit: no part of what a picture takes
     from PIL import Image
 
     said, before = memory.unpacks(url.encode()), size("VmSize")
