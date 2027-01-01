@@ -53,10 +53,7 @@ func FolderStore(row string) string {
 // any more once that is done.
 func IntendArchiveStore(ctx context.Context, pool *pgxpool.Pool, dir string) error {
 	err := pgxdb.Write(ctx, pool, pgxdb.At("store: enter the directory for the call archive's files"), func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = %d`, callarchive.LockWait.Milliseconds())); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `LOCK TABLE context_call_archive_stores IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		if err := lockStores(ctx, tx); err != nil {
 			return err
 		}
 		_, err := tx.Exec(ctx, `INSERT INTO context_call_archive_stores AS i (id, place) SELECT $1::uuid, $2
@@ -68,6 +65,17 @@ func IntendArchiveStore(ctx context.Context, pool *pgxpool.Pool, dir string) err
 		return fmt.Errorf("store: enter the directory for the call archive's files: %w", err)
 	}
 	return nil
+}
+
+// lockStores closes the table of the places to writers until tx ends, so that who enters a
+// directory and who retires one come one after the other. It waits for no lock longer than
+// callarchive.LockWait, and tx for none after it.
+func lockStores(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = %d`, callarchive.LockWait.Milliseconds())); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `LOCK TABLE context_call_archive_stores IN SHARE ROW EXCLUSIVE MODE`)
+	return err
 }
 
 // RetireCommand takes the place out of the catalog. The JSON stands between single quotes
@@ -147,6 +155,9 @@ func UnusedStore(row string) string {
 // is needed for anything (StoreInUseError). The run lock is held: nothing packs, writes
 // anew or clears beside it, and no directory is opened. One that nothing could open yet is
 // taken out as well, until a ctxd is started with it again.
+//
+// The table is closed to writers before anything is read. So a ctxd that is started with a
+// directory meanwhile is seen here, or enters the directory once the place is retired.
 func RetireArchiveStore(ctx context.Context, pool *pgxpool.Pool, place string) (at time.Time, err error) {
 	err = pgxdb.Write(ctx, pool, pgxdb.At("store: retire a place of the call archive's files"), func(tx pgx.Tx) error {
 		var free bool
@@ -155,6 +166,9 @@ func RetireArchiveStore(ctx context.Context, pool *pgxpool.Pool, place string) (
 		}
 		if !free {
 			return ErrArchiveRunAtWork
+		}
+		if err := lockStores(ctx, tx); err != nil {
+			return err
 		}
 		var ids []string
 		if err := tx.QueryRow(ctx, `SELECT coalesce(array_agg(id::text), '{}') FROM context_call_archive_stores WHERE place = $1 AND retired_at IS NULL`, place).Scan(&ids); err != nil {
