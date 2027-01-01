@@ -3403,7 +3403,7 @@ func searchBlocksSQL(p searchParams) (string, []any) {
 			orderBy = `updated_at DESC, id DESC`
 		}
 	} else {
-		selectFields = `id, category, tags, title, scope, sensitivity, type_name, lifecycle_state, type_source, content, ` + guardRedactedMetadataSQL("$1") + `, created_at, updated_at, ` + untrustedOriginCol
+		selectFields = `id, category, tags, title, scope, sensitivity, type_name, lifecycle_state, type_source, content, ` + guardRedactedMetadataSQL("$1") + `, created_at, updated_at, ` + untrustedOriginCol + `, ` + packHeldSQL
 		if hasQuery {
 			// The same tie-break as the compact form (#368).
 			orderBy = fmt.Sprintf(
@@ -3451,10 +3451,10 @@ func searchBlocksSQL(p searchParams) (string, []any) {
 // sort by the planner itself (it holds a subquery).
 const (
 	// compactPageCols are the columns the page subquery hands up.
-	compactPageCols = `id, category, tags, title, scope, sensitivity, type_name, lifecycle_state, type_source, content, created_at, updated_at, untrusted_origin`
+	compactPageCols = `id, category, tags, title, scope, sensitivity, type_name, lifecycle_state, type_source, content, created_at, updated_at, untrusted_origin, pack`
 	// compactPreviewCols are the columns of a compact answer, in the order
 	// runSearchBlocks scans them, computed over the page.
-	compactPreviewCols = `id, category, tags, title, scope, sensitivity, type_name, lifecycle_state, type_source, LEFT(content, 200) AS content_preview, length(content) AS content_length, created_at, updated_at, ` + untrustedOriginCol
+	compactPreviewCols = `id, category, tags, title, scope, sensitivity, type_name, lifecycle_state, type_source, LEFT(content, 200) AS content_preview, length(content) AS content_length, created_at, updated_at, ` + untrustedOriginCol + `, ` + packHeldSQL
 )
 
 // runSearchBlocks executes a statement built by searchBlocksSQL and scans it
@@ -3470,16 +3470,17 @@ func runSearchBlocks(ctx context.Context, db pgxdb.Querier, set *blocktype.Set, 
 	results := make([]BlockPreview, 0)
 	for rows.Next() {
 		bp := BlockPreview{}
+		var held bool // the pack mark holds the row as untrusted (packHeldSQL)
 		if compact {
-			if err := rows.Scan(&bp.ID, &bp.Category, &bp.Tags, &bp.Title, &bp.Scope, &bp.Sensitivity, &bp.TypeName, &bp.LifecycleState, &bp.TypeSource, &bp.ContentPreview, &bp.ContentLength, &bp.CreatedAt, &bp.UpdatedAt, &bp.UntrustedOrigin); err != nil {
+			if err := rows.Scan(&bp.ID, &bp.Category, &bp.Tags, &bp.Title, &bp.Scope, &bp.Sensitivity, &bp.TypeName, &bp.LifecycleState, &bp.TypeSource, &bp.ContentPreview, &bp.ContentLength, &bp.CreatedAt, &bp.UpdatedAt, &bp.UntrustedOrigin, &held); err != nil {
 				return nil, fmt.Errorf("store: search blocks scan: %w", err)
 			}
 		} else {
-			if err := rows.Scan(&bp.ID, &bp.Category, &bp.Tags, &bp.Title, &bp.Scope, &bp.Sensitivity, &bp.TypeName, &bp.LifecycleState, &bp.TypeSource, &bp.Content, &bp.Metadata, &bp.CreatedAt, &bp.UpdatedAt, &bp.UntrustedOrigin); err != nil {
+			if err := rows.Scan(&bp.ID, &bp.Category, &bp.Tags, &bp.Title, &bp.Scope, &bp.Sensitivity, &bp.TypeName, &bp.LifecycleState, &bp.TypeSource, &bp.Content, &bp.Metadata, &bp.CreatedAt, &bp.UpdatedAt, &bp.UntrustedOrigin, &held); err != nil {
 				return nil, fmt.Errorf("store: search blocks scan: %w", err)
 			}
 		}
-		bp.Untrusted = untrustedOf(set, bp.TypeName) // V-11
+		bp.Untrusted = untrustedOf(set, bp.TypeName) || held // V-11; the mark frames whatever the type's row says (migration 219)
 		results = append(results, bp)
 	}
 	if err := rows.Err(); err != nil {
@@ -3520,10 +3521,11 @@ func RecentBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, r
 	results := make([]BlockPreview, 0, limit)
 	for rows.Next() {
 		bp := BlockPreview{}
-		if err := rows.Scan(&bp.ID, &bp.Category, &bp.Tags, &bp.Title, &bp.Scope, &bp.TypeName, &bp.LifecycleState, &bp.TypeSource, &bp.ContentPreview, &bp.ContentLength, &bp.CreatedAt, &bp.UpdatedAt, &bp.UntrustedOrigin); err != nil {
+		var held bool // as in runSearchBlocks
+		if err := rows.Scan(&bp.ID, &bp.Category, &bp.Tags, &bp.Title, &bp.Scope, &bp.TypeName, &bp.LifecycleState, &bp.TypeSource, &bp.ContentPreview, &bp.ContentLength, &bp.CreatedAt, &bp.UpdatedAt, &bp.UntrustedOrigin, &held); err != nil {
 			return nil, fmt.Errorf("store: recent blocks scan: %w", err)
 		}
-		bp.Untrusted = untrustedOf(set, bp.TypeName) // V-11
+		bp.Untrusted = untrustedOf(set, bp.TypeName) || held // V-11; the mark frames whatever the type's row says (migration 219)
 		results = append(results, bp)
 	}
 	if err := rows.Err(); err != nil {

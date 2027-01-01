@@ -126,8 +126,8 @@ Which errors carry a code is a property of each tool's write path: `store`,
 `blob_store` and `blob_link` code every rejection; `update` codes the verdict of
 its gate chain, the identity collision (`constraint`, see [`update`](#update)) and
 a refused edit (`edit_mismatch`, `size_cap`), tags or metadata over the block's bounds (`size_cap`), and, when it stages, `provenance_protected` for a target that carries the derived
-layer's provenance (no card is issued for an update the confirm cannot execute);
-`archive` codes `provenance_protected` and, when it stages,
+layer's provenance (no card is issued for an update the confirm cannot execute), and `pack_protected` for a block held from a pack, staged or not;
+`archive` codes `provenance_protected`, `pack_protected` and, when it stages,
 `rate_limit`; `confirm` codes the claim verdict, the identity collision of a
 confirmed update and `size_cap` for a card staged before the tag cap with a longer
 tag or whose metadata passes the block's bound (issue #569); the issue tools code
@@ -176,7 +176,7 @@ and a `supersedes` that names it answer `pack_protected`, and `guard_resolve` sk
 id with that reason. A key that stages its writes gets the answer before a card is
 written, with one exception: a `store` onto the identity is staged like any store and
 refused when it is confirmed. A `store` of exactly what the block already holds writes
-nothing and answers "No change needed", as for any block. A block of a pack imported as trusted is written like any
+nothing and answers "No change needed", as for any block. `search`, `recent` and `get` flag such a block as untrusted by its mark, whatever the registry's row of the type says. A block of a pack imported as trusted is written like any
 block ([API](api.md), "Blocks from a pack").
 
 **Untrusted origin.** A block may be re-typed out of such a type (by [`update`](#update),
@@ -613,7 +613,7 @@ of one item names it, its text behind the prefix `items[<i>]:` (the item's posit
 a gate of the item (as `store` answers it), `constraint` for two items with the same
 category, title and scope, `supersedes_conflict` for two items that declare to
 supersede the same block, and, decided in the transaction on the block as it is then,
-`provenance_protected`, `constraint` (an explicit type onto a comment or an issue) and
+`provenance_protected`, `pack_protected`, `constraint` (an explicit type onto a comment or an issue) and
 the supersedes codes — the items written before it in the transaction are rolled back.
 The transaction writes the items in (scope, category, title) order, and an item that
 declares a `supersedes` is checked against its target as the items written before it
@@ -818,7 +818,7 @@ unarchives.
 It behaves like the REST `manage delete` action, which also archives: the id resolves
 within the scopes the key may write (a block grant gives no write access), and a block
 that carries a derived `provenance` is refused with `provenance_protected` and stays
-live.
+live, as is a block held from a pack as untrusted, with `pack_protected`.
 **Answer:** `Archived: <title> (id: <uuid>, category: <category>)`. An unknown id, a
 block outside the key's writable scopes and an already archived block all answer
 `Block not found (or not in a writable scope of this key)`. Staged for
