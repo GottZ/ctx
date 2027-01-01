@@ -235,3 +235,88 @@ func SetArchiveFilesOffline(ctx context.Context, q pgxdb.Querier, archive string
 	}
 	return files, nil
 }
+
+// ArchiveOrderCopy is an order as the directory of the archive's files has it
+// (callarchive/cold, CopyOrders): all that the deletion wrote, but for the id of its
+// request, which is a text of the caller's.
+type ArchiveOrderCopy struct {
+	ID       string      `json:"id"`
+	Reason   string      `json:"reason"`
+	Covers   string      `json:"covers"`
+	BlockIDs []uuid.UUID `json:"block_ids,omitempty"`
+	Scopes   []string    `json:"scopes,omitempty"`
+	AsOf     time.Time   `json:"as_of"`
+	// TenantID nil: whoever owned the scopes. CompletedAt nil: the deletion was at work,
+	// or had stopped part-way.
+	TenantID    *string    `json:"tenant_id"`
+	ActorKeyID  *string    `json:"actor_key_id"`
+	CreatedAt   time.Time  `json:"created_at"`
+	CompletedAt *time.Time `json:"completed_at"`
+}
+
+// ArchiveDeletions are the deletions that gave orders, the oldest first.
+func ArchiveDeletions(ctx context.Context, q pgxdb.Querier) ([]string, error) {
+	rows, err := q.Query(ctx, `SELECT deletion_id::text FROM context_call_archive_erasures GROUP BY deletion_id ORDER BY deletion_id`)
+	if err != nil {
+		return nil, fmt.Errorf("store: the deletions of the call archive: %w", err)
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("store: the deletions of the call archive: %w", err)
+	}
+	return ids, nil
+}
+
+// ArchiveOrdersOfDeletion are the orders of one deletion, in the order they were given in.
+// One of a kind that this release does not know is an error: it can have more to say.
+func ArchiveOrdersOfDeletion(ctx context.Context, q pgxdb.Querier, deletion string) ([]ArchiveOrderCopy, error) {
+	rows, err := q.Query(ctx, `SELECT id::text, reason, covers, block_ids, scopes, as_of, tenant_id::text, actor_key_id::text, created_at, completed_at
+	  FROM context_call_archive_erasures WHERE deletion_id = $1::uuid ORDER BY created_at, id`, deletion)
+	if err != nil {
+		return nil, fmt.Errorf("store: the orders of the deletion %s: %w", deletion, err)
+	}
+	orders, err := pgx.CollectRows(rows, pgx.RowToStructByPos[ArchiveOrderCopy])
+	if err != nil {
+		return nil, fmt.Errorf("store: the orders of the deletion %s: %w", deletion, err)
+	}
+	for i := range orders {
+		o := &orders[i]
+		if o.Covers != coversBlocks && o.Covers != coversScopes && o.Covers != coversScopesWithoutBlocks {
+			return nil, fmt.Errorf("store: the order %s covers %q, which this release does not know", o.ID, o.Covers)
+		}
+		o.AsOf, o.CreatedAt = o.AsOf.UTC(), o.CreatedAt.UTC()
+		if o.CompletedAt != nil {
+			at := o.CompletedAt.UTC()
+			o.CompletedAt = &at
+		}
+	}
+	return orders, nil
+}
+
+// CountArchiveOrders counts the orders of the catalog, and those of them that are not
+// copied. copied is how many were when somebody looked last, open those of these that were
+// not complete then: one that is complete now is not copied as it is. No order is ever
+// taken back, so what is not among the copied ones came since. (A catalog with fewer orders
+// than were copied is another one: none of its orders counts as copied.)
+func CountArchiveOrders(ctx context.Context, q pgxdb.Rower, copied int64, open []string) (all, missing int64, err error) {
+	if err := q.QueryRow(ctx, `SELECT count(*), CASE WHEN count(*) < $1 THEN count(*)
+	    ELSE count(*) - $1 + count(*) FILTER (WHERE completed_at IS NOT NULL AND id = ANY($2::uuid[])) END FROM context_call_archive_erasures`, copied, open).
+		Scan(&all, &missing); err != nil {
+		return 0, 0, fmt.Errorf("store: count the erasure orders: %w", err)
+	}
+	return all, missing, nil
+}
+
+// ArchiveFilesHaveAPlace: some instance has a directory for the archive's files, or had one
+// that the catalog has not retired. One that nothing could open yet counts (IntendArchiveStore):
+// orders wait for it as well.
+func ArchiveFilesHaveAPlace(ctx context.Context, q pgxdb.Rower) (some bool, err error) {
+	have, err := haveErasures(ctx, q)
+	if err != nil || !have {
+		return false, err
+	}
+	if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive_stores WHERE retired_at IS NULL)`).Scan(&some); err != nil {
+		return false, fmt.Errorf("store: the places of the archive's files: %w", err)
+	}
+	return some, nil
+}

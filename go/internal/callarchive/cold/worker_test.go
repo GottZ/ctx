@@ -150,6 +150,11 @@ func TestWorkerChild(t *testing.T) {
 			t.Fatalf("stdin %s", in)
 		}
 		_, _ = os.Stdout.WriteString(`{"tidied":{"kept":{"a":{"file":"f"}}}}`)
+	case "orders":
+		if string(in) != `{"day":"0001-01-01T00:00:00Z","drop":false,"orders":true}` {
+			t.Fatalf("stdin %s", in)
+		}
+		_, _ = os.Stdout.WriteString(`{"orders":{"orders":3,"incomplete":["a"],"error":"one is not"}}`)
 	case "tidy beside a run":
 		_, _ = os.Stdout.WriteString(`{"tidied":{"kept":null}}`)
 	case "tidy in part":

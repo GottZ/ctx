@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/GottZ/ctx/internal/auth"
+	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/store"
 )
 
@@ -107,6 +108,7 @@ func (h *ManageHandler) handleCallArchiveClear(w http.ResponseWriter, r *http.Re
 		}
 		clearing.Scopes = []string{spec.Scope}
 	}
+	defer record.OrdersGiven(ctx) // whatever comes of it
 	cleared, err := store.ClearCallArchive(ctx, h.pool, clearing)
 	if errors.Is(err, store.ErrAsOfAhead) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": asOfAhead})
@@ -117,7 +119,7 @@ func (h *ManageHandler) handleCallArchiveClear(w http.ResponseWriter, r *http.Re
 		return
 	}
 	body := map[string]any{"success": true, "action": "call-archive-clear", "scopes": clearing.Scopes,
-		"deleted": cleared.Rows, "cold_archives": cleared.ColdArchives}
+		"deleted": cleared.Rows, "cold_archives": cleared.ColdArchives.OrdersToCopy(ctx, h.pool, cleared.DeletionID, record.CopiesOrders())}
 	if !cleared.AsOf.IsZero() {
 		body["as_of"] = cleared.AsOf
 	}

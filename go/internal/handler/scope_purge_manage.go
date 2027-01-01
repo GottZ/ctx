@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/GottZ/ctx/internal/auth"
+	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/store"
 )
 
@@ -82,6 +83,9 @@ func (h *ManageHandler) handlePurge(w http.ResponseWriter, r *http.Request, ar *
 	if spec.ConfirmBlocks != nil {
 		runCtx = context.WithoutCancel(ctx)
 	}
+	if spec.ConfirmBlocks != nil {
+		defer record.OrdersGiven(runCtx) // whatever comes of it
+	}
 	res, err := store.PurgeScope(runCtx, h.pool, store.PurgeQuery{
 		Scope:         spec.Scope,
 		AllTenants:    ar.IsServerAdmin(),
@@ -91,6 +95,9 @@ func (h *ManageHandler) handlePurge(w http.ResponseWriter, r *http.Request, ar *
 		Stamp:         auditStamp(r, ar),
 		AsOf:          spec.AsOf.at,
 	})
+	if res != nil {
+		res.ColdArchives.OrdersToCopy(runCtx, h.pool, res.DeletionID, record.CopiesOrders())
+	}
 	switch {
 	case errors.Is(err, store.ErrAsOfAhead):
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": asOfAhead})

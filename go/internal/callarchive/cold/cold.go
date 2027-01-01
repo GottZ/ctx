@@ -5,7 +5,8 @@
 // that file whole once more and takes the day out of the table; its rows are in
 // the file alone from then on, and the catalog says "cold". So a row is at any
 // time in the table, or in a file that is cold. A third step reaches the rows that
-// were deleted since: Apply takes them out of the files, on command alone.
+// were deleted since: Apply takes them out of the files, on command alone. Beside the files
+// lies a copy of every erasure order, which a restored database lacks (orders.go).
 //
 // # Packing
 //

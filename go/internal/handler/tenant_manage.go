@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/GottZ/ctx/internal/auth"
+	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/pgxdb"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/google/uuid"
@@ -700,6 +701,7 @@ func (h *ManageHandler) handleTenantDelete(w http.ResponseWriter, r *http.Reques
 	// as actor (PruneTenant pins the channel; migration 160).
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), tenantDeleteDeadline)
 	defer cancel()
+	defer record.OrdersGiven(dctx) // whatever comes of it
 	err = store.PruneTenant(dctx, h.pool, req.ID, auditStamp(r, ar), asOf...)
 	if errors.Is(err, store.ErrAsOfAhead) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": asOfAhead})
@@ -723,7 +725,8 @@ func (h *ManageHandler) handleTenantDelete(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": msg})
 		return
 	}
-	body := map[string]any{"success": true, "deleted": req.ID, "cold_archives": store.TenantColdArchives(dctx, h.pool, id.String())}
+	body := map[string]any{"success": true, "deleted": req.ID, "cold_archives": store.TenantColdArchives(dctx, h.pool, id.String()).
+		OrdersToCopy(dctx, h.pool, store.TenantDeletion(dctx, h.pool, id.String()), record.CopiesOrders())}
 	at, scopes := store.TenantDeletedAsOf(dctx, h.pool, id.String())
 	if at != nil {
 		body["as_of"] = at

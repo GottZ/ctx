@@ -59,7 +59,10 @@ type place struct {
 // But a place that was entered as a folder and never had a file gives way to the directory that
 // ctxd is started with (Options.first, places.giveWay): it can be the empty folder below a disk
 // that was not mounted at the first start, or a path that somebody mistyped. Nothing is looked
-// for in it, so nothing is lost with its entry. A run that is to write a file does not change
+// for in it, so nothing is lost with its entry. It can have copies of erasure orders, which hold
+// it back no more than they keep a place from being retired: the next run copies every order of
+// the catalog into the directory that is the place then (orders.go), and the copies stay where
+// they are, with those that a restored catalog lacks. A run that is to write a file does not change
 // places: it would write it below a disk that has just gone.
 func openPlace(ctx context.Context, o Options) (*place, func(), error) {
 	var d directory

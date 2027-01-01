@@ -32,21 +32,28 @@ type janitorStats struct {
 	owedDays           []store.OwedArchiveDay
 	keptFiles          map[string]callarchive.KeptFile
 	fileCheck          callarchive.FileCheck
-	unfitFiles         []callarchive.UnfitFile // never changed in place
+	unfitFiles         []callarchive.UnfitFile  // never changed in place
+	orderCopies        *callarchive.OrderCopies // as well
 }
 
 // Run is the janitor loop: once at the start, then every JanitorEvery until
-// ctx ends.
+// ctx ends. Between two of them it copies the erasure orders that this instance gave.
 func (r *Recorder) Run(ctx context.Context) {
 	t := time.NewTicker(r.opts.JanitorEvery)
 	defer t.Stop()
 	for {
 		r.janitorOnce(ctx)
+		r.copyOrders(ctx)
 		r.checkFiles(ctx)
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
+		for due := false; !due; {
+			select {
+			case <-ctx.Done():
+				return
+			case <-r.ordersGiven:
+				r.copyOrders(ctx)
+			case <-t.C:
+				due = true
+			}
 		}
 	}
 }

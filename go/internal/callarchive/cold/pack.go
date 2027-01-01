@@ -308,7 +308,7 @@ func takeRunLock(ctx context.Context, pool *pgxpool.Pool) (context.Context, *run
 	}
 	if !got {
 		conn.Release()
-		return nil, nil, busy("a day is being packed or dropped already, or a file is written anew, here or by another instance; ask again when it is done")
+		return nil, nil, busy("a run over the archive's files is at work already, here or by another instance: it packs or drops a day, writes a file anew, checks one, clears up after a stopped run, takes files into the catalog, or copies the erasure orders; ask again when it is done")
 	}
 	locked, cancel := context.WithCancelCause(ctx)
 	l := &runLock{conn: conn, base: context.WithoutCancel(ctx), lost: cancel}

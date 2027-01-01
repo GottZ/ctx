@@ -200,6 +200,43 @@ func TestStoppedPackingGoesAtTheStart(t *testing.T) {
 	}
 }
 
+// TestTheServerCopiesTheOrders (#698): a ctxd with a directory copies every erasure order
+// into it by a process of its own: those that were given before at its start, and that of a
+// deletion behind the deletion.
+func TestTheServerCopiesTheOrders(t *testing.T) {
+	ctx, stop := context.WithCancel(context.Background())
+	t.Cleanup(killPackChildren)
+	defer stop()
+	pool, dsn := testdb.SetupTestDBWithDSN(t)
+	dir := testtree.Scratch(t)
+	clear := func() {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `INSERT INTO context_call_archive (created_at, pipeline, scopes) VALUES (now(), 'pk', '{private}')`); err != nil {
+			t.Fatal(err)
+		}
+		if c, err := store.ClearCallArchive(ctx, pool, store.ArchiveClear{Scopes: []string{"private"}}); err != nil || c.DeletionID == "" {
+			t.Fatalf("%+v %v", c, err)
+		}
+	}
+	clear()
+	t.Setenv("CTX_ARCHIVE_COLD_DIR", dir)
+	cfg := archiveConfig(t, nil)
+	workerEnv(t, dsn) // archiveConfig has set another database's
+	startCallArchive(ctx, pool, config.NewStore(cfg))
+	defer record.Install(nil)
+	for n := int64(1); n < 3; n++ {
+		keepUntil(t, "the orders are copied", func() bool {
+			o := record.Installed().Stats().OrderCopies
+			return o != nil && o.Orders == n && o.NotCopied != nil && *o.NotCopied == 0
+		})
+		if files, err := filepath.Glob(filepath.Join(dir, "*.ctxord")); err != nil || int64(len(files)) != n {
+			t.Errorf("%d orders, and the directory has %q (%v)", n, files, err)
+		}
+		clear()
+		record.OrdersGiven(ctx)
+	}
+}
+
 // TestADirectoryThatHangs (L2 of the reviews of #913 and #927): the file of a packed day
 // that is due cannot be opened, the call does not come back (a pipe that nobody writes
 // to). The janitor leaves the child to itself and does what needs no file: the day that

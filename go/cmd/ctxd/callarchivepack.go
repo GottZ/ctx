@@ -51,10 +51,10 @@ func wireCallArchivePacker(ctx context.Context, pool *pgxpool.Pool, h *handler.M
 }
 
 // coldOptions gives the archive's janitor the directory, without which no day leaves the
-// table by way of a file and with which none leaves it otherwise, and its three uses of it: it
+// table by way of a file and with which none leaves it otherwise, and its four uses of it: it
 // clears what a stopped packing run left, the first time at the start, it
-// drops a packed day that is due only through the check of its file, and it has one
-// file a run checked again. All read
+// drops a packed day that is due only through the check of its file, it has one
+// file a run checked again, and it copies the erasure orders there. All read
 // files whole, and that is the child's work.
 //
 // Before anything else the catalog gets the directory: what becomes of this process, of the
@@ -78,6 +78,13 @@ func coldOptions(ctx context.Context, o record.Options, cfg *config.Store) recor
 		}
 		o.Silent = archiveWatch.Silent
 		o.Check = (&cold.Checker{Pool: o.Pool, Ask: w.Check}).Check
+		o.CopyOrders = func(ctx context.Context) (record.CopiedOrders, error) {
+			c, err := w.CopyOrders(ctx, o.Pool)
+			if c == nil {
+				return record.CopiedOrders{}, err
+			}
+			return record.CopiedOrders{Orders: c.Orders, Incomplete: c.Incomplete, Error: c.Error}, err
+		}
 	}
 	return o
 }

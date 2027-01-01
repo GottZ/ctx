@@ -134,7 +134,7 @@ func (d *OwedArchiveDay) Explain(directory bool, kept map[string]callarchive.Kep
 	case file.File != "":
 		d.Reason = fmt.Sprintf(ended+", and has left the file %s, which stays: %s. When these rows are in the table again, or somebody has looked at the file and removed it, %s. %s", file.File, file.Reason, then, stays)
 	case d.Working:
-		d.Reason = "a packing run has it open, or a stopped one had while another is at work now, which clears that. " + stays
+		d.Reason = "a packing run has it open, or a stopped one had while another is at work now: that one clears it, or the next run of the janitor does. " + stays
 	case directory && attempt != "":
 		d.Reason = fmt.Sprintf(ended+", and what that left, the files of attempt %s, is not cleared: the log says why. Once it is, %s. %s", attempt, then, stays)
 		if d.inTable {
