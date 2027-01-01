@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -263,5 +264,104 @@ func TestCallArchiveStoreRetire(t *testing.T) {
 	}
 	if code, _ := call("/mnt/x"); code != http.StatusConflict {
 		t.Errorf("asked again: %d", code)
+	}
+}
+
+// TestCallArchiveStoreRetireWhileTheCatalogIsHeld: another transaction keeps the command from
+// a table of the catalog for longer than it waits: from that of the places by a write, from
+// one that the command only reads by a lock that keeps readers out, as a migration takes. The
+// answer says so and to ask again, and nothing is retired. Once that transaction is over, the
+// same request retires the place.
+func TestCallArchiveStoreRetireWhileTheCatalogIsHeld(t *testing.T) {
+	const locked = `LOCK TABLE context_call_archive_%s IN ACCESS EXCLUSIVE MODE`
+	for name, c := range map[string]struct {
+		holds string
+		asks  string // the holder, while the command waits for it: a deadlock
+		log   string
+	}{
+		"a write to the places":         {holds: `INSERT INTO context_call_archive_stores (id, place) VALUES (gen_random_uuid(), '/mnt/y')`, log: "SQLSTATE 55P03"},
+		"the days":                      {holds: fmt.Sprintf(locked, "cold"), log: "SQLSTATE 55P03"},
+		"the files":                     {holds: fmt.Sprintf(locked, "copies"), log: "SQLSTATE 55P03"},
+		"the orders":                    {holds: fmt.Sprintf(locked, "erasure_targets"), log: "SQLSTATE 55P03"},
+		"the days, and then the places": {holds: fmt.Sprintf(locked, "cold"), asks: fmt.Sprintf(locked, "stores"), log: "SQLSTATE 40P01"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool := testdb.SetupTestDB(t)
+			ctx, stop := context.WithTimeout(context.Background(), 4*callarchive.LockWait)
+			defer stop()
+			h := NewManageHandler(pool, nil, nil, nil, nil, nil, nil, nil)
+			if err := store.IntendArchiveStore(ctx, pool, "/mnt/x"); err != nil {
+				t.Fatal(err)
+			}
+			holder, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = holder.Rollback(context.Background()) }()
+			if c.asks != "" { // the command is the one that looks for the deadlock
+				if _, err := holder.Exec(ctx, `SET LOCAL deadlock_timeout = '1min'`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := holder.Exec(ctx, c.holds); err != nil {
+				t.Fatal(err)
+			}
+			var log bytes.Buffer
+			before := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+			t.Cleanup(func() { slog.SetDefault(before) })
+			call := func(ctx context.Context) (int, map[string]any) {
+				t.Helper()
+				r := httptest.NewRequest(http.MethodPost, "/api/manage", strings.NewReader(`{"action":"call-archive-store-retire","data":{"place":"/mnt/x"}}`))
+				rec := httptest.NewRecorder()
+				h.HandleManage(rec, r.WithContext(context.WithValue(ctx, authResultKey, &auth.AuthResult{IsValid: true, IsAdmin: true, HomeScope: "_global"})))
+				var body map[string]any
+				if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+					t.Fatalf("%v: %s", err, rec.Body)
+				}
+				return rec.Code, body
+			}
+			asked := make(chan error, 1)
+			if c.asks == "" {
+				asked <- nil
+				// The wait that ends with the request says nothing about the catalog.
+				brief, end := context.WithTimeout(ctx, callarchive.LockWait/2)
+				defer end()
+				if code, body := call(brief); code != http.StatusInternalServerError {
+					t.Errorf("a request that ends before the wait does: %d %v", code, body)
+				}
+			} else {
+				go func() {
+					for waits := false; !waits; {
+						if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND relation = 'context_call_archive_cold'::regclass AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))`).Scan(&waits); err != nil {
+							asked <- err
+							return
+						}
+					}
+					_, err := holder.Exec(ctx, c.asks)
+					asked <- err
+				}()
+			}
+			code, body := call(ctx)
+			if _, used := body["in_use"]; code != http.StatusConflict || body["success"] != false || used || body["error"] != "something holds the catalog of the archive's files: ask again when it is done" {
+				t.Errorf("while the catalog is held: %d %v", code, body)
+			}
+			if !strings.Contains(log.String(), c.log) {
+				t.Errorf("the log does not say what was waited for: %s", log.String())
+			}
+			if err := <-asked; err != nil {
+				t.Fatal(err)
+			}
+			if err := holder.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var retired int
+			if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM context_call_archive_stores WHERE retired_at IS NOT NULL`).Scan(&retired); err != nil || retired != 0 {
+				t.Errorf("%d places are retired (%v), want none", retired, err)
+			}
+			if code, body := call(ctx); code != http.StatusOK || body["success"] != true || body["place"] != "/mnt/x" || body["retired_at"] == nil {
+				t.Errorf("once it is not: %d %v", code, body)
+			}
+		})
 	}
 }

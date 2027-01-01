@@ -311,6 +311,122 @@ func TestADirectoryIsWantedWhileThePlaceIsRetired(t *testing.T) {
 	}
 }
 
+// beforeStatement calls do before its connection runs the statement n, counted from 1.
+type beforeStatement struct {
+	n  int
+	do func(sql string)
+}
+
+func (b *beforeStatement) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	if b.n--; b.n == 0 {
+		b.do(q.SQL)
+	}
+	return ctx
+}
+
+func (*beforeStatement) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// TestACtxdIsStartedWhileThePlaceIsRetired (#698): whichever statement of the retirement comes
+// next when a ctxd with a directory is started, the retirement sees that one and is refused,
+// or the directory is entered once the place is retired. So the day stays in the table, also
+// when that ctxd has ended before its janitor ran.
+func TestACtxdIsStartedWhileThePlaceIsRetired(t *testing.T) {
+	ctx := context.Background()
+	for name, c := range map[string]struct {
+		place   bool // what is retired is a place for files, not a directory that nothing could open
+		another bool // the ctxd is started with another directory
+	}{
+		"a place":                                  {place: true},
+		"a place, and another directory":           {place: true, another: true},
+		"a directory that nothing could ever open": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newPackFixture(t)
+			f.seed(t, 4)
+			f.alone(t)
+			table := f.table(t)
+			known, dir := "/nowhere", "/nowhere"
+			if c.place {
+				known = f.dir
+			}
+			if c.place && !c.another {
+				dir = f.dir
+			}
+			seen, entered := 0, 0
+			for n := 1; ; n++ {
+				f.exec(t, `DELETE FROM context_call_archive_stores`)
+				if err := store.IntendArchiveStore(ctx, f.pool, known); err != nil {
+					t.Fatal(err)
+				}
+				if c.place {
+					if _, err := Tidy(ctx, f.options(testHooks{})); err != nil {
+						t.Fatal(err)
+					}
+				}
+				want := f.places(t)
+				next, end, started := "", func() {}, make(chan error, 1)
+				cfg := f.pool.Config()
+				cfg.ConnConfig.Tracer = &beforeStatement{n: n, do: func(sql string) {
+					next, end = sql, f.called(t, "ctxd dBCD2345 v218 env=")
+					go func() { started <- store.IntendArchiveStore(ctx, f.pool, dir) }()
+					until(t, "the start is over, or waits for the retirement", func() bool {
+						return len(started) > 0 || len(f.ids(t, `SELECT pid::text FROM pg_locks WHERE NOT granted AND relation = 'context_call_archive_stores'::regclass AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`)) > 0
+					})
+				}}
+				pool := must(pgxpool.NewWithConfig(ctx, cfg))
+				_, err := store.RetireArchiveStore(ctx, pool, known)
+				pool.Close()
+				if next == "" { // it has no statement n
+					break
+				}
+				if err := <-started; err != nil {
+					t.Fatalf("a start before %q: %v", next, err)
+				}
+				var used *store.StoreInUseError
+				switch {
+				case err == nil:
+					entered++
+					want = []string{"wanted " + dir}
+				case errors.As(err, &used) && len(used.Use.Instances) == 1 && strings.HasPrefix(used.Use.Instances[0], "ctxd dBCD2345 "):
+					seen++
+				default:
+					t.Fatalf("a start before %q: %v", next, err)
+				}
+				if places := f.places(t); !slices.Equal(places, want) {
+					t.Errorf("a start before %q: the retirement says %v, and the catalog knows %q, want %q", next, err, places, want)
+				}
+				end()
+				until(t, "that ctxd has ended", func() bool {
+					return len(f.ids(t, `SELECT pid::text FROM pg_stat_activity WHERE datname = current_database() AND application_name LIKE 'ctxd %'`)) == 0
+				})
+				if s := f.janitor(t, false, due(t)["by age"]); s.DaysKept != 1 || f.table(t) != table {
+					t.Fatalf("a start before %q: the day is gone: %+v", next, s)
+				}
+			}
+			if seen == 0 || entered == 0 {
+				t.Errorf("%d starts were seen, and %d entered their directory", seen, entered)
+			}
+		})
+	}
+}
+
+// TestTheRetirementWaitsNoLongerThanADrop: it has the run lock while it waits for the places,
+// and no day is packed in that time.
+func TestTheRetirementWaitsNoLongerThanADrop(t *testing.T) {
+	f := newPackFixture(t)
+	ctx, stop := context.WithTimeout(context.Background(), 4*record.LockWait)
+	defer stop()
+	if err := store.IntendArchiveStore(ctx, f.pool, "/nowhere"); err != nil {
+		t.Fatal(err)
+	}
+	tx := must(f.pool.Begin(ctx))
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	must(tx.Exec(ctx, `LOCK TABLE context_call_archive_stores IN ROW EXCLUSIVE MODE`))
+	if _, err := store.RetireArchiveStore(ctx, f.pool, "/nowhere"); !record.Waited(err) || f.retired(t) != 0 {
+		t.Errorf("behind somebody who holds the places: %v, %d retired", err, f.retired(t))
+	}
+}
+
 // TestAWantedDirectoryIsNoPlace: nothing takes a directory that nothing could open for one
 // that has files. The attempt that began since it was entered is in the place before it, and
 // neither the report nor the check of the files asks for it.
