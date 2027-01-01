@@ -431,8 +431,12 @@ def test_what_the_plugin_knows_of_hermes_is_so(source):
     # Where it unpacks pictures to make them smaller, which the plugin does in its place: at these two failures, and nowhere else on the
     # way of a member's message.
     recovers = (text("agent/turn_recovery.py") + (text("agent/turn_overflow.py") if "shrink" in text("agent/turn_overflow.py") else ""))
-    assert "FailoverReason.image_too_large and not _retry.image_shrink_retry_attempted" in recovers
+    flag = "_retry.image_shrink_retry_attempted"                    # once, in the place itself or in a function of its own
+    there = [f"FailoverReason.image_too_large and not {flag}:\n        {flag} = True\n"]
+    apart = ["FailoverReason.image_too_large and _shrink_oversized_images(", f"    if {flag}:\n        return False\n    {flag} = True\n"]
+    assert any(all(part in recovers for part in form) for form in (there, apart))
     assert recovers.count("shrink_image_parts_in_messages(") + recovers.count("shrink_and_cache_image_parts(") <= 2
+    assert recovers.count("_shrink_oversized_images(") in (0, 2)            # the function and the one place that calls it
     assert pictures.SMALLER == {"image_too_large", "payload_too_large"} <= reasons
     (one_at_a_time,) = home.ONE_AT_A_TIME               # and where another model describes pictures
     assert f'"{one_at_a_time}", "max_concurrency", int' in text("tools/vision_tools.py")
