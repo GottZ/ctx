@@ -142,6 +142,10 @@ func ReadOthers(ctx context.Context, q pgxdb.Querier) (Others, error) {
 	if err != nil {
 		return o, fmt.Errorf("instances: read the sessions: %w", err)
 	}
+	own := self
+	if own == "" { // a child process of a ctxd has its name from the environment alone
+		own, _, _, _, _ = parse(os.Getenv(envAppName))
+	}
 	var seen []string
 	var pid int
 	var name string
@@ -164,7 +168,7 @@ func ReadOthers(ctx context.Context, q pgxdb.Querier) (Others, error) {
 				at += fmt.Sprintf(", application_name %q", name)
 			}
 			o.Older = append(o.Older, "a ctxd of an older release "+at+")")
-		case id == self || slices.Contains(seen, id):
+		case id == own || slices.Contains(seen, id):
 		default:
 			seen = append(seen, id)
 			if len(env) > 0 {

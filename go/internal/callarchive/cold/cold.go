@@ -157,8 +157,12 @@ type Options struct {
 	// default; below 0: there is not enough to pack at all (LimitMemory).
 	Memory int64
 
-	life *life // what the run does to Dir, for who watches it
-	test testHooks
+	// first: the server was started with Dir, and no run has opened it since (openPlace).
+	first bool
+	// opened: where Tidy says that it has opened Dir; nil: nowhere.
+	opened *bool
+	life   *life // what the run does to Dir, for who watches it
+	test   testHooks
 }
 
 // testHooks are the places where a test steps in; nil in ctxd.
@@ -179,6 +183,8 @@ type testHooks struct {
 	applied func(n int, tx pgx.Tx) error
 	// disk wraps what the run does to its directory.
 	disk func(disk) disk
+	// top says instead of the kernel whether dir is the top of a file system (isTop).
+	top func(dir string) (top, folder bool)
 }
 
 func (h testHooks) step(n int, a attempt) error {

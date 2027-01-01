@@ -95,8 +95,10 @@ func (r *run) publishOnce(ctx context.Context, a attempt, idx *arcfile.Index, su
 		if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = %d`, record.LockWait.Milliseconds())); err != nil {
 			return err
 		}
-		// The attempt's own row before the erase lock. Nothing takes the two in the
-		// other order while the row is one of an attempt; of a published file every
+		// The attempt's own row before the erase lock. Nothing waits for the two in the
+		// other order while the row is one of an attempt: the statement that gives a day
+		// up has the erase lock when it comes to the row, and leaves one that is locked
+		// (SKIP LOCKED, store.GiveUpSQL). Of a published file every
 		// deletion does (the key its orders refer to), so whoever writes one of those
 		// anew has to take the erase lock first. The row, because whoever clears an attempt locks its row before it
 		// removes a file, so the file that is there now stays until this

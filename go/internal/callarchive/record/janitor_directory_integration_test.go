@@ -39,6 +39,27 @@ func (f *catalogFixture) otherCtxd(t *testing.T, id string) {
 	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 }
 
+// olderCtxd is one of a release that does not name its sessions: its listener waits.
+func (f *catalogFixture) olderCtxd(t *testing.T) {
+	t.Helper()
+	conn, err := pgx.ConnectConfig(context.Background(), f.pool.Config().ConnConfig.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+	if _, err := conn.Exec(context.Background(), `listen "ctx_events"`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// wants is the start of a ctxd with the directory.
+func (f *catalogFixture) wants(t *testing.T, dir string) {
+	t.Helper()
+	if err := store.IntendArchiveStore(context.Background(), f.pool, dir); err != nil {
+		t.Fatal(err)
+	}
+}
+
 var limits = map[string]func(*record.Policy){
 	"by age":  func(p *record.Policy) { p.RetentionDays = 30 },
 	"by size": func(p *record.Policy) { p.MaxBytes = 15 }, // one row of 10
@@ -62,7 +83,9 @@ func TestNoDayGoesWithoutAFile(t *testing.T) {
 			"one that is retired":         {false, func(t *testing.T, f *catalogFixture) { f.exec(t, enterPlace, true) }, false, ""},
 			"another ctxd's":              {false, func(t *testing.T, f *catalogFixture) { f.otherCtxd(t, "dBCD2345") }, true, "another one has: ctxd dBCD2345 (pid "},
 			"another ctxd's without one":  {false, func(t *testing.T, f *catalogFixture) { f.otherCtxd(t, "nBCD2345") }, false, ""},
-			"another ctxd's, unsaid":      {false, func(t *testing.T, f *catalogFixture) { f.otherCtxd(t, "ABCD2345") }, false, ""},
+			"another ctxd's, unsaid":      {false, func(t *testing.T, f *catalogFixture) { f.otherCtxd(t, "ABCD2345") }, true, "another one may have one without saying so: ctxd ABCD2345 of a release that does not say whether it has one (pid "},
+			"an older ctxd's":             {false, func(t *testing.T, f *catalogFixture) { f.olderCtxd(t) }, true, "another one may have one without saying so: a ctxd of an older release (pid "},
+			"one that never opened":       {false, func(t *testing.T, f *catalogFixture) { f.wants(t, "/archive") }, true, `a ctxd was started with /archive as archive.cold_dir, and nothing could open that directory yet`},
 			"retired here, and yet given": {true, func(t *testing.T, f *catalogFixture) { f.exec(t, enterPlace, true) }, true, "this instance has /archive"},
 			"the file was given up": {true, func(t *testing.T, f *catalogFixture) {
 				testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), State: "expired", Rows: 1})
@@ -334,10 +357,20 @@ func TestNoRunTakesUpADayThatIsGivenUp(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	soon, cancel := context.WithTimeout(ctx, record.LockWait/10)
-	defer cancel()
-	if _, err := f.pool.Exec(soon, `INSERT INTO context_call_archive_cold (id, range_start, range_end, state, attempt) VALUES (gen_random_uuid(), $1, $2, 'packing', gen_random_uuid())`, day(60), day(59)); err == nil {
-		t.Error("a run has taken the day up while it goes")
+	taken := make(chan error, 1)
+	go func() {
+		_, err := f.pool.Exec(ctx, `INSERT INTO context_call_archive_cold (id, range_start, range_end, state, attempt) VALUES (gen_random_uuid(), $1, $2, 'packing', gen_random_uuid())`, day(60), day(59))
+		taken <- err
+	}()
+	for waits := false; !waits; time.Sleep(time.Millisecond) {
+		select {
+		case err := <-taken:
+			t.Fatalf("a run has taken the day up while it goes (%v)", err)
+		default:
+		}
+		if err := f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND locktype = 'relation' AND relation = 'context_call_archive_cold'::regclass)`).Scan(&waits); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
@@ -345,8 +378,51 @@ func TestNoRunTakesUpADayThatIsGivenUp(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+	if err := <-taken; err != nil {
+		t.Error(err)
+	}
 	if left := f.ages(t); !slices.Equal(left, []int{3}) {
 		t.Errorf("left %v", left)
+	}
+}
+
+// TestGivingUpWaitsNoLongerThanADrop: behind a reader of the day that stays, a dump for
+// one, the statement ends with nothing done, and whoever waited behind it, a deletion or a
+// run that packs another day, goes on.
+func TestGivingUpWaitsNoLongerThanADrop(t *testing.T) {
+	ctx, stop := context.WithTimeout(context.Background(), time.Minute)
+	defer stop()
+	f := newCatalogFixture(t, true, 60, 3)
+	testdb.PutColdFile(t, f.pool, testdb.ColdFile{Day: day(60), State: "packing"})
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(ctx, `LOCK TABLE `+f.chunk(t, 60)+` IN ACCESS SHARE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	done := f.giveUp(ctx, "IS NULL")
+	select {
+	case err := <-done:
+		if !record.Waited(err) {
+			t.Errorf("behind a reader of the day: %v", err)
+		}
+	case <-time.After(4 * record.LockWait): // it asks for three locks
+		t.Fatal("the statement waits on")
+	}
+	if _, err := f.pool.Exec(ctx, record.EraseLockSQL+`; UPDATE context_call_archive_cold SET created_at = created_at`, pgx.QueryExecModeSimpleProtocol); err != nil {
+		t.Error(err)
+	}
+	var entries int
+	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM context_call_archive_cold`).Scan(&entries); err != nil || entries != 1 || !slices.Equal(f.ages(t), []int{60, 3}) {
+		t.Errorf("left %v, %d entries (%v)", f.ages(t), entries, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-f.giveUp(ctx, "IS NULL"); err != nil || !slices.Equal(f.ages(t), []int{3}) {
+		t.Errorf("asked again: %v, left %v", err, f.ages(t))
 	}
 }
 

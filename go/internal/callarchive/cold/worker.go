@@ -12,12 +12,15 @@ import (
 	"os/exec"
 	"runtime/debug"
 	"slices"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/callarchive"
+	"github.com/GottZ/ctx/internal/instances"
+	"github.com/GottZ/ctx/internal/store"
 )
 
 // WorkerCommand is the argument that makes ctxd the child process that packs
@@ -34,8 +37,10 @@ type Request struct {
 	Drop bool `json:"drop"`
 	// Apply: apply the erasure orders to files (Apply); day and drop are not read.
 	Apply *ApplyRequest `json:"apply,omitempty"`
-	// Tidy: clear what stopped runs left (Tidy), and nothing else.
-	Tidy bool `json:"tidy,omitempty"`
+	// Tidy: clear what stopped runs left (Tidy), and nothing else. First: as the first run
+	// of its server, at whose start a place that never had a file gives way (openPlace).
+	Tidy  bool `json:"tidy,omitempty"`
+	First bool `json:"first,omitempty"`
 	// Check: check one file again (Check), and nothing else.
 	Check *CheckRequest `json:"check,omitempty"`
 	// Pulse is how often the child says what it does (life.go); 0: never.
@@ -80,6 +85,8 @@ type Answer struct {
 type Tidied struct {
 	Kept  map[string]callarchive.KeptFile `json:"kept"`
 	Error string                          `json:"error,omitempty"`
+	// Opened: the directory was opened. With nothing left to clear it is not.
+	Opened bool `json:"opened,omitempty"`
 }
 
 // ReadRequest reads the child's stdin.
@@ -104,7 +111,8 @@ func RunWorker(ctx context.Context, o Options, q Request, stdout io.Writer) erro
 	}
 	switch {
 	case q.Tidy:
-		a.Tidied = &Tidied{}
+		a.Tidied, o.first = &Tidied{}, q.First
+		o.opened = &a.Tidied.Opened
 		if a.Tidied.Kept, err = Tidy(ctx, o); err != nil && a.Tidied.Kept != nil {
 			a.Tidied.Error, err = err.Error(), nil
 		}
@@ -143,6 +151,11 @@ type Worker struct {
 	Every time.Duration
 	// Watch has the run that is silent, for every Worker of the process.
 	Watch *Watch
+	// Dir is the directory that the server was started with, for Tidy to enter; "": it does
+	// not.
+	Dir string
+
+	opened atomic.Bool // Tidy has opened the directory since the start
 }
 
 // stderrTail is how much an error carries of what the child wrote to stderr beside its
@@ -164,7 +177,7 @@ func (w *Worker) Pack(ctx context.Context, day time.Time) (*Result, error) {
 	}
 	res, err := result(w.run(ctx, q))
 	var no *Refusal
-	if q.owed && err != nil && !errors.As(err, &no) {
+	if q.owed && err != nil && !errors.As(err, &no) && stillOwed(ctx, w.Pool, day) {
 		err = &StaysError{err}
 	}
 	return res, err
@@ -186,16 +199,27 @@ func (w *Worker) Apply(ctx context.Context, q ApplyRequest) (*Applied, error) {
 
 // Tidy clears what stopped runs left, as Pack packs: the file of one is read whole
 // before it goes. Without anything left, which is nearly always, it starts nothing, once
-// the catalog knows a place for files.
+// the catalog knows a place for files and that has had one, or the directory was opened.
+// Before all that it sees to it that the catalog has the directory (store.IntendArchiveStore),
+// which it does not when that failed at the start.
 func (w *Worker) Tidy(ctx context.Context, pool *pgxpool.Pool) (map[string]callarchive.KeptFile, error) {
-	left, err := toTidy(ctx, pool)
+	if w.Dir != "" {
+		if err := store.IntendArchiveStore(ctx, pool, w.Dir); err != nil {
+			return nil, err
+		}
+	}
+	first, err := w.first(ctx, pool)
+	if err != nil {
+		return nil, err
+	}
+	left, err := toTidy(ctx, pool, first)
 	if err != nil {
 		return nil, err
 	}
 	if !left {
 		return map[string]callarchive.KeptFile{}, nil
 	}
-	a, err := w.run(ctx, Request{Tidy: true})
+	a, err := w.run(ctx, Request{Tidy: true, First: first})
 	switch {
 	case err != nil:
 		return nil, err
@@ -205,6 +229,21 @@ func (w *Worker) Tidy(ctx context.Context, pool *pgxpool.Pool) (map[string]calla
 		err = errors.New(a.Tidied.Error)
 	}
 	return a.Tidied.Kept, err
+}
+
+// first: no run of this server has opened its directory yet, and there is no other ctxd that
+// has one, or may have one, which can be the right one.
+func (w *Worker) first(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
+	if w.opened.Load() {
+		return false, nil
+	}
+	return aloneWithADirectory(ctx, pool)
+}
+
+// aloneWithADirectory: there is no other ctxd that has a directory, or may have one.
+func aloneWithADirectory(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
+	o, err := instances.ReadOthers(ctx, pool)
+	return len(o.ArchiveDir)+len(o.ArchiveDirUnsaid)+len(o.Older) == 0, err
 }
 
 // Check has the file checked whose last check is the longest ago, as Pack packs.
@@ -254,6 +293,9 @@ func (w *Worker) run(ctx context.Context, q Request) (Answer, error) {
 	go func() {
 		defer end()
 		a, err := w.child(ctx, in, f)
+		if a.Tidied != nil && a.Tidied.Opened { // also when nobody waits for it any more
+			w.opened.Store(true)
+		}
 		f.end(err)
 		ended <- outcome{a, err}
 	}()

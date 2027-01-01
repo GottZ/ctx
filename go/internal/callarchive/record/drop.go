@@ -305,12 +305,14 @@ const lateRows = "its rows came after the file of the day was read, and nothing 
 // noFile is why the day d stays that no file has, and what to do about it; has is what
 // directory says.
 func noFile(d archiveDay, has string) string {
-	return fmt.Sprintf("no file has it, and an archive with a directory for its files lets no day go without one: %s. Pack the day there (%s): once it is due it goes, when its file has been checked. Until then it counts against archive.max_bytes", has, store.PackCommand(d.start))
+	return fmt.Sprintf("no file has it, and an archive with a directory for its files lets no day go without one: %s. Pack the day at the ctxd with the directory (%s): once it is due it goes, when its file has been checked. Until then it counts against archive.max_bytes", has, store.PackCommand(d.start))
 }
 
 // directory says which directory there is for the archive's files, "" for none: that of
-// this instance, a place that the catalog knows and that nobody has retired, or that of
-// another ctxd, which may not have come to enter it.
+// this instance, one that the catalog knows and that nobody has retired, a place or one that
+// a ctxd was started with and nothing could open yet, or that of another ctxd, which may not
+// have come to enter it. A ctxd of an older release may have one and enters none before it
+// packs, so while one runs that does not say, there is one.
 func (r *Recorder) directory(ctx context.Context, q interface {
 	pgxdb.Querier
 	pgxdb.Rower
@@ -320,7 +322,11 @@ func (r *Recorder) directory(ctx context.Context, q interface {
 	}
 	if catalog {
 		var place string
-		err := q.QueryRow(ctx, `SELECT place FROM context_call_archive_stores WHERE retired_at IS NULL ORDER BY created_at, id LIMIT 1`).Scan(&place)
+		var intended bool
+		err := q.QueryRow(ctx, `SELECT s.place, `+store.IntendedStore("s")+` FROM context_call_archive_stores s WHERE s.retired_at IS NULL ORDER BY 2, s.created_at, s.id LIMIT 1`).Scan(&place, &intended)
+		if err == nil && intended {
+			return fmt.Sprintf("a ctxd was started with %s as archive.cold_dir, and nothing could open that directory yet, for which its log has the reason. A ctxd that is started with a directory it can open, that one or another, makes it the place for the files. If there is to be no such directory, unset CTX_ARCHIVE_COLD_DIR where it is set, restart that ctxd, and take the directory out of the catalog (%s)", place, store.RetireCommand(place)), nil
+		}
 		if err == nil {
 			return fmt.Sprintf("the catalog knows %s, and this instance has no archive.cold_dir. If there is to be no such directory any more, take it out of the catalog (%s)", place, store.RetireCommand(place)), nil
 		}
@@ -329,10 +335,16 @@ func (r *Recorder) directory(ctx context.Context, q interface {
 		}
 	}
 	others, err := instances.ReadOthers(ctx, q)
-	if err != nil || len(others.ArchiveDir) == 0 {
+	if err != nil {
 		return "", err
 	}
-	return "this instance has no archive.cold_dir, and another one has: " + others.ArchiveDir[0], nil
+	if len(others.ArchiveDir) > 0 {
+		return "this instance has no archive.cold_dir, and another one has: " + others.ArchiveDir[0], nil
+	}
+	if unsaid := slices.Concat(others.ArchiveDirUnsaid, others.Older); len(unsaid) > 0 {
+		return fmt.Sprintf("this instance has no archive.cold_dir, and another one may have one without saying so: %s. Update it or stop it: if there is no such directory, the day goes then as it is", unsaid[0]), nil
+	}
+	return "", nil
 }
 
 // directorySince is what directory said behind the locks of a drop, of an archive that had

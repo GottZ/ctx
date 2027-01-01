@@ -18,7 +18,7 @@ type callArchiveStoreRetireSpec struct {
 const callArchiveStoreRetireHelp = "data payload required: place (the directory of the call archive's files as the catalog names it) — unknown fields are refused"
 
 // handleCallArchiveStoreRetire is `manage call-archive-store-retire`: the archive is to
-// have this directory for its files no longer. Once the place is in the catalog, it is the one way back to days that leave
+// have this directory for its files no longer. It is the one way back to days that leave
 // the table without a file, for their age or size: a directory that is not mounted, or a
 // setting that is gone, is none. It is refused, with what it is needed for, while the
 // place has files, open attempts or erasure orders, or a running ctxd has a directory. It
