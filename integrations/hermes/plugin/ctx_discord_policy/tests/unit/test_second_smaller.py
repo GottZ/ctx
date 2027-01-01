@@ -74,7 +74,7 @@ def hermes(tmp_path, monkeypatch):
 
 @pytest.fixture
 def apart(hermes):
-    return smaller.Apart(memory.Memory(), lambda picture: SIZE)
+    return smaller.Apart(memory.Memory(), lambda picture, at_most=True: SIZE)
 
 
 def part(what):
@@ -157,9 +157,20 @@ def test_one_that_does_not_fit_by_itself_waits_for_nobody(apart, monkeypatch):
     apart.memory._unpacking["another"] = 1
     monkeypatch.setattr(subprocess, "Popen", None)      # and nothing is begun
     assert do(apart, "large") == (None, True, False)
-    apart.unpacks = lambda picture: float("inf")
+    apart.unpacks = lambda picture, at_most=True: float("inf")
     monkeypatch.undo()
     assert do(apart, "large") == (None, True, False)
+
+
+@pytest.mark.parametrize("room, given", [(3 * SIZE, 2 * SIZE), (2 * SIZE, SIZE), (SIZE, None)])
+def test_one_with_something_transparent_is_tried_with_less_where_there_is_no_room_for_more(apart, monkeypatch, room, given):
+    """What is enough for a Hermes that does not lay it on a ground. It gets no more than there was room for, and where there is not even
+    that nothing is begun; it is all given back."""
+    monkeypatch.setattr(memory, "room_for", lambda size, beside=0: beside < room)
+    apart.unpacks, runs = lambda picture, at_most=True: SIZE * (1 + at_most), []
+    monkeypatch.setattr(apart, "_run", lambda order, over, until: runs.append((order["bytes"], sum(apart.memory._unpacking.values()))) or smaller.Done("made", False))
+    assert do(apart, "large").made == ("made" if given else None)
+    assert runs == ([(given, given)] if given else []) and apart.memory._unpacking == {}
 
 
 @pytest.mark.parametrize("error", [MemoryError(), BlockingIOError(11, "no more processes"), RuntimeError("can't start new thread")])

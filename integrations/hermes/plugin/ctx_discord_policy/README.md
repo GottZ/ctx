@@ -1384,8 +1384,11 @@ What happens then:
   log.
 - **A picture is made smaller in a process of its own.** Where the provider refuses one as too large, the plugin has Hermes' own
   function make it smaller in another process, one picture at a time. So what a picture takes too much of is about that picture and
-  about nobody's answer. How much memory it takes is read from its beginning; the process is started where that fits into what the
-  second Hermes itself has left, with what others are unpacking at that moment and with room for a message, and gets no more than that.
+  about nobody's answer. How much memory it takes is read from its beginning: of what kind it is, how many pixels it has, and of a WebP
+  or a GIF also whether something in it is transparent, which takes more. The process is started where that fits into what the second
+  Hermes itself has left, with what others are unpacking at that moment and with room for a message, and gets no more than that. Where
+  only other pictures are in its way, it waits for them. A WebP, or a GIF with something transparent in it, that would not fit without
+  them either is tried with less, which is enough for many of them, and is left out where that is too little.
   There is no number of pixels in the settings: with more memory (`member_memory_mb`) larger ones fit. A file whose beginning is not
   understood to the last byte does not fit, however small the picture seems to be. All pictures of a request together have half of the
   time that is left of the turn (`member_turn_seconds`), the other half is for the answer; where the turn is over or stopped, so is

@@ -33,7 +33,7 @@ def test_no_spoiled_picture_is_said_to_be_smaller_than_pillow_opens_it():
     """Any of them may be said to be one that nobody can measure. And it is really looked: Pillow opens many of each kind, and the
     plugin measures many of these."""
     seen = heads.compare(HEADS)
-    assert seen.short == [] and seen.light == []
+    assert seen.short == [] and seen.light == [] and seen.bare == []
     assert min(seen.opened[kind] for kind in memory.FORMATS) > 1000 and min(seen.measured[kind] for kind in memory.FORMATS) > 500, seen
 
 
@@ -59,6 +59,34 @@ def test_an_ordinary_picture_is_measured_exactly(name):
     assert 200 * 200 * memory.OTHER <= said - len(data) * memory.WRITTEN <= 200 * 200 * memory.WITH_ALPHA + 4 * memory.TEXT
 
 
+@pytest.mark.parametrize("name", [name for name in heads.ordinary() if name.startswith(("gif", "webp"))])
+def test_whether_something_in_a_picture_is_transparent_is_read_from_its_beginning(name):
+    """As Pillow says it, of each that programs write: Hermes takes more for one of these, and so it may have that, and once a bit beside.
+    Where there is no room for that, it is tried with less."""
+    data = heads.ordinary()[name]
+    head = memory._beginning(data)
+    each = {"gif": (memory.OTHER, 0, memory.GIF_CLEAR), "web": (memory.WEBP, memory.WEBP_FULL, memory.WEBP_CLEAR)}[name[:3]]
+    assert (head.each, head.more) == (each[0], each[1 + heads.transparent(data)]) and heads.transparent(data) is ("transparent" in name)
+    assert memory.unpacks(data) - memory.unpacks(data, False) == (200 * 200 * head.more + memory.ONCE if head.more else 0)
+    text = b"data:image/png;base64," + base64.b64encode(data)
+    assert memory.unpacks(text) == memory.unpacks(text, False)          # what comes out as a PNG is laid on none
+
+
+def test_a_webp_says_that_it_is_transparent_in_more_than_one_place():
+    """What it says of all that is in it, the part of its own that says how much, and the picture itself; and it says so of one that moves in
+    one place only. Where it is not clear, it is."""
+    exact, lossy = heads.ordinary()["webp, exact and transparent"][12:], heads.ordinary()["webp"][12:]
+
+    def more(*parts, says=0):
+        inside = b"VP8X\x0a\0\0\0" + bytes((says, 0, 0, 0)) + b"\xc7\0\0\xc7\0\0" + b"".join(parts)
+        return memory._beginning(b"RIFF" + struct.pack("<I", 4 + len(inside)) + b"WEBP" + inside).more
+    odd, small = b"ICCP\3\0\0\0abc\0", b"EXIF\0\0\0\0"
+    assert more(lossy) == more(odd, lossy) == more(lossy, says=2) == more(exact, says=2) == memory.WEBP_FULL
+    assert more(exact) == more(odd, exact) == more(b"ALPH\0\0\0\0", lossy) == more(lossy, says=0x10) == more(lossy, says=0x12) == memory.WEBP_CLEAR
+    assert more() == more(odd) == more(small * memory.PARTS, lossy) == memory.WEBP_CLEAR
+    assert more(small * (memory.PARTS - 1), lossy) == memory.WEBP_FULL
+
+
 @pytest.mark.parametrize("name", ["jpeg", "jpeg, in passes", "gif", "webp, transparent", "png", "png, transparent"])
 def test_a_picture_that_is_called_a_png_counts_as_one(name):
     """Hermes writes the smaller one as what the request calls it, whatever it is, and a PNG takes more than any other to write."""
@@ -66,7 +94,8 @@ def test_a_picture_that_is_called_a_png_counts_as_one(name):
     text = base64.b64encode(data)
     said = memory.unpacks(b"data:image/png;base64," + text)
     assert said - len(data) * memory.WRITTEN == 200 * 200 * (memory.PNG if name == "png" else memory.WITH_ALPHA)
-    assert memory.unpacks(b"data:image/jpeg;base64," + text) == memory.unpacks(text) == memory.unpacks(data) <= said
+    assert memory.unpacks(b"data:image/jpeg;base64," + text) == memory.unpacks(text) == memory.unpacks(data)
+    assert memory.unpacks(data, False) <= said and memory._beginning(data).each + memory._beginning(data).more <= memory.WITH_ALPHA
 
 
 @pytest.mark.parametrize("name", heads.hidden())

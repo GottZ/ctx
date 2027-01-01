@@ -127,6 +127,21 @@ def test_every_scan_of_a_pull_request_reads_everything():
     assert argv[4::2] == ["--also"] * len(OUTSIDE) and set(argv[5::2]) == OUTSIDE, argv
 
 
+def test_a_job_that_calls_uv_sets_it_up_before():
+    """A runner has no uv of its own, and what one job installs no other job has."""
+    setups = set()
+    for path in sorted(path for path in OUTSIDE if path.endswith(".yml")):
+        for name, job in _workflow(Path(path).name)["jobs"].items():
+            setup = None
+            for step in job["steps"]:
+                if step.get("uses", "").startswith("astral-sh/setup-uv@"):
+                    setup = (step["uses"], step["with"]["version"])
+                if any(words[0] == "uv" for words in map(str.split, step.get("run", "").splitlines()) if words):
+                    assert setup, f"{path}: the job {name} calls uv and has not set it up"
+                    setups.add(setup)
+    assert len(setups) == 1, setups         # the same one everywhere
+
+
 def test_the_unit_job_leaves_no_test_out():
     """Its two parts are one file and everything without that file."""
     job = _workflow()["jobs"]["unit"]

@@ -170,7 +170,8 @@ def test_a_jpeg_that_goes_through_its_picture_without_end_is_not_unpacked():
 
 @pytest.mark.parametrize("kind", ["png, transparent", "png", "gif", "jpeg", "jpeg, four colours", "jpeg, in passes", "webp",
                                   "webp, transparent", "thin", "half as thin", "gif, a larger one behind it", "png, packed texts",
-                                  "gif, very many words", "jpeg, called a png"])
+                                  "gif, very many words", "jpeg, called a png", "gif, transparent", "gif, transparent, few pixels",
+                                  "webp, transparent, a plain shape", "webp, transparent, few pixels", "webp, exact, all edges"])
 def test_hermes_takes_no_more_to_make_a_picture_smaller_than_the_plugin_says(source, tmp_path, kind):
     """As its own function does it, with the Pillow it comes with, and the worst picture of each kind. And so much is enough for the
     process that does it in the second Hermes, which has no more than that."""
@@ -182,7 +183,8 @@ def test_hermes_takes_no_more_to_make_a_picture_smaller_than_the_plugin_says(sou
     run(str(tmp_path / "picture"))
     seen = json.loads(run(input=(tmp_path / "picture").read_bytes()).splitlines()[-1])
     print(kind, {name: value >> 20 if name in ("said", "took", "file") else value for name, value in seen.items()})
-    assert seen["done"] is (kind not in ("thin", "half as thin", "gif, very many words")) and seen["took"] <= seen["said"] < 4 * seen["took"], seen
+    assert seen["done"] is (kind not in ("thin", "half as thin", "gif, very many words")) and seen["took"] <= seen["said"], seen
+    assert "few pixels" in kind or seen["said"] < 4 * seen["took"], seen        # by how much a process grows for little goes by what it had free
     assert seen["apart"] == [seen["done"], seen["fails"]], seen
 
 
@@ -192,7 +194,7 @@ def test_no_picture_is_said_to_be_smaller_than_the_pillow_of_this_hermes_opens_i
     from fakes import heads
 
     seen = heads.compare(40_000, seed=2)
-    assert seen.short == [] and min(seen.measured[kind] for kind in memory.FORMATS) > 500, seen
+    assert seen.short == [] and seen.bare == [] and min(seen.measured[kind] for kind in memory.FORMATS) > 500, seen
     for name, data in heads.hidden().items():
         assert memory.unpacks(data) == float("inf"), name
 
@@ -222,7 +224,10 @@ def test_one_that_is_full_is_started_anew(turns):
 
 
 @pytest.mark.parametrize("next_one, second_log, before", [
-    ("has not begun a log yet", (19, "of the second"), (9, "of the first")), ("has", (21, "of the third"), (19, "of the second"))])
+    ("has not begun a log yet", (19, "of the second"), (9, "of the first")), ("has", (21, "of the third"), (19, "of the second")),
+    # Each wrote until it was gone, in the same millisecond, of which the broker's log has no fraction; and the third one in the next one.
+    ("has not begun a log yet", (20.0004, "of the second"), (10.0004, "of the first")),
+    ("has", (20.0014, "of the third"), (20.0004, "of the second"))])
 def test_what_one_printed_last_is_read_from_its_own_log(source, tmp_path, next_one, second_log, before):
     """What the test above says where it fails: two are gone, the first after 10 seconds and the second after 20."""
     script = """
@@ -426,8 +431,12 @@ def test_what_the_plugin_knows_of_hermes_is_so(source):
     # Where it unpacks pictures to make them smaller, which the plugin does in its place: at these two failures, and nowhere else on the
     # way of a member's message.
     recovers = (text("agent/turn_recovery.py") + (text("agent/turn_overflow.py") if "shrink" in text("agent/turn_overflow.py") else ""))
-    assert "FailoverReason.image_too_large and not _retry.image_shrink_retry_attempted" in recovers
+    flag = "_retry.image_shrink_retry_attempted"                    # once, in the place itself or in a function of its own
+    there = [f"FailoverReason.image_too_large and not {flag}:\n        {flag} = True\n"]
+    apart = ["FailoverReason.image_too_large and _shrink_oversized_images(", f"    if {flag}:\n        return False\n    {flag} = True\n"]
+    assert any(all(part in recovers for part in form) for form in (there, apart))
     assert recovers.count("shrink_image_parts_in_messages(") + recovers.count("shrink_and_cache_image_parts(") <= 2
+    assert recovers.count("_shrink_oversized_images(") in (0, 2)            # the function and the one place that calls it
     assert pictures.SMALLER == {"image_too_large", "payload_too_large"} <= reasons
     (one_at_a_time,) = home.ONE_AT_A_TIME               # and where another model describes pictures
     assert f'"{one_at_a_time}", "max_concurrency", int' in text("tools/vision_tools.py")

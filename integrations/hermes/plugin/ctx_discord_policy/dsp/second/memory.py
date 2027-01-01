@@ -56,6 +56,12 @@ MOST = 10_000_000                   # bytes of a message Hermes takes (its MAX_R
 # written of it four times over, of which nothing need be saved for all that its file is small; a WebP twice in its decoder, and as
 # what comes from that; a JPEG written in several passes has its coefficients beside it.
 WITH_ALPHA, PNG, WEBP, IN_PASSES, OTHER = 22, 16, 17, 14, 9
+# And of these two so many more, by what Hermes does with one, and which Hermes runs is not known here. What is transparent it may lay on a
+# ground of one colour before it writes a JPEG. For each pixel there are at once then what is there anyway (12 bytes of a WebP, of which its
+# decoder has 8; 2 of a GIF, itself and what a moving one puts in its place), the same in four colours (4), how transparent it is (1) and the
+# new picture (4): 21 and 11, and measured as much. Of a WebP with nothing transparent the decoder is still there while a JPEG as large as
+# the picture is written: up to 18, for noise. One more for each of them, as above; and once, however small a picture is, a mebibyte: 0.94.
+WEBP_CLEAR, GIF_CLEAR, WEBP_FULL, ONCE = 22 - WEBP, 12 - OTHER, 19 - WEBP, 1 << 20
 LEAST = 64                          # pixels: narrower than that it makes none, so it makes a thin one larger before it gives up
 WRITTEN = 16                        # and for each byte of its file: what Hermes writes of it, in all the forms it has that in
 PASSES = 100                        # of a JPEG. Encoders make 10 to 20; each goes through the whole picture, also one of 200 bytes
@@ -206,12 +212,14 @@ class Head(NamedTuple):
     height: int
     each: int                       # bytes for each pixel
     besides: int = 0                # and for what else is packed in it
+    more: int = 0                   # and for each pixel, by what the Hermes that runs does with it
 
 
-def unpacks(picture: bytes) -> float:
+def unpacks(picture: bytes, at_most: bool = True) -> float:
     """How many bytes Hermes takes at the most to make this picture smaller: of its beginning, nothing is unpacked here, and Pillow
     is not asked, as some pictures keep that at their beginning for half a minute. ``picture``: as it stands in a request. Infinite for
-    every one that is not understood to the last byte of that, whatever the reason; this is the one place that says so."""
+    every one that is not understood to the last byte of that, whatever the reason; this is the one place that says so. ``at_most``:
+    False for what does for most of them, and for every one where Hermes lays nothing on a ground."""
     prepare_pillow()
     try:
         data, called = picture, picture[:15]
@@ -222,6 +230,8 @@ def unpacks(picture: bytes) -> float:
             return math.inf
         if called == b"data:image/png;" and head.each != PNG:           # Hermes writes it as what it is called there
             head = head._replace(each=WITH_ALPHA)
+        elif at_most and head.more:                     # not of that one: a PNG is laid on no ground
+            head = head._replace(each=head.each + head.more, besides=head.besides + ONCE)
         return _pixels(head) + head.besides + len(data) * WRITTEN
     except Exception:  # noqa: BLE001 -- it ends too early, there is something else than there should be, or no memory to look
         return math.inf
@@ -270,33 +280,51 @@ def _png(data: bytes) -> Head:
 def _gif(data: bytes) -> Head:
     """To its first picture: Hermes takes no other."""
     width, height, flags = struct.unpack_from("<HHB", data, 6)
-    at, pieces = 13 + (3 << (flags & 7) + 1 if flags & 0x80 else 0), 0
+    at, pieces, more = 13 + (3 << (flags & 7) + 1 if flags & 0x80 else 0), 0, 0
     while data[at] == 0x21:                             # what is said before
         kind, at = data[at + 1], at + 2
         # Pillow looks into the first piece, and into the second where it says how often a picture repeats; but for a remark it takes
         # an empty one of these for a piece, not for the end, and goes on in what follows.
         _expect(data[at] and (data[at + 1:at + 12] != b"NETSCAPE2.0" or data[at + 1 + data[at]]) or kind == 0xfe)
+        if kind == 0xf9 and data[at + 1] & 1:           # one of its colours is none; what else is said of it takes that back nowhere
+            more = GIF_CLEAR
         while data[at]:
             at, pieces = at + 1 + data[at], pieces + 1
         at += 1
     _expect(data[at] == 0x2c)
     left, top, wide, high = struct.unpack_from("<HHHH", data, at + 1)
-    return Head(max(width, left + wide), max(height, top + high), OTHER, pieces * PIECE)
+    return Head(max(width, left + wide), max(height, top + high), OTHER, pieces * PIECE, more)
 
 
 def _webp(data: bytes) -> Head:
     kind, (length,) = data[12:16], struct.unpack_from("<I", data, 16)
     if kind == b"VP8X":
-        low, high, low_, high_ = struct.unpack_from("<HBHB", data, 24)
+        says, low, high, low_, high_ = struct.unpack_from("<B3xHBHB", data, 20)
         _expect(length >= 10)
-        return Head((high << 16 | low) + 1, (high_ << 16 | low_) + 1, WEBP)
+        return Head((high << 16 | low) + 1, (high_ << 16 | low_) + 1, WEBP, 0,
+                    WEBP_CLEAR if _webp_is_clear(data, says, 20 + length + length % 2) else WEBP_FULL)
     if kind == b"VP8L":
         mark, sizes = struct.unpack_from("<BI", data, 20)
         _expect(mark == 0x2f)
-        return Head((sizes & 0x3fff) + 1, (sizes >> 14 & 0x3fff) + 1, WEBP)
+        return Head((sizes & 0x3fff) + 1, (sizes >> 14 & 0x3fff) + 1, WEBP, 0, WEBP_CLEAR if sizes >> 28 & 1 else WEBP_FULL)
     mark, width, height = struct.unpack_from("<3sHH", data, 23)
     _expect(kind == b"VP8 " and mark == b"\x9d\x01\x2a")
-    return Head(width & 0x3fff, height & 0x3fff, WEBP)
+    return Head(width & 0x3fff, height & 0x3fff, WEBP, 0, WEBP_FULL)
+
+
+def _webp_is_clear(data: bytes, says: int, at: int) -> bool:
+    """Whether something in one with more than a picture in it is transparent. ``says``: what it says of itself; and the picture can say it
+    too, behind the rest."""
+    if says & 0x12:                                     # of one that moves it counts what is said here
+        return bool(says & 0x10)
+    for _ in range(PARTS):
+        kind, length = data[at:at + 4], int.from_bytes(data[at + 4:at + 8], "little")
+        if kind == b"VP8 ":
+            return False
+        if kind in (b"VP8L", b"ALPH", b""):
+            return kind != b"VP8L" or bool(data[at + 12] & 0x10)
+        at += 8 + length + length % 2
+    return True                                         # rather more than too little
 
 
 def _jpeg(data: bytes) -> Head:
