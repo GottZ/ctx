@@ -42,11 +42,12 @@ import os
 import re
 import shutil
 import signal
-import subprocess
 import time
 from pathlib import Path
 
 import pytest
+
+from ctx_handover.tests.fakes.plain_git import run_git
 
 from . import _lab
 
@@ -173,12 +174,11 @@ EXPECTED_HEAD = os.environ.get("CTXH_E2E_EXPECT_HEAD", "abcbd8a7")
 
 def _product_state() -> dict:
     root = _lab.PLUGIN_SRC
-    git = shutil.which("git") or "git"
-    head = subprocess.run(  # noqa: S603 - fixed git argv on the worktree, no shell
-        [git, "-C", str(root), "rev-parse", "--short=8", "HEAD"], capture_output=True, text=True, check=False
+    head = run_git(
+        ["-C", str(root), "rev-parse", "--short=8", "HEAD"], capture_output=True, text=True, check=False
     ).stdout.strip()
-    status = subprocess.run(  # noqa: S603 - fixed git argv on the worktree, no shell
-        [git, "-C", str(root), "status", "--porcelain", "--", ".", ":(exclude)tests"],
+    status = run_git(
+        ["-C", str(root), "status", "--porcelain", "--", ".", ":(exclude)tests"],
         capture_output=True,
         text=True,
         check=False,

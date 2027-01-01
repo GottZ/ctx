@@ -53,6 +53,7 @@ from ctx_handover.engine.model import (
     TargetDecision,
     ToolInfo,
 )
+from ctx_handover.tests.fakes.plain_git import run_git
 
 
 def host_facts(**overrides) -> HostFacts:
@@ -285,8 +286,8 @@ def _ls_files(path: str, args: Sequence[str], env: dict[str, str], limit: int | 
     if not os.path.isdir(path):
         return None
     try:
-        proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
-            ["git", "-C", path, "ls-files", "-z", *args, "--end-of-options", "."],  # noqa: S607 - test helper
+        proc = run_git(
+            ["-C", path, "ls-files", "-z", *args, "--end-of-options", "."],
             capture_output=True,
             env=env,
             timeout=20,
@@ -322,8 +323,8 @@ class CeilingGitProbe:
     def _rev_parse(self, path: str, *args: str) -> str | None:
         d = path if os.path.isdir(path) else os.path.dirname(path)
         try:
-            proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
-                ["git", "-C", d, "rev-parse", *args],  # noqa: S607 - test helper resolves git from PATH
+            proc = run_git(
+                ["-C", d, "rev-parse", *args],
                 capture_output=True,
                 text=True,
                 env=self._env(),
@@ -353,8 +354,8 @@ class CeilingGitProbe:
         if not os.path.isdir(path):
             return True
         try:
-            proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
-                ["git", "-C", path, "check-ignore", "-q", "--end-of-options", "."],  # noqa: S607 - test helper
+            proc = run_git(
+                ["-C", path, "check-ignore", "-q", "--end-of-options", "."],
                 capture_output=True,
                 env=self._env(),
                 timeout=20,
@@ -370,8 +371,8 @@ class CeilingGitProbe:
         if not os.path.isdir(path):
             return None
         try:
-            proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
-                ["git", "-C", path, "ls-files", "-z", "--cached", "--end-of-options", "."],  # noqa: S607 - test helper
+            proc = run_git(
+                ["-C", path, "ls-files", "-z", "--cached", "--end-of-options", "."],
                 capture_output=True,
                 env=self._env(),
                 timeout=20,
@@ -406,8 +407,8 @@ class CeilingGitProbe:
         ``git config --get-regexp`` (read-only)."""
         d = path if os.path.isdir(path) else os.path.dirname(path)
         try:
-            proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
-                ["git", "-C", d, "config", "--get-regexp", r"^remote\..*\.promisor$"],  # noqa: S607 - test helper
+            proc = run_git(
+                ["-C", d, "config", "--get-regexp", r"^remote\..*\.promisor$"],
                 capture_output=True,
                 text=True,
                 env=self._env(),
@@ -424,13 +425,7 @@ def git_init(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env["GIT_CONFIG_NOSYSTEM"] = "1"
-    subprocess.run(  # noqa: S603 - fixed argv, no shell
-        ["git", "init", "-q", str(path)],  # noqa: S607 - test helper resolves git from PATH
-        check=True,
-        env=env,
-        capture_output=True,
-        timeout=30,
-    )
+    run_git(["init", "-q", str(path)], check=True, env=env, capture_output=True, timeout=30)
     return path
 
 

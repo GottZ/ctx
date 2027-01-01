@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import os
-import subprocess
 
 import pytest
 
 from ctx_handover.engine.ignore import BUILTIN_IGNORES, MAX_IGNORE_FILE_BYTES, IgnoreMatcher
+from ctx_handover.tests.fakes.plain_git import run_git
 
 
 @pytest.mark.parametrize(
@@ -132,7 +132,7 @@ def test_matches_git_check_ignore_for_the_subset(tmp_path):
     (tmp_path / ".gitignore").write_text("\n".join(patterns) + "\n")
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
-    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, env=env)  # noqa: S603,S607
+    run_git(["init", "-q", str(tmp_path)], check=True, env=env)
     candidates = [
         "x.log",
         "keep.log",
@@ -149,8 +149,8 @@ def test_matches_git_check_ignore_for_the_subset(tmp_path):
         "temp1",
         "src/ok.py",
     ]
-    proc = subprocess.run(  # noqa: S603
-        ["git", "-C", str(tmp_path), "check-ignore", "--no-index", "--stdin"],  # noqa: S607
+    proc = run_git(
+        ["-C", str(tmp_path), "check-ignore", "--no-index", "--stdin"],
         input="\n".join(candidates) + "\n",
         capture_output=True,
         text=True,

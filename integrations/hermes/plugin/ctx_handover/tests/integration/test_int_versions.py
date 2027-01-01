@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 
 from ctx_handover.tests.conftest import PLUGIN_ROOT
+from ctx_handover.tests.fakes.plain_git import run_git
 from ctx_handover.tests.integration.harness import UPSTREAM
 
 #: The two versions before this one, each at its commit on ``root``. A new version moves them on.
@@ -39,8 +40,8 @@ def parent_of(tmp_path_factory):
     tests skip; ``CTXH_REQUIRE_HISTORY``, which the workflow sets, makes that an error."""
     parents = {"new": PLUGIN_ROOT.parent}
     for version, commit in OLDER.items():
-        git = ["git", "-C", str(PLUGIN_ROOT), "archive", "--prefix=ctx_handover/", commit]
-        code = subprocess.run(git, capture_output=True)  # noqa: S603 - fixed argv
+        git = ["-C", str(PLUGIN_ROOT), "archive", "--prefix=ctx_handover/", commit]
+        code = run_git(git, capture_output=True)
         if code.returncode:
             (pytest.fail if os.environ.get("CTXH_REQUIRE_HISTORY") else pytest.skip)(
                 f"the code of {version} is not here: {code.stderr.decode()}"
