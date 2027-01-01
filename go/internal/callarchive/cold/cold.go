@@ -159,8 +159,10 @@ type Options struct {
 
 	// first: the server was started with Dir, and no run has opened it since (openPlace).
 	first bool
-	life  *life // what the run does to Dir, for who watches it
-	test  testHooks
+	// opened: where Tidy says that it has opened Dir; nil: nowhere.
+	opened *bool
+	life   *life // what the run does to Dir, for who watches it
+	test   testHooks
 }
 
 // testHooks are the places where a test steps in; nil in ctxd.

@@ -202,7 +202,15 @@ func settleMarker(ctx context.Context, o Options, d directory, out disk) (string
 	}
 	var instead []string // the places that give way
 	if o.first && known.giveWay(d, dir) {
-		instead = known.ids
+		// Asked again: another ctxd can have been started since Worker.first, and have opened
+		// its directory. None opens one now, the run lock is held.
+		alone, err := aloneWithADirectory(ctx, pool)
+		if err != nil {
+			return "", err
+		}
+		if alone {
+			instead = known.ids
+		}
 	}
 	var b []byte
 	_, err = o.life.during("read", markerName, func() (n int, err error) { b, err = d.root.ReadFile(markerName); return len(b), err })

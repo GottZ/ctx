@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/store"
@@ -654,6 +655,110 @@ func TestAPlaceGivesWayToNoneBesideAnotherCtxd(t *testing.T) {
 	if got, err := w.first(ctx, f.pool); err != nil || got {
 		t.Errorf("once it was opened: %v, %v", got, err)
 	}
+}
+
+// TestAPlaceStaysForACtxdThatCameSince: another ctxd starts when this one has looked for
+// others and its child has not taken the run lock yet, and opens the place. That one keeps it:
+// the child looks again. The server that the child is of is no other one.
+func TestAPlaceStaysForACtxdThatCameSince(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	const own = "ctxd dAAAA222 v218 env="
+	t.Setenv("PGAPPNAME", own) // as the child has it
+	defer f.called(t, own)()
+	place, other := subdir(t, f.dir, "place"), subdir(t, f.dir, "other")
+	if err := f.start(t, place); err != nil {
+		t.Fatal(err)
+	}
+	if first, err := (&Worker{}).first(ctx, f.pool); err != nil || !first {
+		t.Fatalf("there is no other one yet: %v, %v", first, err)
+	}
+	end := f.called(t, "ctxd dBCD2345 v218 env=")
+	theirs := f.options(testHooks{})
+	theirs.Dir = place
+	opens := func() error {
+		_, closePlace, err := openPlace(ctx, theirs)
+		if err == nil {
+			closePlace()
+		}
+		return err
+	}
+	if err := opens(); err != nil {
+		t.Fatal(err)
+	}
+	refused(t, "beside the other one", f.start(t, other), restartHelps, "no other ctxd that has one is running")
+	if err := opens(); err != nil || !slices.Equal(f.places(t), []string{"place " + place}) || len(must(os.ReadDir(other))) != 0 {
+		t.Errorf("the other one has lost its place: %v, %q", err, f.places(t))
+	}
+	end()
+	until(t, "the other one is gone", func() bool {
+		return len(f.ids(t, `SELECT pid::text FROM pg_stat_activity WHERE application_name LIKE 'ctxd dBCD2345%'`)) == 0
+	})
+	if err := f.start(t, other); err != nil || !slices.Equal(f.places(t), []string{"place " + other}) {
+		t.Errorf("alone again: %v, %q", err, f.places(t))
+	}
+}
+
+// TestTidyChild is not a test: it is the child of TestOnlyAnOpenedDirectoryCounts. It says
+// nothing until the file WORKER_CHILD_FILE is gone, and then tidies.
+func TestTidyChild(t *testing.T) {
+	dsn := os.Getenv("WORKER_CHILD_DSN")
+	if dsn == "" {
+		t.Skip("a child of TestOnlyAnOpenedDirectoryCounts")
+	}
+	ctx := context.Background()
+	q := must(ReadRequest(os.Stdin))
+	pool := must(pgxpool.New(ctx, dsn))
+	must(pool.Exec(ctx, os.Getenv("WORKER_CHILD_SQL")))
+	for _, err := os.Stat(os.Getenv("WORKER_CHILD_FILE")); err == nil; _, err = os.Stat(os.Getenv("WORKER_CHILD_FILE")) {
+		time.Sleep(time.Millisecond)
+	}
+	if err := RunWorker(ctx, Options{Pool: pool, Dir: os.Getenv("WORKER_CHILD_DIR")}, q, os.Stdout); err != nil {
+		t.Fatal(err)
+	}
+	os.Exit(0)
+}
+
+// TestOnlyAnOpenedDirectoryCounts: a server has opened its directory when its child says so,
+// also when nobody waits for the child any more, and not when the child found nothing to do.
+func TestOnlyAnOpenedDirectoryCounts(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	t.Setenv("WORKER_CHILD_DSN", f.pool.Config().ConnString())
+	t.Setenv("WORKER_CHILD_DIR", f.dir)
+	worker := func(every time.Duration) *Worker {
+		return &Worker{Argv: []string{os.Args[0], "-test.run=^TestTidyChild$"}, Life: ctx, Every: every, Watch: &Watch{}}
+	}
+	t.Run("nothing left", func(t *testing.T) {
+		// Another instance has a place by the time that the child looks.
+		end := f.called(t, "ctxd dBCD2345 v218 env=")
+		defer end()
+		t.Setenv("WORKER_CHILD_SQL", `INSERT INTO context_call_archive_stores (id, place) VALUES ('01900000-0000-8000-8000-000000000001', '/theirs')`)
+		w := worker(0)
+		if kept, err := w.Tidy(ctx, f.pool); err != nil || kept == nil || len(f.names(t)) != 0 {
+			t.Fatalf("%v, %v, %q", kept, err, f.names(t))
+		}
+		if w.opened.Load() {
+			t.Error("the directory counts as opened")
+		}
+		f.exec(t, `DELETE FROM context_call_archive_stores`)
+	})
+	t.Run("late", func(t *testing.T) {
+		hold := filepath.Join(t.TempDir(), "hold")
+		if err := os.WriteFile(hold, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("WORKER_CHILD_FILE", hold)
+		w := worker(time.Second)
+		if _, err := w.Tidy(ctx, f.pool); !errors.Is(err, record.ErrSilent) || w.opened.Load() {
+			t.Fatalf("it is not silent: %v", err)
+		}
+		if err := os.Remove(hold); err != nil {
+			t.Fatal(err)
+		}
+		until(t, "the directory is a place", func() bool { return slices.Equal(f.places(t), []string{"place " + f.dir}) })
+		until(t, "the directory counts as opened", w.opened.Load)
+	})
 }
 
 // TestAdoptTakesTheStead: the database was restored, and ctxd was started before the disk

@@ -85,6 +85,8 @@ type Answer struct {
 type Tidied struct {
 	Kept  map[string]callarchive.KeptFile `json:"kept"`
 	Error string                          `json:"error,omitempty"`
+	// Opened: the directory was opened. With nothing left to clear it is not.
+	Opened bool `json:"opened,omitempty"`
 }
 
 // ReadRequest reads the child's stdin.
@@ -110,6 +112,7 @@ func RunWorker(ctx context.Context, o Options, q Request, stdout io.Writer) erro
 	switch {
 	case q.Tidy:
 		a.Tidied, o.first = &Tidied{}, q.First
+		o.opened = &a.Tidied.Opened
 		if a.Tidied.Kept, err = Tidy(ctx, o); err != nil && a.Tidied.Kept != nil {
 			a.Tidied.Error, err = err.Error(), nil
 		}
@@ -217,9 +220,6 @@ func (w *Worker) Tidy(ctx context.Context, pool *pgxpool.Pool) (map[string]calla
 		return map[string]callarchive.KeptFile{}, nil
 	}
 	a, err := w.run(ctx, Request{Tidy: true, First: first})
-	if err == nil && a.Tidied != nil && a.Tidied.Kept != nil {
-		w.opened.Store(true)
-	}
 	switch {
 	case err != nil:
 		return nil, err
@@ -237,6 +237,11 @@ func (w *Worker) first(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
 	if w.opened.Load() {
 		return false, nil
 	}
+	return aloneWithADirectory(ctx, pool)
+}
+
+// aloneWithADirectory: there is no other ctxd that has a directory, or may have one.
+func aloneWithADirectory(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
 	o, err := instances.ReadOthers(ctx, pool)
 	return len(o.ArchiveDir)+len(o.ArchiveDirUnsaid)+len(o.Older) == 0, err
 }
@@ -288,6 +293,9 @@ func (w *Worker) run(ctx context.Context, q Request) (Answer, error) {
 	go func() {
 		defer end()
 		a, err := w.child(ctx, in, f)
+		if a.Tidied != nil && a.Tidied.Opened { // also when nobody waits for it any more
+			w.opened.Store(true)
+		}
 		f.end(err)
 		ended <- outcome{a, err}
 	}()

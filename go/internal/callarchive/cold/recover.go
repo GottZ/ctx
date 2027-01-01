@@ -143,6 +143,9 @@ func Tidy(ctx context.Context, o Options) (map[string]callarchive.KeptFile, erro
 	if r.kept == nil {
 		return nil, err
 	}
+	if o.opened != nil {
+		*o.opened = true
+	}
 	for _, k := range r.kept {
 		kept[k.id] = k.KeptFile
 	}
