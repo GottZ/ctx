@@ -87,6 +87,7 @@ func i452IndexExists(t *testing.T, pool *pgxpool.Pool, name string) bool {
 
 func TestMigration189TakesOverTheStampsOutsideTheReviewWindow(t *testing.T) {
 	pool := testdb.SetupTestDBUpTo(t, 188)
+	testdb.StoreColumns(t, pool)
 	ctx := context.Background()
 	if !i452IndexExists(t, pool, "idx_blocks_dream_temporal_pending") {
 		t.Fatalf("schema 188 has no idx_blocks_dream_temporal_pending")
@@ -134,6 +135,7 @@ func TestMigration189TakesOverTheStampsOutsideTheReviewWindow(t *testing.T) {
 
 func TestMigration189AboveTheThresholdTakesOverNothing(t *testing.T) {
 	pool := testdb.SetupTestDBUpTo(t, 188)
+	testdb.StoreColumns(t, pool)
 	ctx := context.Background()
 	ids := i452Stamps(t, pool)
 	// More rows than the inline threshold (100 000), and an estimate that

@@ -28,6 +28,7 @@ import (
 
 func TestMigration201ReplacesTheFunctionInPlace(t *testing.T) {
 	pool := testdb.SetupTestDBUpTo(t, 200)
+	testdb.StoreColumns(t, pool)
 	ctx := context.Background()
 	set := blocktype.NewRegistry().Snapshot()
 	rng := rand.New(rand.NewSource(2011))

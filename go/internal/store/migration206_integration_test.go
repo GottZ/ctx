@@ -124,6 +124,7 @@ func TestMigration206(t *testing.T) {
 
 	t.Run("stock", func(t *testing.T) {
 		pool := testdb.SetupTestDBUpTo(t, 205)
+		testdb.StoreColumns(t, pool)
 		want := m206Seed(t, pool)
 		store.ResetListIndexReadingsForTest()
 		before := m206Listing(t, pool)
@@ -154,6 +155,7 @@ func TestMigration206(t *testing.T) {
 
 	t.Run("inline_below_threshold", func(t *testing.T) {
 		pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 205)
+		testdb.StoreColumns(t, pool)
 		m206Seed(t, pool)
 		run := m18xApply(t, dsn, pool, body, "context_blocks", 0, m206Read, m206Write)
 		t.Logf("migration 206 inline: %s; locks %v; reader waited %v, writer waited %v", run.took, run.modes, run.readerWaited, run.writerWaited)
@@ -192,6 +194,7 @@ func TestMigration206(t *testing.T) {
 	// and leaves the standing one alone.
 	t.Run("one_of_two", func(t *testing.T) {
 		pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 205)
+		testdb.StoreColumns(t, pool)
 		m206Seed(t, pool)
 		m182Exec(t, pool, "CREATE INDEX CONCURRENTLY "+m206Indexes[0].bare)
 		kept := m182Index(t, pool, m206Indexes[0].name)
@@ -225,6 +228,7 @@ func TestMigration206(t *testing.T) {
 		} {
 			t.Run(ix.name+"/"+c.name, func(t *testing.T) {
 				pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 205)
+				testdb.StoreColumns(t, pool)
 				m206Seed(t, pool)
 				if c.reltuples > 0 {
 					m193Analysed(t, pool)

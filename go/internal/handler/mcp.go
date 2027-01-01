@@ -298,7 +298,7 @@ type getInput struct {
 	// Fields and the content window (#407, get_fields.go): the keys and the
 	// part of the content a reader takes, checked and answered by the same
 	// functions as REST manage get. Absent ⇒ the whole block, as before.
-	Fields        []string `json:"fields,omitempty" jsonschema:"answer only these keys of the block: id, category, tags, title, content, metadata, scope, sensitivity, sensitivity_source, type, lifecycle_state, type_source, untrusted, untrusted_origin, archived, created_at, updated_at. id always comes along, and untrusted, untrusted_origin and archived whenever they apply; omit for the whole block"`
+	Fields        []string `json:"fields,omitempty" jsonschema:"answer only these keys of the block: id, category, tags, title, content, metadata, scope, sensitivity, sensitivity_source, type, lifecycle_state, type_source, untrusted, untrusted_origin, pack, archived, created_at, updated_at. id always comes along, and untrusted, untrusted_origin and archived whenever they apply; omit for the whole block"`
 	ContentOffset *int     `json:"content_offset,omitempty" jsonschema:"first character of the content to answer, counted in characters (code points) from 0; with content_offset or content_limit the answer adds content_length (the whole content's length) and content_truncated (true when the content goes on after the window)"`
 	ContentLimit  *int     `json:"content_limit,omitempty" jsonschema:"at most this many characters (code points) of the content, from content_offset; 0 answers none and still reports content_length. When content_truncated is true the next window starts at content_offset + content_limit"`
 }

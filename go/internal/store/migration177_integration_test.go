@@ -179,7 +179,9 @@ const g177LastVersion = 180
 func g177Pair(t *testing.T) (rowTrig, head *pgxpool.Pool) {
 	t.Helper()
 	rowTrig = testdb.SetupTestDBUpTo(t, g177RowTriggerVersion)
+	testdb.StoreColumns(t, rowTrig)
 	head = testdb.SetupTestDBUpTo(t, g177LastVersion)
+	testdb.StoreColumns(t, head)
 	if got := g177Triggers(t, rowTrig); fmt.Sprint(got) != "map[trg_guard_dirty:row]" {
 		t.Fatalf("schema %d: guard triggers %v, want the row-level trg_guard_dirty", g177RowTriggerVersion, got)
 	}
@@ -435,6 +437,7 @@ func TestMigration177_StateRowWrittenOncePerStatement(t *testing.T) {
 		t.Skip("integration test")
 	}
 	pool := testdb.SetupTestDBUpTo(t, g177LastVersion)
+	testdb.StoreColumns(t, pool)
 	m := g177Run(t, pool, "g177once", nil, false,
 		g177SQL(`INSERT INTO context_blocks (category, title, content, scope)
 		         SELECT 'learnings', '{p} ' || g, 'x', 'private' FROM generate_series(1, 500) g`),
@@ -483,6 +486,7 @@ func TestMigration177_LargeUpdateAfterAOneRowUpdate(t *testing.T) {
 	}
 	ctx := context.Background()
 	pool, dsn := testdb.SetupTestDBUpToWithDSN(t, g177LastVersion)
+	testdb.StoreColumns(t, pool)
 	g177Exec(t, pool, "g177plan",
 		`INSERT INTO context_blocks (category, title, content, scope)
 		 SELECT 'g177plan' || (g / 4000), '{p} ' || g, 'x', 'private' FROM generate_series(0, 8000) g`)
@@ -530,6 +534,7 @@ func TestMigration177_AppliesOnARowTriggerDatabase(t *testing.T) {
 	}
 	ctx := context.Background()
 	pool := testdb.SetupTestDBUpTo(t, g177RowTriggerVersion)
+	testdb.StoreColumns(t, pool)
 	g177Exec(t, pool, "g177mig", g177Plain("a"), g177Checked("b"), g177Index("c"))
 	if err := store.RunMigrationsUpTo(ctx, pool, g177LastVersion); err != nil {
 		t.Fatalf("migrate to %d: %v", g177LastVersion, err)
@@ -576,6 +581,7 @@ func TestMigration177_StateRowAfterForeignKeyChecks(t *testing.T) {
 	}
 	ctx := context.Background()
 	pool := testdb.SetupTestDBUpTo(t, g177LastVersion)
+	testdb.StoreColumns(t, pool)
 	var p1, p2 string
 	for _, v := range []*string{&p1, &p2} {
 		if err := pool.QueryRow(ctx,
@@ -657,6 +663,7 @@ func TestMigration177_JitOfAFirstCallDoesNotStick(t *testing.T) {
 	}
 	ctx := context.Background()
 	pool, dsn := testdb.SetupTestDBUpToWithDSN(t, g177LastVersion)
+	testdb.StoreColumns(t, pool)
 	var avail bool
 	if err := pool.QueryRow(ctx, `SELECT pg_jit_available()`).Scan(&avail); err != nil {
 		t.Fatal(err)
@@ -732,6 +739,7 @@ func TestMigration177_ForeignKeyLocksOfEveryRowBeforeTheStateRow(t *testing.T) {
 	}
 	ctx := context.Background()
 	pool := testdb.SetupTestDBUpTo(t, g177LastVersion)
+	testdb.StoreColumns(t, pool)
 	var p1, p2 string
 	for _, v := range []*string{&p1, &p2} {
 		if err := pool.QueryRow(ctx,

@@ -299,18 +299,19 @@ func guardRetryVerdicts(ctx context.Context, pool *pgxpool.Pool, ids, writeScope
 		skipped = slices.Clone(invalid)
 		resolved = resolved[:0]
 		rows, err := tx.Query(ctx, `SELECT id::text, is_archived,
-				guard_status IS NOT DISTINCT FROM 'needs_review' AND NOT `+GuardVerdictPersonSQL("metadata")+`
+				guard_status IS NOT DISTINCT FROM 'needs_review' AND NOT `+GuardVerdictPersonSQL("metadata")+`,
+				`+packHeldSQL+`
 			  FROM context_blocks WHERE id = ANY($1::uuid[]) AND scope = ANY($2::text[])
 			 ORDER BY id FOR NO KEY UPDATE`, valid, writeScopes)
 		if err != nil {
 			return err
 		}
-		type state struct{ archived, waiting bool }
+		type state struct{ archived, waiting, packHeld bool }
 		states := make(map[string]state, len(valid))
 		for rows.Next() {
 			var id string
 			var st state
-			if err := rows.Scan(&id, &st.archived, &st.waiting); err != nil {
+			if err := rows.Scan(&id, &st.archived, &st.waiting, &st.packHeld); err != nil {
 				rows.Close()
 				return err
 			}
@@ -326,6 +327,10 @@ func guardRetryVerdicts(ctx context.Context, pool *pgxpool.Pool, ids, writeScope
 			switch {
 			case !ok:
 				skipped = append(skipped, GuardSkip{ID: id, Reason: "not_found"})
+			case st.packHeld:
+				// Held from a pack as untrusted: no client's to resolve, as in
+				// classifyGuardBatch (migration 219).
+				skipped = append(skipped, GuardSkip{ID: id, Reason: "pack_protected"})
 			case st.archived:
 				skipped = append(skipped, GuardSkip{ID: id, Reason: "already_archived"})
 			case !st.waiting:

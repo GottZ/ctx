@@ -24,6 +24,11 @@ const supersedesNotDeclarableMsg = "supersedes: no block of this write's scope w
 // when err is no such refusal. A refusal is the client being told no, not a
 // server fault, and is not logged at error level (upsertFailureReject).
 func supersedesReject(err error) *writeReject {
+	// The target is held from a pack as untrusted (migration 219): the answer
+	// of every write to such a block, at stage time as at the write.
+	if errors.Is(err, store.ErrPackProtected) {
+		return classPackProtected.reject(packProtectedMsg)
+	}
 	if errors.Is(err, store.ErrSupersedesTarget) {
 		return classUnknownSupersedes.reject(supersedesNotDeclarableMsg)
 	}

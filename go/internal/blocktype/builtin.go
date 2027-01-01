@@ -139,10 +139,18 @@ const (
 	toolOverviewDamping = 0.35
 )
 
-// builtinPolicies returns fresh copies of the twelve builtin type policies (the
+// packDamping is sessionDigestDamping's value for its reason (M196's
+// measurement, above) and is not measured again here: a block held from a
+// pack has to be found, or importing it was pointless, and it must not take
+// the place of a block a person wrote. 0.8 is the highest factor at which no
+// foreign block took a first-party block's place in the first five. No intent
+// patterns, for the same measured reason: a lifted type leaves the damping.
+const packDamping = 0.8
+
+// builtinPolicies returns fresh copies of the thirteen builtin type policies (the
 // four M035 enum classes + the issue/comment workflow types, Welle I-C +
 // checkpoint, M107 + the two tool-evidence axes, M136 + the two derived
-// knowledge layers, M143 + session-digest, M196). Fresh
+// knowledge layers, M143 + session-digest, M196 + pack, M219). Fresh
 // slices per call: Policies end up in immutable
 // Sets — shared backing arrays between generations would let one Set's
 // consumer observe another's mutation.
@@ -510,6 +518,45 @@ func builtinPolicies() []Policy {
 			Digest:   DigestPolicy{Include: false},
 			Overview: OverviewPolicy{Include: false},
 			Parent:   ParentPolicy{Mode: ParentModeNone},
+			Classify: ClassifyRules{Priority: DefaultClassifyPriority},
+		},
+
+		// ── Blocks an import holds as untrusted (M219) ──────────────────
+		// pack: a block that came out of a pack the operator imported at the
+		// level untrusted. It is text somebody else wrote, so it carries the
+		// whole of that on its type and does not share `knowledge` with what
+		// a person here wrote. A block of a pack imported as trusted is not
+		// of this type: it keeps the type the pack gave it.
+		//
+		//   damped by packDamping, no intent patterns: found, and below what
+		//   was written here.
+		//   untrusted: whoever wrote the pack shaped the text, so synthesis
+		//   frames it and the read surfaces mark it.
+		//   guard, dream, digest and overview off: imported text neither
+		//   archives a block a person wrote nor shapes the link graph or the
+		//   topic map.
+		//   parent.mode none: such a block has no structural parent.
+		//   write.internal_only: no client names the type (422
+		//   reserved_type), so nobody dresses text of their own as imported.
+		//   A built-in that carries the flag keeps it in every scope.
+		//   no classify rule: a block is of this type because its mark holds
+		//   it (trg_block_a_pack), never because of its title.
+		//
+		// Migration 219 inserts the same config as a row, and
+		// TestRegistryGolden_Integration compares the two.
+		{
+			Name: "pack", Scope: globalScope, Builtin: true,
+			Retrieval: RetrievalPolicy{
+				Kind:          RetrievalDamped,
+				DampingFactor: packDamping,
+				Untrusted:     true,
+			},
+			Guard:    GuardPolicy{Check: false, Candidate: false, Mode: GuardModeArchive, Candidates: GuardCandidatesAll},
+			Dream:    DreamPolicy{Linkable: false},
+			Digest:   DigestPolicy{Include: false},
+			Overview: OverviewPolicy{Include: false},
+			Parent:   ParentPolicy{Mode: ParentModeNone},
+			Write:    WritePolicy{InternalOnly: true},
 			Classify: ClassifyRules{Priority: DefaultClassifyPriority},
 		},
 	}

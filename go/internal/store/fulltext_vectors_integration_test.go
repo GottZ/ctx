@@ -217,6 +217,7 @@ func TestMigration178KeepsTheVectorsOfAFilledStore(t *testing.T) {
 	}
 	ctx := context.Background()
 	pool := testdb.SetupTestDBUpTo(t, 177)
+	testdb.StoreColumns(t, pool)
 	scopes := []string{"private"}
 	var ids []string
 	for i, w := range []struct{ typeName, content string }{

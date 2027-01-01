@@ -631,9 +631,11 @@ func executeConfirmedArchive(ctx context.Context, pool *pgxpool.Pool, ar *auth.A
 	if out := confirmNotOpen(err, cw.Op); out != nil {
 		return *out
 	}
-	if rej := writeConflictReject(err); rej != nil {
+	if rej := provenanceRejectOr(err, nil); rej != nil {
 		// Concurrent writes, nothing archived (issue #547): the caller's
-		// remedy is a new stage, as the prefix says.
+		// remedy is a new stage, as the prefix says. Or the block became one
+		// no client archives after the stage looked at it: a derivative, or
+		// held from a pack as untrusted (migration 219).
 		return confirmOutcome{Kind: confirmExecRejected, Op: cw.Op, Reject: rej.prefixed(confirmArchivePrefix)}
 	}
 	if err != nil {

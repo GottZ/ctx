@@ -95,12 +95,13 @@ func DreamLinkResolve(ctx context.Context, pool *pgxpool.Pool, sourceID, targetI
 		}
 		// Lock the link row so a concurrent dream replace sweep cannot delete it
 		// between classification and update (classifyGuardBatch pattern).
-		var pinned, settles bool
+		var pinned, settles, targetHeld bool
 		var storedRationale *string
 		var sourceScope string
 		err = tx.QueryRow(ctx,
 			`SELECT dl.relationship, dl.pinned, dl.rationale, s.scope,
-			        dl.confidence >= $5::real AND NOT t.is_archived
+			        dl.confidence >= $5::real AND NOT t.is_archived,
+			        `+packHeldOf("t")+`
 			 FROM context_dream_links dl
 			 JOIN context_blocks s ON s.id = dl.source_block_id
 			 JOIN context_blocks t ON t.id = dl.target_block_id
@@ -110,7 +111,7 @@ func DreamLinkResolve(ctx context.Context, pool *pgxpool.Pool, sourceID, targetI
 			   AND s.scope = ANY($4::text[])
 			 FOR UPDATE OF dl`,
 			sourceID, targetID, relationship, writeScopes, SupersedesSnapshotConfidence,
-		).Scan(&storedRel, &pinned, &storedRationale, &sourceScope, &settles)
+		).Scan(&storedRel, &pinned, &storedRationale, &sourceScope, &settles, &targetHeld)
 		if errors.Is(err, pgx.ErrNoRows) {
 			// (nil, nil) before the commit in the straight-line form —
 			// pgxdb.ErrRollback keeps that miss a rollback instead of a commit.
@@ -143,8 +144,15 @@ func DreamLinkResolve(ctx context.Context, pool *pgxpool.Pool, sourceID, targetI
 			// link to an archived target, which has no lifecycle to settle
 			// (the reconcile passes it by), so its confirm is not refused for
 			// another settler of the archived block (issue #547).
+			//
+			// A target an import holds from a pack as untrusted is not
+			// settled by a confirm either (migration 219), as a declaration
+			// onto it is refused (lockSupersedesPair): a guess from before
+			// the import took the block over would otherwise mark imported
+			// text as replaced by text written here. Read with the link, as
+			// the target's archive state above is.
 			if supersedes && settles && !pinned {
-				if err := supersedesSettledByOther(ctx, tx, sourceID, targetID, lockedScope); err != nil {
+				if err := confirmMaySettle(ctx, tx, sourceID, targetID, lockedScope, targetHeld); err != nil {
 					return err
 				}
 			}
@@ -213,6 +221,17 @@ func DreamLinkResolve(ctx context.Context, pool *pgxpool.Pool, sourceID, targetI
 	)
 
 	return res, nil
+}
+
+// confirmMaySettle is the gate of a confirm that would settle its target: not
+// a block an import holds from a pack as untrusted (ErrPackProtected), and
+// not one another live block of the scope already settles
+// (supersedesSettledByOther).
+func confirmMaySettle(ctx context.Context, tx pgx.Tx, sourceID, targetID, scope string, targetHeld bool) error {
+	if targetHeld {
+		return ErrPackProtected
+	}
+	return supersedesSettledByOther(ctx, tx, sourceID, targetID, scope)
 }
 
 // lockSupersedesResolve takes, for the resolve of a supersedes link
