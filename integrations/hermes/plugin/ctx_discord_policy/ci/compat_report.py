@@ -18,8 +18,9 @@ Subcommands (used by ``.github/workflows/hermes-ctx-discord-policy-upstream.yml`
     member-profile allowlist does not classify), ``comfort`` (a failed test of
     ``/policy`` or the settings page), ``infrastructure`` (no refs, a ref whose job produced no test results).
     ``--second`` names the refs whose suite of the second Hermes ran as well (``tests/second_hermes``, off by default for an operator):
-    ``second-<ref>/junit.xml``. All it finds is in a category of its own, ``second``: a test that failed or was skipped, and a job
-    without results; the job puts the file of a run that ended early aside.
+    ``second-<ref>/junit.xml``, and ``second-<ref>/hermes.json`` with the commit of Hermes that job had. All it finds is in a
+    category of its own, ``second``: a test that failed or was skipped, and a job without results; the job puts the file of a run
+    that ended early aside.
     A skipped contract test is a finding because it checked nothing on that ref: a skip cannot say whether the ref
     lacks the case or Hermes renamed what the test looks for. So a contract test does not skip on a ref this run
     tests where the property it holds can be stated there; it asserts what that Hermes does instead. The contract
@@ -162,6 +163,17 @@ def _read_results(directory: Path, ref: str, part: str, findings: list[dict], ca
     return tests
 
 
+def _hermes_sha(directory: Path, names: str) -> str:
+    """The commit of Hermes a job tested, from the files it wrote that down in."""
+    sha = ""
+    for path in sorted(directory.rglob(names)) if directory.is_dir() else []:
+        try:
+            sha = json.loads(path.read_text(encoding="utf-8")).get("hermes_sha", "") or ""
+        except (OSError, ValueError, AttributeError):
+            pass
+    return sha
+
+
 def _not_passed(category: Optional[str], ref: str, tests: list[dict]) -> list[dict]:
     """A finding for each test that did not pass. ``category``: None goes by the test."""
     return [_finding(category or test_category(case["classname"], case["name"]), ref,
@@ -182,19 +194,17 @@ def summarize(artifacts: Path, expect: list[str], refs_result: str = "success",
             findings.append(_finding("infrastructure", "-", f"ref:{ref}", "a ref name outside the expected form"))
             continue
         directory = artifacts / f"compat-{ref}"
-        entry = {"tests": [], "hermes_sha": ""}
+        entry = {"tests": [], "hermes_sha": _hermes_sha(directory, "contract-*.json")}
         refs[ref] = entry
-        for path in sorted(directory.rglob("contract-*.json")) if directory.is_dir() else []:
-            try:
-                entry["hermes_sha"] = json.loads(path.read_text(encoding="utf-8")).get("hermes_sha", "") or ""
-            except (OSError, ValueError, AttributeError):
-                pass
         for part in parts:
             entry["tests"] += _read_results(directory, ref, part, findings)
         findings += _not_passed(None, ref, entry["tests"])
-    of_second = {ref: _read_results(artifacts / f"second-{ref}", ref, "", findings, SECOND, "second-Hermes") for ref in second}
-    for ref, tests in of_second.items():
-        findings += _not_passed(SECOND, ref, tests)
+    of_second = {}
+    for ref in second:
+        directory = artifacts / f"second-{ref}"
+        of_second[ref] = {"tests": _read_results(directory, ref, "", findings, SECOND, "second-Hermes"),
+                          "hermes_sha": _hermes_sha(directory, "hermes.json")}
+        findings += _not_passed(SECOND, ref, of_second[ref]["tests"])
     return {"refs": refs, "expect": expect, "findings": findings, "second": of_second}
 
 
@@ -218,8 +228,8 @@ def render_summary(report: dict) -> str:
             failed = sum(1 for t in tests if t["state"] != "passed")
             counts.append(f"{neutral(ref)}: {len(tests) - failed}/{len(tests)} contract tests passed")
         lines += ["", *[f"- {c}" for c in counts]]
-    lines += [f"- {neutral(ref)}: {sum(t['state'] == 'passed' for t in tests)}/{len(tests)} second-Hermes tests passed"
-              for ref, tests in report.get("second", {}).items()]
+    lines += [f"- {neutral(ref)}: {sum(t['state'] == 'passed' for t in entry['tests'])}/{len(entry['tests'])} second-Hermes tests passed"
+              for ref, entry in report.get("second", {}).items()]
     for category in CATEGORIES:
         items = [f for f in report["findings"] if f["category"] == category]
         lines += ["", f"### {category}: " + (f"{len(items)} finding(s)" if items else "none")]
@@ -320,8 +330,9 @@ def render_issue(category: str, findings: list[dict], report: dict, run_url: str
     if run_url:
         lines.append(f"Run: {run_url}")
     lines.append("")
+    tested = report.get("second", {}) if category == SECOND else report["refs"]
     for f in findings:
-        sha = (report["refs"].get(f["ref"]) or {}).get("hermes_sha", "")
+        sha = (tested.get(f["ref"]) or {}).get("hermes_sha", "")
         lines.append(f"- {neutral(f['ref'])}{' @ ' + neutral(sha[:10]) if sha else ''}: {neutral(f['text'])}")
     return "\n".join(lines) + "\n"
 

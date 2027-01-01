@@ -166,8 +166,10 @@ jobs:
         run: |
           uv sync --frozen --no-install-project --extra discord
           uv pip install --python .venv/bin/python pytest==9.1.1 pytest-asyncio==1.4.0
+          echo "HERMES_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
-      # The junit.xml alone says what failed: a red step here would turn the run red.
+      # The junit.xml alone says what failed: a red step here would turn the run red. The commit is this job's own: main may have
+      # moved since the contract job checked it out.
       - name: The broker with a real second Hermes
         env:
           HERMES_SRC: ${{ github.workspace }}/hermes-agent
@@ -175,6 +177,7 @@ jobs:
           SECOND_OUT: ${{ github.workspace }}/out/second-main
         run: |
           mkdir -p "$SECOND_OUT"
+          printf '{"hermes_sha": "%s"}\n' "$HERMES_SHA" > "$SECOND_OUT/hermes.json"
           rc=0
           timeout 2550 "$HERMES_SRC/.venv/bin/python" -m pytest -q -rfEs --durations=20 tests/second_hermes \
             --junitxml="$SECOND_OUT/junit.xml" --basetemp="$RUNNER_TEMP/pytest-second" || rc=$?

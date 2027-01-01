@@ -206,6 +206,20 @@ def test_what_the_suite_of_the_second_hermes_finds_is_a_category_of_its_own(repo
     assert report.plan("second", rep["findings"][:1], issue) == "comment" and report.plan("second", [], issue, complete=False) == "close"
 
 
+@pytest.mark.parametrize("own, named", [({"hermes_sha": "b" * 40}, " @ `bbbbbbbbbb`"), (None, "")])
+def test_an_issue_of_the_second_hermes_names_the_commit_its_own_job_had(report, tmp_path, own, named):
+    """Hermes' main moves between the checkouts of two jobs, and one of them can be run again alone."""
+    _junit(tmp_path / "compat-main", [("tests.contract.test_with_plugin", "test_gate", "failed")])
+    _junit(tmp_path / "second-main", [(SECOND, "test_a", "failed")])
+    (tmp_path / "compat-main" / "contract-main.json").write_text(json.dumps({"hermes_sha": "a" * 40}), encoding="utf-8")
+    if own:
+        (tmp_path / "second-main" / "hermes.json").write_text(json.dumps(own), encoding="utf-8")
+    rep = report.summarize(tmp_path, ["main"], second=["main"])
+    for category, commit in (("security", " @ `aaaaaaaaaa`"), ("second", named)):
+        body = report.render_issue(category, [f for f in rep["findings"] if f["category"] == category], rep, "")
+        assert f"- `main`{commit}: `tests." in body, body
+
+
 @pytest.mark.parametrize("there, key", [("nothing", "no-results"), ("no tests", "no-tests"), ("half a file", "junit")])
 def test_a_job_of_the_second_hermes_without_results_is_a_finding_there(report, tmp_path, there, key):
     _junit(tmp_path / "compat-main", [("tests.contract.test_with_plugin", "test_gate", "passed")])
@@ -303,6 +317,7 @@ def test_the_daily_run_has_the_suite_of_the_second_hermes_at_main(report):
     assert " -m pytest -q -rfEs --durations=20 tests/second_hermes " in tests["run"] and "|| rc=$?" in tests["run"]
     seconds = int(re.search(r"^timeout (\d+) ", tests["run"], re.MULTILINE)[1])
     assert seconds < job["timeout-minutes"] * 60
+    assert 'echo "HERMES_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"\n' in steps["Hermes environment (locked dependencies + discord extra)"]["run"]
     assert steps["Upload results"]["if"] == "${{ always() }}" and steps["Upload results"]["with"]["path"] == "out/"
 
 
@@ -339,12 +354,13 @@ def test_a_run_of_the_second_hermes_that_ended_early_closes_no_issue(report, tmp
     (tmp_path / ".venv").symlink_to(sys.prefix)
     ran = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]], cwd=tmp_path, capture_output=True, text=True,
                          env={"PATH": os.environ["PATH"], "HERMES_SRC": str(tmp_path), "SECOND_OUT": str(out / "second-main"),
-                              "RUNNER_TEMP": str(tmp_path)})
+                              "RUNNER_TEMP": str(tmp_path), "HERMES_SHA": "c" * 40})
     assert ran.returncode == 0 and ("::warning::" in ran.stdout) is bool(found), ran       # the job stays green
     _junit(out / "compat-main", [("tests.contract.test_with_plugin", "test_gate", "passed")])
     rep = report.summarize(out, ["main"], second=["main"])
     assert _findings(rep, "second") == ([("main", found)] if found else []), (rep["findings"], ran)
     assert report.plan("second", rep["findings"], {"number": 1, "texts": []}) == then
+    assert rep["second"]["main"]["hermes_sha"] == "c" * 40         # whatever became of the tests
 
 
 def _forge_setup(report):
