@@ -67,6 +67,7 @@ func TestMigration169_ConcurrentIngestDoesNotFailTheRepair(t *testing.T) {
 	}
 	ctx := context.Background()
 	pool := testdb.SetupTestDBUpTo(t, 168)
+	testdb.StoreColumns(t, pool)
 
 	// Two moved rows, each alone in its slot.
 	srcA := m169Source(t, pool, "/m169/race-committed.md")

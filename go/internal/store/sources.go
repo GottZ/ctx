@@ -36,6 +36,10 @@ var ErrChunkNotWritable = errors.New("store: chunk source not found")
 //
 // Either miss yields zero rows → ErrChunkNotWritable, nothing written.
 //
+// The conflict arm also leaves a chunk an import holds from a pack as
+// untrusted (migration 219) as it is: ErrPackProtected, named apart from the
+// miss above because the chunk is the caller's own scope's (chunkSlotHeld).
+//
 // The G40 credentials detector runs on the chunk content (the same
 // ApplyWriteDetector UpsertBlock uses): a hit stamps credentials/'pattern' on
 // insert and raises an existing chunk on conflict (strict '>', like
@@ -114,6 +118,7 @@ func InsertChunk(ctx context.Context, pool *pgxpool.Pool, sourceID string, chunk
 		 DO UPDATE SET
 			%s
 		  WHERE context_blocks.scope = EXCLUDED.scope
+		    AND NOT `+conflictRowPackHeldSQL+`
 		 RETURNING id, category, tags, title, content, metadata, scope, sensitivity, sensitivity_source, created_at, updated_at,
 		           %s`,
 		insertCols, selectVals, strings.Join(setClauses, ",\n\t\t\t"), chunkTextChangedCol)
@@ -124,6 +129,10 @@ func InsertChunk(ctx context.Context, pool *pgxpool.Pool, sourceID string, chunk
 			return err
 		}
 		if sent != nil {
+			// The gate goes before the bounds, as in an upsert (refused).
+			if chunkSlotHeld(ctx, tx, sourceID, chunkIndex, scope) {
+				return ErrPackProtected
+			}
 			err := bounds.refusal(ctx, tx, boundedWrite{tags: "$1::text[]", metadata: keptIssueKeysSQL("$2::jsonb", "")},
 				`source_id = $3::uuid AND chunk_index = $4 AND scope = $5 AND NOT is_archived AND lifecycle_state = 'chunk' FOR NO KEY UPDATE`,
 				tags, metadata, sourceID, chunkIndex, scope)
@@ -141,6 +150,9 @@ func InsertChunk(ctx context.Context, pool *pgxpool.Pool, sourceID string, chunk
 			&b.Sensitivity, &b.SensitivitySource, &b.CreatedAt, &b.UpdatedAt, &textChanged,
 		); err != nil {
 			if pgxdb.AbsentOrMalformed(err) {
+				if chunkSlotHeld(ctx, tx, sourceID, chunkIndex, scope) {
+					return ErrPackProtected
+				}
 				return ErrChunkNotWritable
 			}
 			// The arbiter is the chunk slot, so a chunk whose (category,
@@ -165,6 +177,22 @@ func InsertChunk(ctx context.Context, pool *pgxpool.Pool, sourceID string, chunk
 		b.written = &writtenDates{content: b.Content, times: times}
 	}
 	return b, nil
+}
+
+// chunkSlotHeld reports whether the live chunk in the slot, in the caller's
+// own scope, is held from a pack as untrusted. Read on InsertChunk's refusal
+// paths only, so a chunk write that goes through pays no read; a chunk of
+// another scope is not looked at, which keeps ErrChunkNotWritable one answer
+// for it. It decides the word for the refusal and not the refusal: a read
+// fault is the answer the path gave before.
+func chunkSlotHeld(ctx context.Context, tx pgx.Tx, sourceID string, chunkIndex int, scope string) bool {
+	var held bool
+	err := tx.QueryRow(ctx,
+		`SELECT `+packHeldSQL+` FROM context_blocks
+		  WHERE source_id = $1::uuid AND chunk_index = $2 AND scope = $3
+		    AND NOT is_archived AND lifecycle_state = 'chunk'`,
+		sourceID, chunkIndex, scope).Scan(&held)
+	return err == nil && held
 }
 
 // chunkTextChangedCol is InsertChunk's last RETURNING column: whether the

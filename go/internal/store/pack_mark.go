@@ -89,6 +89,12 @@ const (
 	conflictRowPackHeldSQL = `(context_blocks.pack IS NOT NULL AND context_blocks.pack->>'trust' IS DISTINCT FROM '` + PackTrusted + `')`
 )
 
+// packHeldOf is packHeldSQL on the row a statement names by alias, for a
+// statement that joins the blocks table under one.
+func packHeldOf(alias string) string {
+	return `(` + alias + `.pack IS NOT NULL AND ` + alias + `.pack->>'trust' IS DISTINCT FROM '` + PackTrusted + `')`
+}
+
 // notServerHeldSQL is what a by-id client write excludes in its WHERE: a block
 // carrying the derived layer's provenance, and a block an import holds as
 // untrusted. Both are the server's, and both are decided inside the statement

@@ -318,6 +318,21 @@ func (h *IngestHandler) HandleIngest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// ingestNamedRefusal is the text of a refusal of the store that both modes of
+// a chunk name with the same words, "" for any other error: the block or the
+// chunk in the slot is held from a pack as untrusted (migration 219, the
+// sibling of the derived layer's refusal in block mode), or a tag passes the
+// store's own cap (issue #569), which the request check meets first.
+func ingestNamedRefusal(err error) string {
+	switch {
+	case errors.Is(err, store.ErrPackProtected):
+		return packProtectedMsg
+	case errors.Is(err, store.ErrTagOverCap):
+		return ingestTagOverCapMsg
+	}
+	return ""
+}
+
 // processChunk handles a single chunk: hash check, upsert/insert, embed, temporal enrichment.
 // classifySet is the request's block-type snapshot, resolved once in HandleIngest.
 func (h *IngestHandler) processChunk(ctx context.Context, reqID string, chunk IngestChunk, index int, scope, apiKeyID string, classifySet *blocktype.Set) IngestResult {
@@ -386,10 +401,9 @@ func (h *IngestHandler) processChunk(ctx context.Context, reqID string, chunk In
 			// chunk are ONE answer (no oracle, §9e); nothing was written.
 			return IngestResult{Index: index, Status: "failed", Error: "source not found"}
 		}
-		if errors.Is(err, store.ErrTagOverCap) {
-			// The store's own tag cap (issue #569), which the request check
-			// meets first: the caller's input, no ERROR line.
-			return IngestResult{Index: index, Status: "failed", Error: ingestTagOverCapMsg}
+		if msg := ingestNamedRefusal(err); msg != "" {
+			// The caller's input: nothing written, no ERROR line.
+			return IngestResult{Index: index, Status: "failed", Error: msg}
 		}
 		if rej := sizeCapReject(err); rej != nil {
 			return IngestResult{Index: index, Status: "failed", Error: rej.Msg} // over the block's bounds
@@ -425,8 +439,8 @@ func (h *IngestHandler) processChunk(ctx context.Context, reqID string, chunk In
 			if rej := requestKeyGoneReject(err); rej != nil {
 				return IngestResult{Index: index, Status: "failed", Error: rej.Msg} // issue #555
 			}
-			if errors.Is(err, store.ErrTagOverCap) {
-				return IngestResult{Index: index, Status: "failed", Error: ingestTagOverCapMsg} // issue #569, as in chunk mode
+			if msg := ingestNamedRefusal(err); msg != "" {
+				return IngestResult{Index: index, Status: "failed", Error: msg} // as in chunk mode
 			}
 			if rej := sizeCapReject(err); rej != nil {
 				return IngestResult{Index: index, Status: "failed", Error: rej.Msg} // over the block's bounds
