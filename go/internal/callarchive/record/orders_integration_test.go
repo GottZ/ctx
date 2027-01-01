@@ -22,14 +22,17 @@ import (
 
 // orderCounts is the tracer of a ctxd's pool. It has the time at which each count of the
 // erasure orders is to end, and holds one that has its answer before that is in the status.
+// loop is called there as well, by every count of the janitor's loop.
 type orderCounts struct {
 	ends chan time.Time // zero: it may take for ever
 	hold atomic.Pointer[heldCount]
+	loop func()
 }
 
 type heldCount struct{ reached, free chan struct{} }
 
 type countKey struct{}
+type loopKey struct{} // in the context of the loop
 
 func (o *orderCounts) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
 	if !strings.Contains(q.SQL, "FROM context_call_archive_erasures") {
@@ -47,6 +50,9 @@ func (o *orderCounts) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, _ pgx.Trac
 	if h := o.hold.Swap(nil); h != nil {
 		close(h.reached)
 		<-h.free
+	}
+	if ctx.Value(loopKey{}) != nil && o.loop != nil {
+		o.loop()
 	}
 }
 
@@ -82,7 +88,7 @@ func newOrderFixture(t *testing.T, ctx context.Context, opts record.Options) *or
 
 // run starts the janitor's loop. stop ends it and waits until it has.
 func (f *orderFixture) run(t *testing.T, ctx context.Context) (stop func()) {
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(context.WithValue(ctx, loopKey{}, true))
 	done := make(chan struct{})
 	go func() { defer close(done); f.rec.Run(ctx) }()
 	stop = func() { cancel(); <-done }
@@ -132,6 +138,12 @@ func (f *orderFixture) said() (s *orderStatus, raw string) {
 		return nil, err.Error()
 	}
 	return s, string(out)
+}
+
+// give has an order in the catalog, as a deletion leaves one.
+func (f *orderFixture) give(ctx context.Context) error {
+	_, err := f.pool.Exec(ctx, `INSERT INTO context_call_archive_erasures (deletion_id, reason, covers, scopes, as_of) VALUES (uuidv7(), 'clear', 'scopes', '{private}', now())`)
+	return err
 }
 
 // numbers: both are known, and are these.
@@ -218,7 +230,7 @@ func TestACountThatWaitsForItsTurnEnds(t *testing.T) {
 			record.OrdersGiven(ctx)
 			waitFor(t, testdb.CommitHoldBound, "the first count", func() bool { s, _ := f.said(); return s.numbers(0, 0) })
 			order := func() {
-				if _, err := f.pool.Exec(ctx, `INSERT INTO context_call_archive_erasures (deletion_id, reason, covers, scopes, as_of) VALUES (uuidv7(), 'clear', 'scopes', '{private}', now())`); err != nil {
+				if err := f.give(ctx); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -257,6 +269,103 @@ func TestACountThatWaitsForItsTurnEnds(t *testing.T) {
 				t.Errorf("the status when the loop comes to the directory: %s, want the order that was given while it counted", l.raw)
 			}
 		})
+	}
+}
+
+// TestDeletionsDoNotKeepTheLoopFromTheDirectory (#698): while deletions follow each other and
+// every count takes longer than the one behind a deletion waits, each count of the loop is
+// overtaken. It counts again once, not for as long as they come, and goes to the directory:
+// two counts from one visit there to the next, as many as it makes without any deletion. The
+// status has no number then, since none of them has every order. When the deletions are over,
+// the run that the last one has woken puts that right.
+func TestDeletionsDoNotKeepTheLoopFromTheDirectory(t *testing.T) {
+	const visits = 3 // the first one behind the start of the loop, the others behind a copying
+	ctx := testdb.HangGuard(t)
+	type look struct {
+		s      *orderStatus
+		raw    string
+		counts int
+	}
+	looks := make(chan look, 64)
+	var f *orderFixture
+	var given atomic.Int64
+	counts, seen, over := 0, 0, false // of the loop, which is one goroutine
+	// The bound is a short one: no count behind a deletion has to get anywhere within it.
+	f = newOrderFixture(t, ctx, record.Options{InsertTimeout: 50 * time.Millisecond, CopyOrders: func(ctx context.Context) (record.CopiedOrders, error) {
+		s, raw := f.said()
+		looks <- look{s, raw, counts}
+		counts, seen = 0, seen+1
+		over = over || seen == visits
+		return copiesNothing(ctx)
+	}})
+	f.counts.loop = func() { // it has its answer, and a deletion comes and gives up before it is in the status
+		if counts++; over || counts > 2 {
+			over = true
+			return
+		}
+		if err := f.give(ctx); err != nil {
+			t.Error(err)
+		}
+		given.Add(1)
+		_, was := f.said()
+		asked := record.OrderCountsAskedForTest(f.rec)
+		record.OrdersGiven(ctx)
+		if record.OrderCountsAskedForTest(f.rec) == asked {
+			t.Error("the deletion has no number yet and has woken the loop: a run that is over by then has the lower ones, and no other comes")
+		}
+		for raw := was; raw == was && ctx.Err() == nil; _, raw = f.said() {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	f.run(t, ctx)
+	for n := 1; n <= visits; n++ {
+		l := next(t, ctx, "the loop at the directory", looks)
+		if l.counts > 2 {
+			t.Fatalf("visit %d at the directory comes behind %d counts, and only since the deletions stopped at that; want 2", n, l.counts)
+		}
+		if !l.s.unknown() || !strings.Contains(l.s.Error, "another count has not ended") {
+			t.Errorf("the status at visit %d, behind %d counts: %s, want that it is not known, and why", n, l.counts, l.raw)
+		}
+	}
+	waitFor(t, testdb.CommitHoldBound, "the count of a run that no deletion overtakes", func() bool { s, _ := f.said(); return s.numbers(given.Load(), given.Load()) })
+}
+
+// TestACountHasWhatCameWhileItWaited (#698): the loop's count waits for its turn, and the count
+// of a deletion that waits behind it gives up before that. What the loop's count finds has the
+// order of this deletion. So it is not overtaken, and says its number without another count.
+func TestACountHasWhatCameWhileItWaited(t *testing.T) {
+	ctx := testdb.HangGuard(t)
+	type look struct {
+		s      *orderStatus
+		raw    string
+		counts int
+	}
+	looks := make(chan look, 64)
+	var f *orderFixture
+	counts := 0 // of the loop, which is one goroutine
+	f = newOrderFixture(t, ctx, record.Options{CopyOrders: func(ctx context.Context) (record.CopiedOrders, error) {
+		s, raw := f.said()
+		looks <- look{s, raw, counts}
+		return copiesNothing(ctx)
+	}})
+	f.counts.loop = func() { counts++ }
+	h := &heldCount{make(chan struct{}), make(chan struct{})}
+	release := sync.OnceFunc(func() { close(h.free) })
+	f.counts.hold.Store(h)
+	record.OrdersGiven(ctx)
+	next(t, ctx, "the count of a deletion, which has its answer", h.reached)
+	before := record.OrderCountsAskedForTest(f.rec)
+	f.run(t, ctx)
+	t.Cleanup(release) // before the loop is waited for
+	waitFor(t, testdb.CommitHoldBound, "the count of the loop, which waits for its turn", func() bool { return record.OrderCountsAskedForTest(f.rec) > before })
+	if err := f.give(ctx); err != nil {
+		t.Fatal(err)
+	}
+	record.OrdersGiven(ctx)
+	waitFor(t, testdb.CommitHoldBound, "the end of the count behind it", func() bool { s, _ := f.said(); return s.unknown() })
+	release()
+	if l := next(t, ctx, "the loop at the directory", looks); !l.s.numbers(1, 1) || l.counts != 1 {
+		t.Errorf("the status when the loop comes to the directory, behind %d counts: %s, want the order behind 1", l.counts, l.raw)
 	}
 }
 

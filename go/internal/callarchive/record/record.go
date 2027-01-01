@@ -279,13 +279,15 @@ type Recorder struct {
 	// jmu; ordersGiven wakes the janitor's loop for the next one, and copyFailed is that the
 	// log has a failure, of the janitor's loop. orderCount is held by the count of the orders
 	// that runs; ordersAsked numbers the counts as they were asked for, and ordersSaid is the
-	// number of the one that the status has, both under jmu.
+	// number of the one that the status has, both under jmu. overtaken is that the count behind
+	// the last copying was overtaken twice (countOrders), of the janitor's loop as well.
 	copied      CopiedOrders
 	ordersGiven chan struct{}
 	copyFailed  bool
 	orderCount  chan struct{}
 	ordersAsked int64
 	ordersSaid  int64
+	overtaken   bool
 	// janitorRun serializes janitor runs. measureRun holds the measurement
 	// that runs, the janitor's or the writer's first (ensureMeasured), one at
 	// a time; chunkCache holds the per-pipeline sums of the chunks a run

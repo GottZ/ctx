@@ -904,8 +904,10 @@ func main() {
 //
 // The pool closes behind these steps and waits for whoever has a connection.
 // The count of the erasure orders behind a deletion (record.OrdersGiven) is
-// one of them: it begins with the end of the HTTP drain at the latest and has
-// callarchive.InsertTimeout, so it is over within the sum (15 + 5 s). Only a
+// one of them: it begins with the end of its deletion and has
+// callarchive.InsertTimeout, so behind one that ends within the HTTP drain it is
+// over within the sum (15 + 5 s). A purge or a tenant delete runs on past the
+// drain, and the pool waits for its statement as well. Only a
 // database that has gone silent makes closing take longer, whoever had the
 // connection: pgx gives one whose statement was cut off up to 15 s, which are
 // 15 + 5 + 15 = 35 s for that count.

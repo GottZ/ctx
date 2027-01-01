@@ -41,17 +41,19 @@ func CopiesOrders() bool {
 // answer would have it keep a connection for good, and a ctxd that ends waits for that one
 // before its pool is closed. It has as long as the insert of a row of the archive, which the
 // end of ctxd allows for as well (Settle), its turn behind another count included. One that
-// was cut off says so in the status, until the next count: that of the loop, which the
-// deletion wakes, at the latest.
+// was cut off says so in the status, until a later count has its number: one of the loop,
+// which the deletion wakes, at the latest, unless more deletions overtake that (countOrders).
 func OrdersGiven(ctx context.Context) {
 	if !CopiesOrders() {
 		return
 	}
 	r := current.Load()
 	counting, end := context.WithTimeout(context.WithoutCancel(ctx), r.opts.InsertTimeout)
+	// It has its number before the loop is woken: what has a later one has these orders.
+	asked := r.askCount()
 	go func() { // the loop can be waiting for a directory that does not answer
 		defer end()
-		r.countOrders(counting)
+		r.countOrders(counting, asked)
 	}()
 	select {
 	case r.ordersGiven <- struct{}{}:
@@ -69,10 +71,18 @@ func (r *Recorder) copyOrders(ctx context.Context) {
 		}
 	}()
 	if r.opts.CopyOrders == nil {
-		r.countOrders(ctx)
+		r.countOrders(ctx, r.askCount())
 		return
 	}
-	r.countOrders(ctx) // the next line can take as long as the directory needs to be silent
+	// A count comes first, since the directory can take as long as it needs to be silent. Not
+	// behind one that was overtaken twice: the deletion that did it has woken this run, and
+	// while more of them come, a third count would be overtaken as well and only keep the loop
+	// from the directory.
+	if r.overtaken {
+		r.overtaken = false
+	} else {
+		r.countOrders(ctx, r.askCount())
+	}
 	done, err := r.opts.CopyOrders(ctx)
 	if ctx.Err() != nil {
 		return
@@ -98,31 +108,37 @@ func (r *Recorder) copyOrders(ctx context.Context) {
 		r.copyFailed = true
 		slog.Warn("call archive: not every erasure order is in the directory of the archive's files; the next run of the janitor tries again", "error", now)
 	}
-	r.countOrders(ctx)
+	r.overtaken = !r.countOrders(ctx, r.askCount())
 }
 
 // countOrders counts the orders of the catalog against what is known to be copied, and the
-// status has it. One count runs at a time, and the last one that was asked for stays. That
-// holds for one whose time was up while it waited behind another one as well: the status then
-// says that nothing is known. What the other one finds can be from before the deletion that
-// this one was asked for, so the other one does not say it, and counts again.
-func (r *Recorder) countOrders(ctx context.Context) {
+// status has it. One count runs at a time. One whose time is up while it waits for its turn
+// says that nothing is known. It overtakes the one that runs if it was asked for after that
+// had begun: what that one finds can be from before the deletion that this one was asked for.
+// So the one that runs does not say it, and counts again, but once: deletions that follow each
+// other can overtake a slow count each time. false: this one was overtaken twice, and the
+// status still says that nothing is known, and why.
+func (r *Recorder) countOrders(ctx context.Context, asked int64) (said bool) {
 	if r.opts.Pool == nil {
-		return
+		return true
 	}
-	asked := r.askCount()
 	select {
 	case r.orderCount <- struct{}{}:
 		defer func() { <-r.orderCount }()
 	case <-ctx.Done():
-		r.sayOrders(asked, uncounted(fmt.Errorf("another count has not ended: %w", ctx.Err())))
-		return
+		return r.sayOrders(asked, uncounted(fmt.Errorf("another count has not ended: %w", ctx.Err())))
 	}
-	for !r.sayOrders(asked, r.orderCopies(ctx)) && ctx.Err() == nil {
-		asked = r.askCount()
+	for range 2 {
+		asked = r.askCount() // not the one from before its wait: it has what came during that
+		if said = r.sayOrders(asked, r.orderCopies(ctx)); said {
+			break
+		}
 	}
+	return said
 }
 
+// askCount is the number of a count. One that begins when it has its number finds the orders
+// of every deletion whose count has a lower one.
 func (r *Recorder) askCount() int64 {
 	r.jmu.Lock()
 	defer r.jmu.Unlock()
@@ -130,7 +146,7 @@ func (r *Recorder) askCount() int64 {
 	return r.ordersAsked
 }
 
-// sayOrders has c in the status, unless that is of a count that was asked for later.
+// sayOrders has c in the status, unless that is of a count with a later number.
 func (r *Recorder) sayOrders(asked int64, c *callarchive.OrderCopies) bool {
 	r.jmu.Lock()
 	defer r.jmu.Unlock()

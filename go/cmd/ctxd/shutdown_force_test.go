@@ -45,8 +45,8 @@ func TestShutdownBudgetSumsTheSteps(t *testing.T) {
 	if sum != 31*time.Second {
 		t.Errorf("bounded shutdown steps sum to %s, want 31s (minCtxStopGrace)", sum)
 	}
-	// The pool waits for the count of the erasure orders behind a deletion (#698), which begins
-	// with the end of the HTTP drain at the latest and runs beside the other steps.
+	// The pool waits for the count of the erasure orders behind a deletion (#698). Behind one
+	// that ends within the HTTP drain it begins with that at the latest, and runs beside the other steps.
 	if counted := shutdownHTTPTimeout + callarchive.InsertTimeout; counted > sum {
 		t.Errorf("the count behind a deletion can end %s after the signal, past the %s of the steps", counted, sum)
 	}
