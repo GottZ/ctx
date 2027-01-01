@@ -86,6 +86,8 @@ var pipelineMarkers = []string{"Pipeline:", "newChainEntry(", "newDreamEntry("}
 // 19 since W02-10: gateway-rerank, the one llmlog row of POST /v1/rerank
 // and POST /v2/rerank (internal/oai/rerank.go, value the llmlog constant).
 //
+// 25 since #980: query-temporal-purpose, the call that asks what a time in a
+// question is for (internal/llm/temporal_purpose.go, Neutralize in its file).
 // 24 since the guard verdict (2026-12-16): guard-verdict, a package constant
 // in internal/dream (GuardVerdictPipeline), Wrap/Rule in its file.
 // 23 since #575: the recordings view's translation (recording-translate, a
@@ -95,7 +97,7 @@ var pipelineMarkers = []string{"Pipeline:", "newChainEntry(", "newDreamEntry("}
 // writes instead of the route's (registerForcedRow at the admission: no
 // body, the meter's estimate in the token columns). Same pipelines, same
 // files, same reason in noPromptGuard: ctx builds no prompt there either.
-const wantPipelineSites = 24
+const wantPipelineSites = 25
 
 // noPromptGuard is the CLOSED list of pipelines whose site carries no guard
 // and needs none. One justification line each; a reason that does not survive

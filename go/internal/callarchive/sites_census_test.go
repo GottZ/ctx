@@ -93,6 +93,7 @@ var callSites = map[string]siteEntry{
 	"internal/dream/synthesize_report.go:generateDailyReportWindow": {1, siteContext, "dream-daily-synthesis"},
 	"internal/llm/translate.go:TranslateQuery":                      {1, siteContext, "query-translate"},
 	"internal/llm/temporal.go:NormalizeTemporal":                    {1, siteContext, "query-temporal"},
+	"internal/llm/temporal_purpose.go:TemporalJudge.judgePurpose":   {1, siteContext, "query-temporal-purpose"},
 	"internal/llm/classify.go:ClassifyBlockBool":                    {1, siteContext, "sensitivity-audit"},
 	"internal/llm/synthesize.go:Synthesize":                         {1, siteContext, "query-synthesize"},
 	"internal/rrf/rerank.go:Rerank":                                 {1, siteContext, "query-rerank-judge"},

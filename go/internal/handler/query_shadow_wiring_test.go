@@ -38,23 +38,24 @@ func TestShadowSlicePinning(t *testing.T) {
 	const (
 		visible = "visibleTypes"
 		measure = "measureVisibleTypes"
+		input   = "in." // rankInput, which hands both to the stages
 	)
 	want := map[string]string{
 		// The production fusion and the three post-fusion stages: the narrow
 		// slice, always.
-		"rrf.Search":            visible,
-		"applyClusterBoost":     visible,
-		"rrf.GraphExpandCached": visible,
-		"foldAggregates":        visible,
+		"rrf.Search":            input + visible,
+		"applyClusterBoost":     input + visible,
+		"rrf.GraphExpandCached": input + visible,
+		"foldAggregates":        input + visible,
 		// The two measurement statements — and ONLY they — take the widened one.
 		"rrf.SearchTx":   "p." + measure,
 		"rrf.ArmRanksTx": "p." + measure,
 	}
 	forbidden := map[string]string{
-		"rrf.Search":            measure,
-		"applyClusterBoost":     measure,
-		"rrf.GraphExpandCached": measure,
-		"foldAggregates":        measure,
+		"rrf.Search":            input + measure,
+		"applyClusterBoost":     input + measure,
+		"rrf.GraphExpandCached": input + measure,
+		"foldAggregates":        input + measure,
 		"rrf.SearchTx":          "p." + visible,
 		"rrf.ArmRanksTx":        "p." + visible,
 	}
@@ -90,11 +91,17 @@ func TestShadowSlicePinning(t *testing.T) {
 		}
 	}
 
-	// The measurement struct is the hand-over point between the two halves: its
-	// field must carry the widened slice, under a name that cannot be confused
-	// with the narrow one.
-	if !armSweepParamsCarries(file, measure) {
-		t.Errorf("the armSweepParams literal does not set %s — the widened slice never reaches the seam", measure)
+	// The two literals are the hand-over points between the two halves: each
+	// field must carry its own slice, the widened one under a name that cannot
+	// be confused with the narrow one.
+	for _, c := range []struct{ literal, field, value string }{
+		{"rankInput", visible, visible},
+		{"rankInput", measure, measure},
+		{"armSweepParams", measure, input + measure},
+	} {
+		if !literalSets(file, c.literal, c.field, c.value) {
+			t.Errorf("the %s literal does not set %s from %s", c.literal, c.field, c.value)
+		}
 	}
 }
 
@@ -121,9 +128,9 @@ func containsArg(args []string, want string) bool {
 	return false
 }
 
-// armSweepParamsCarries reports whether the armSweepParams composite literal
-// assigns the named identifier to its visible-types field.
-func armSweepParamsCarries(file *ast.File, name string) bool {
+// literalSets reports whether a composite literal of the named type sets field
+// from the expression value.
+func literalSets(file *ast.File, typeName, field, value string) bool {
 	found := false
 	ast.Inspect(file, func(n ast.Node) bool {
 		lit, ok := n.(*ast.CompositeLit)
@@ -131,7 +138,7 @@ func armSweepParamsCarries(file *ast.File, name string) bool {
 			return true
 		}
 		id, ok := lit.Type.(*ast.Ident)
-		if !ok || id.Name != "armSweepParams" {
+		if !ok || id.Name != typeName {
 			return true
 		}
 		for _, e := range lit.Elts {
@@ -139,7 +146,7 @@ func armSweepParamsCarries(file *ast.File, name string) bool {
 			if !ok {
 				continue
 			}
-			if types.ExprString(kv.Value) == name {
+			if types.ExprString(kv.Key) == field && types.ExprString(kv.Value) == value {
 				found = true
 			}
 		}

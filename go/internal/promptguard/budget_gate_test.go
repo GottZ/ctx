@@ -111,8 +111,11 @@ var censusUses = []censusUse{
 	{fn: "internal/handler.ChatHandler.HandleStream", name: fallbackKey},
 	{fn: "internal/handler.SynthesizeHandler.windowFallback", name: fallbackKey},
 	{fn: "internal/handler.SynthesizeHandler.dailyRouter", name: ".windowFallback"},
-	// The translation, the temporal parse and the rerank judge.
-	{fn: "internal/handler.QueryHandler.HandleQuery", name: fallbackKey, times: 3},
+	// The translation and the temporal parse; what judges a question's time;
+	// the rerank judge.
+	{fn: "internal/handler.QueryHandler.HandleQuery", name: fallbackKey, times: 2},
+	{fn: "internal/handler.QueryHandler.temporalJudge", name: fallbackKey},
+	{fn: "internal/handler.QueryHandler.rankReading", name: fallbackKey},
 }
 
 // fallbackKey is the field of the configuration.
@@ -145,6 +148,9 @@ var promptBuilders = []promptBuilder{
 	{pipeline: "query-temporal", builder: "internal/llm.temporalPrompt", sender: "internal/llm.NormalizeTemporal",
 		pass: passWhole, window: windowOfCall,
 		tests: []string{"llm:TestQuestionPromptsLeaveARowOutThatCannotHoldThem"}},
+	{pipeline: "query-temporal-purpose", builder: "internal/llm.purposePrompt", sender: "internal/llm.TemporalJudge.judgePurpose",
+		call: "internal/llm.TemporalJudge.ask", pass: passWhole, window: windowOfCall,
+		tests: []string{"llm:TestPurposePrompt"}},
 	{pipeline: "sensitivity-audit", builder: "internal/llm.classifyPrompt", sender: "internal/llm.ClassifyBlockBool",
 		budget: "BudgetClassifyAudit", pass: passFit, window: windowOfCall,
 		tests: []string{"llm:TestClassifyPromptStaysInItsBudget", "llm:TestClassifyBudgetKeepsTheCapForProse", "llm:TestClassifyAsksOnlyARowThatHoldsTheBlock"}},

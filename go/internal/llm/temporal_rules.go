@@ -3210,11 +3210,14 @@ var (
 	reInNTagen        = regexp.MustCompile(`(?i)in\s+(\d+)\s+tag(?:en)?`)
 	reNDaysAgo        = regexp.MustCompile(`(?i)(\d+)\s+days?\s+ago`)
 	reInEinerWoche    = regexp.MustCompile(`(?i)in\s+einer\s+woche`)
-	reLastWeekDE     = regexp.MustCompile(`(?i)letzte[n]?\s+woche`)
+	reLastWeekDE     = regexp.MustCompile(`(?i)\bletzte[n]?\s+woche`)
+	// "the week before last", the German one with the "letzte" of last week in it.
+	reWeekBeforeLast  = regexp.MustCompile(`(?i)\bvorletzte[nr]?\s+woche|\bweek\s+before\s+last\b`)
 	reThisWeekDE      = regexp.MustCompile(`(?i)diese[rn]?\s+woche`)
 	reNextWeekDE   = regexp.MustCompile(`(?i)n[äa]chste[n]?\s+woche`)
 	reWeekAfterNextDE = regexp.MustCompile(`(?i)[üu]bern[äa]chste[n]?\s+woche`)
-	reLastMonthDE    = regexp.MustCompile(`(?i)letzte[n]?\s+monat`)
+	reLastMonthDE    = regexp.MustCompile(`(?i)\bletzte[n]?\s+monat`)
+	reMonthBeforeLast = regexp.MustCompile(`(?i)\bvorletzte[nr]?\s+monat|\bmonth\s+before\s+last\b`)
 	reThisMonthDE     = regexp.MustCompile(`(?i)diese[nrms]?\s+monat`)
 	reThisWeek        = regexp.MustCompile(`(?i)this\s+week`)
 	reNextWeek        = regexp.MustCompile(`(?i)next\s+week`)
@@ -4188,6 +4191,10 @@ func matchRelativeWeek(query string, now time.Time) *TemporalResult {
 		mon, sun := isoWeekBounds(now, 2)
 		return rangeResult("übernächste Woche", fmtDate(mon), fmtDate(sun), "range")
 	}
+	if reWeekBeforeLast.MatchString(lower) {
+		mon, sun := isoWeekBounds(now, -2)
+		return rangeResult("vorletzte Woche", fmtDate(mon), fmtDate(sun), "range")
+	}
 	if reLastWeekDE.MatchString(lower) {
 		mon, sun := isoWeekBounds(now, -1)
 		return rangeResult("letzte Woche", fmtDate(mon), fmtDate(sun), "range")
@@ -4205,6 +4212,10 @@ func matchRelativeWeek(query string, now time.Time) *TemporalResult {
 
 func matchRelativeMonth(query string, now time.Time) *TemporalResult {
 	lower := strings.ToLower(query)
+	if reMonthBeforeLast.MatchString(lower) {
+		first, last := monthBounds(now, -2)
+		return rangeResult("vorletzten Monat", fmtDate(first), fmtDate(last), "range")
+	}
 	if reLastMonthDE.MatchString(lower) || reLastMonth.MatchString(lower) {
 		first, last := monthBounds(now, -1)
 		return rangeResult("letzten Monat", fmtDate(first), fmtDate(last), "range")
@@ -6930,6 +6941,7 @@ func NormalizeTemporalRules(query string, now time.Time) *TemporalResult {
 	// Priority 9: Weekend — weekday-dominant (Sat+Sun are THE weekend)
 	if r := matchWeekend(query, now); r != nil {
 		r.DimensionWeights = dwWeekday()
+		r.Recurs = recur
 		return r
 	}
 
