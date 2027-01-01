@@ -14,7 +14,9 @@ restart the gateway, then apply.
 - **A WebP or a GIF with something transparent in it is given the memory it takes to be made smaller**, also where the file is small for
   its number of pixels, as a logo on a transparent ground is. Whether something is transparent is read from the beginning of the file,
   before anything is unpacked. One for which the second Hermes does not have that much is tried with as much as in 4.2.29.
-- A WebP with nothing transparent, but much detail in a small file, is given a little more as well.
+- A WebP with nothing transparent is given a little more as well: one with much detail in a small file can take it.
+- Where only other pictures are in its way, a picture waits for them, as before. A WebP, or a GIF with something transparent, now waits
+  for more room, so with many large pictures at the same moment it can take longer, or be missing from that one answer.
 - The limit stays one: a picture that takes more than its beginning says, or for which the second Hermes has no room, is left out, and
   whoever sent it reads so below the answer.
 

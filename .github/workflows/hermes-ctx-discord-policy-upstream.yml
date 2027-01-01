@@ -134,8 +134,8 @@ jobs:
           retention-days: 30
           if-no-files-found: warn
 
-  # The optional second Hermes for members' turns (off by default), against upstream main alone: what fails there is a category of its
-  # own, which has an issue and does not turn the run red.
+  # The optional second Hermes for members' turns (off by default), against upstream main alone: a test that fails there is in a
+  # category of its own, which has an issue and does not turn the run red.
   second-hermes:
     name: ctx_discord_policy · second hermes@main
     runs-on: ubuntu-latest
