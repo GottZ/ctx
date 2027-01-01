@@ -46,7 +46,7 @@ commit; the per-key reasoning is in the four classification reports of the 4.1.0
 ``tests/contract/test_config_keys.py`` checks that every key of the tested Hermes' ``DEFAULT_CONFIG`` (and every
 subkey of a mixed block) is classified here, and that every key and default value of it, at any depth, is one this
 classification was checked against (``tests/contract/hermes_defaults.json`` names each Hermes, ``refs``: 0.23.2, 1.0.4 to
-1.0.6, 1.0.8, 1.1.0 to 1.1.2 and main up to cfa7979e4503).
+1.0.6, 1.0.8, 1.1.0 to 1.1.2 and main up to f2fded2424de).
 """
 
 from __future__ import annotations
