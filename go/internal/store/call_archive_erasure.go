@@ -266,14 +266,25 @@ func (c *ColdArchives) OrdersToCopy(ctx context.Context, pool *pgxpool.Pool, del
 	return c
 }
 
-// TenantDeletion is the last run of the delete of the tenant; "": it gave no order.
-func TenantDeletion(ctx context.Context, pool *pgxpool.Pool, tenantID string) (id string) {
-	if err := pool.QueryRow(ctx, `SELECT coalesce((SELECT deletion_id::text FROM context_call_archive_erasures
-	  WHERE reason = 'tenant_delete' AND tenant_id = $1::uuid ORDER BY deletion_id DESC LIMIT 1), '')`, tenantID).Scan(&id); err != nil {
-		slog.Warn("call archive: the orders of a tenant's delete could not be found", "tenant_id", tenantID, "error", err)
-	}
-	return id
+// PruneOption is what a delete of a tenant (PruneTenant) has to do with the erasure orders
+// beyond giving them.
+type PruneOption func(*pruneGiven)
+
+type pruneGiven struct {
+	upTo       *time.Time
+	deletionID *string
 }
+
+// PruneAsOf is for a delete that is run again on a database that was restored from an
+// older dump: when the first one ran. Everything of the tenant goes all the same; of the
+// files of the call archive only what they hold up to then, because a name of its scopes
+// can have come back since and be nobody's (ArchiveOrder.takesScopes).
+func PruneAsOf(at time.Time) PruneOption { return func(g *pruneGiven) { g.upTo = &at } }
+
+// PruneDeletionID puts into id the one that the orders of this run have. Two deletes of a
+// tenant can run side by side, each with an id of its own, so nothing else tells whose
+// orders are whose. A run that stopped before it could give an order leaves id as it is.
+func PruneDeletionID(id *string) PruneOption { return func(g *pruneGiven) { g.deletionID = id } }
 
 const (
 	countAttemptsSQL = `SELECT count(*) FROM context_call_archive_cold c WHERE ` + openAttempt

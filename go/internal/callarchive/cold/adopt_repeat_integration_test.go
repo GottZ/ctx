@@ -36,9 +36,9 @@ var deletions = map[string]func(*packFixture, testing.TB, *time.Time) time.Time{
 		return must(store.PurgeScope(context.Background(), f.pool, q)).AsOf
 	},
 	"delete of a tenant": func(f *packFixture, t testing.TB, asOf *time.Time) time.Time {
-		var given []time.Time
+		var given []store.PruneOption
 		if asOf != nil {
-			given = append(given, *asOf)
+			given = append(given, store.PruneAsOf(*asOf))
 		}
 		if err := store.PruneTenant(context.Background(), f.pool, f.b, store.APIStamp(uuid.NewString(), "pk"), given...); err != nil {
 			t.Fatal(err)

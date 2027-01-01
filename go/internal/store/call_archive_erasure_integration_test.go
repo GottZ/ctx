@@ -751,7 +751,7 @@ func TestErasureOrdersNameTheGivenTime(t *testing.T) {
 			return err
 		},
 		"a delete of the tenant": func(f *erasureFixture, at time.Time) error {
-			return store.PruneTenant(ctx, f.pool, f.tenant, f.stamp, at)
+			return store.PruneTenant(ctx, f.pool, f.tenant, f.stamp, store.PruneAsOf(at))
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
