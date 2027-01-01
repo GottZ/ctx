@@ -80,7 +80,11 @@ def ordinary() -> dict[str, bytes]:
         "jpeg, small tables": made("RGB", "JPEG", optimize=True, subsampling=0, restart_marker_rows=1),
         "jpeg of two": made("RGB", "MPO", "red"),
         "webp": made("RGB", "WEBP"), "webp, exact": made("RGB", "WEBP", lossless=True), "webp, transparent": made("RGBA", "WEBP"),
-        "webp with more": made("RGB", "WEBP", exif=exif, icc_profile=profile), "webp that moves": made("RGB", "WEBP", "red", "blue")}
+        "webp with more": made("RGB", "WEBP", exif=exif, icc_profile=profile), "webp that moves": made("RGB", "WEBP", "red", "blue"),
+        "webp, exact and transparent": made("RGBA", "WEBP", lossless=True), "webp, transparent, with more": made("RGBA", "WEBP", exif=exif),
+        "webp, exact, with more": made("RGB", "WEBP", lossless=True, exif=exif),
+        "webp that moves, transparent": made("RGBA", "WEBP", "red", "blue"),
+        "gif that moves, transparent": made("RGBA", "GIF", "red", "blue", loop=0, duration=50, disposal=2)}
 
 
 def hidden() -> dict[str, bytes]:
@@ -148,6 +152,14 @@ class Seen(NamedTuple):
     measured: "collections.Counter[str]"        # and of how many of them the plugin says how large they are
     short: list                                 # and those it says less of than there is: the kind, that size, what it said, the file
     light: list                                 # and the same of what each pixel takes
+    bare: list                                  # and those of which it does not say that something in them is transparent, and it is
+    ground: "collections.Counter[str]"          # of how many it says so, and it is not
+
+
+def transparent(data: bytes) -> bool:
+    """What Hermes asks Pillow of a picture that is to be a JPEG, of the two kinds the plugin tells apart by that."""
+    with Image.open(io.BytesIO(data)) as picture:
+        return picture.format in ("GIF", "WEBP") and picture.has_transparency_data
 
 
 def opened(data: bytes) -> "Optional[tuple[str, tuple[int, int], int]]":
@@ -232,7 +244,7 @@ def spoiled_passes(number: int, seed: int = 1) -> Iterator[bytes]:
 
 
 def compare(number: int, seed: int = 1) -> Seen:
-    seen = Seen(collections.Counter(), collections.Counter(), [], [])
+    seen = Seen(collections.Counter(), collections.Counter(), [], [], [], collections.Counter())
     with pillow():
         for data in spoiled(number, seed):
             said, (wide, high), each = says(data)       # first, as in the second Hermes
@@ -245,4 +257,9 @@ def compare(number: int, seed: int = 1) -> Seen:
                 seen.short.append((*there, said, data[:60].hex()))
             if each < there[2]:
                 seen.light.append((*there, each, data[:60].hex()))
+            if said != math.inf and (is_so := transparent(data)) != (memory._beginning(data).more in (memory.WEBP_CLEAR, memory.GIF_CLEAR)):
+                if is_so:
+                    seen.bare.append((*there, said, data[:60].hex()))
+                else:
+                    seen.ground[there[0]] += 1
     return seen

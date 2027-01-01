@@ -9,7 +9,7 @@ Subcommands (used by ``.github/workflows/hermes-ctx-discord-policy-upstream.yml`
     ``vMAJOR.MINOR.PATCH`` tags of non-draft, non-prerelease releases count, ordered by publication
     (Hermes also publishes calendar-named tags such as ``v2026.9.24``; ordering by version would pick those).
 
-``summarize ARTIFACTS --expect main,v1.2.3 --refs-result R --out report.json [--summary FILE] [--parts parts.json]``
+``summarize ARTIFACTS --expect main,v1.2.3 --refs-result R --out report.json [--summary FILE] [--parts parts.json] [--second main]``
     Reads, per ref, ``compat-<ref>/junit.xml`` (every contract test), or with ``--parts``
     ``compat-<ref>/<part>/junit.xml`` for each part of the suite the file names (``tests/contract/parts.json``: a job
     runs one), where a part without results is a finding of its own; and sorts every finding into one category:
@@ -17,6 +17,10 @@ Subcommands (used by ``.github/workflows/hermes-ctx-discord-policy-upstream.yml`
     plugin writes, the plugin's hooks on real Hermes, the install scan, a Hermes configuration key the
     member-profile allowlist does not classify), ``comfort`` (a failed test of
     ``/policy`` or the settings page), ``infrastructure`` (no refs, a ref whose job produced no test results).
+    ``--second`` names the refs whose suite of the second Hermes ran as well (``tests/second_hermes``, off by default for an operator):
+    ``second-<ref>/junit.xml``, and ``second-<ref>/hermes.json`` with the commit of Hermes that job had. All it finds is in a
+    category of its own, ``second``: a test that failed or was skipped, and a job without results; the job puts the file of a run
+    that ended early aside.
     A skipped contract test is a finding because it checked nothing on that ref: a skip cannot say whether the ref
     lacks the case or Hermes renamed what the test looks for. So a contract test does not skip on a ref this run
     tests where the property it holds can be stated there; it asserts what that Hermes does instead. The contract
@@ -30,11 +34,11 @@ Subcommands (used by ``.github/workflows/hermes-ctx-discord-policy-upstream.yml`
     issue the workflow bot opened and the bot's own comments, never from anyone else's comment); no findings
     close an open issue, but only after a complete run: while a ref
     went untested (infrastructure finding), the security and comfort issues stay open and a comment names the
-    untested refs. Text that came out of a run against upstream code is neutralised before it reaches an issue
+    untested refs. The issue of ``second`` goes by its own suite alone, and only where that was to run. Text that came out of a run against upstream code is neutralised before it reaches an issue
     (code spans, no mentions, bounded length).
 
 ``verdict report.json``
-    Exit 1 when there are security or infrastructure findings (the run turns red), else 0.
+    Exit 1 when there are security or infrastructure findings (the run turns red), else 0. ``second`` and ``comfort`` are warnings.
 """
 
 from __future__ import annotations
@@ -56,13 +60,15 @@ COMFORT_TESTS = {"test_ui_contract", "test_dashboard_api", "test_dashboard_sourc
 # Always security, whatever a test's name says: a key of Hermes the member-profile allowlist does not know.
 SECURITY_TESTS = {"test_config_keys"}
 COMFORT_SUFFIX = "_comfort"
-CATEGORIES = ("security", "comfort", "infrastructure")
+SECOND = "second"
+CATEGORIES = ("security", "comfort", "infrastructure", SECOND)
 TITLES = {
     "security": "Upstream drift: security",
     "comfort": "Upstream drift: comfort",
     "infrastructure": "Upstream compatibility run failed",
+    SECOND: "Upstream drift: second Hermes",
 }
-MARKER = re.compile(r"<!-- dsp-compat:(security|comfort|infrastructure):([0-9a-f]{16}|none) -->")
+MARKER = re.compile(rf"<!-- dsp-compat:({'|'.join(CATEGORIES)}):([0-9a-f]{{16}}|none) -->")
 # The account the workflow's GITHUB_TOKEN writes as (REST: user.login, user.type "Bot"). A user login can hold
 # neither "[" nor "]", so nobody else can carry this name.
 BOT_LOGIN = "github-actions[bot]"
@@ -137,27 +143,47 @@ def _finding(category: str, ref: str, key: str, text: str) -> dict:
     return {"category": category, "ref": ref, "key": key, "text": text}
 
 
-def _read_results(directory: Path, ref: str, part: str, findings: list[dict]) -> list[dict]:
-    """The test cases of one contract job's ``junit.xml``; a job without readable results is a finding."""
+def _read_results(directory: Path, ref: str, part: str, findings: list[dict], category: str = "infrastructure",
+                  what: str = "contract") -> list[dict]:
+    """The test cases of one job's ``junit.xml``; a job without readable results is a finding."""
     junit = directory / part / "junit.xml"
     key, named = (f":{part}", f" (part {part})") if part else ("", "")
     if not junit.is_file():
-        findings.append(_finding("infrastructure", ref, f"no-results{key}",
-                                 f"the contract job{named} produced no test results (checkout, environment or runner)"))
+        findings.append(_finding(category, ref, f"no-results{key}",
+                                 f"the {what} job{named} produced no test results (checkout, environment or runner), or its tests ended early"))
         return []
     try:
         tests = read_junit(junit)
     except ET.ParseError as exc:
-        findings.append(_finding("infrastructure", ref, f"junit{key}", f"unreadable test results{named}: {exc}"))
+        findings.append(_finding(category, ref, f"junit{key}", f"unreadable test results{named}: {exc}"))
         return []
     if not tests:
-        findings.append(_finding("infrastructure", ref, f"no-tests{key}",
-                                 f"the contract run{named} collected no tests"))
+        findings.append(_finding(category, ref, f"no-tests{key}",
+                                 f"the {what} run{named} collected no tests"))
     return tests
 
 
+def _hermes_sha(directory: Path, names: str) -> str:
+    """The commit of Hermes a job tested, from the files it wrote that down in."""
+    sha = ""
+    for path in sorted(directory.rglob(names)) if directory.is_dir() else []:
+        try:
+            sha = json.loads(path.read_text(encoding="utf-8")).get("hermes_sha", "") or ""
+        except (OSError, ValueError, AttributeError):
+            pass
+    return sha
+
+
+def _not_passed(category: Optional[str], ref: str, tests: list[dict]) -> list[dict]:
+    """A finding for each test that did not pass. ``category``: None goes by the test."""
+    return [_finding(category or test_category(case["classname"], case["name"]), ref,
+                     f"test:{(nodeid := case['classname'] + '::' + case['name'])}:{case['state']}",
+                     f"{nodeid} {case['state']}: {case['message'].splitlines()[0] if case['message'] else ''}")
+            for case in tests if case["state"] != "passed"]
+
+
 def summarize(artifacts: Path, expect: list[str], refs_result: str = "success",
-              parts: Iterable[str] = ("",)) -> dict:
+              parts: Iterable[str] = ("",), second: Iterable[str] = ()) -> dict:
     findings: list[dict] = []
     refs: dict[str, dict] = {}
     if refs_result != "success" or not expect:
@@ -168,23 +194,18 @@ def summarize(artifacts: Path, expect: list[str], refs_result: str = "success",
             findings.append(_finding("infrastructure", "-", f"ref:{ref}", "a ref name outside the expected form"))
             continue
         directory = artifacts / f"compat-{ref}"
-        entry = {"tests": [], "hermes_sha": ""}
+        entry = {"tests": [], "hermes_sha": _hermes_sha(directory, "contract-*.json")}
         refs[ref] = entry
-        for path in sorted(directory.rglob("contract-*.json")) if directory.is_dir() else []:
-            try:
-                entry["hermes_sha"] = json.loads(path.read_text(encoding="utf-8")).get("hermes_sha", "") or ""
-            except (OSError, ValueError, AttributeError):
-                pass
         for part in parts:
             entry["tests"] += _read_results(directory, ref, part, findings)
-        for case in entry["tests"]:
-            if case["state"] == "passed":
-                continue
-            nodeid = f"{case['classname']}::{case['name']}"
-            findings.append(_finding(test_category(case["classname"], case["name"]), ref,
-                                     f"test:{nodeid}:{case['state']}",
-                                     f"{nodeid} {case['state']}: {case['message'].splitlines()[0] if case['message'] else ''}"))
-    return {"refs": refs, "expect": expect, "findings": findings}
+        findings += _not_passed(None, ref, entry["tests"])
+    of_second = {}
+    for ref in second:
+        directory = artifacts / f"second-{ref}"
+        of_second[ref] = {"tests": _read_results(directory, ref, "", findings, SECOND, "second-Hermes"),
+                          "hermes_sha": _hermes_sha(directory, "hermes.json")}
+        findings += _not_passed(SECOND, ref, of_second[ref]["tests"])
+    return {"refs": refs, "expect": expect, "findings": findings, "second": of_second}
 
 
 def neutral(text: Any, limit: int = TEXT_LIMIT) -> str:
@@ -207,6 +228,8 @@ def render_summary(report: dict) -> str:
             failed = sum(1 for t in tests if t["state"] != "passed")
             counts.append(f"{neutral(ref)}: {len(tests) - failed}/{len(tests)} contract tests passed")
         lines += ["", *[f"- {c}" for c in counts]]
+    lines += [f"- {neutral(ref)}: {sum(t['state'] == 'passed' for t in entry['tests'])}/{len(entry['tests'])} second-Hermes tests passed"
+              for ref, entry in report.get("second", {}).items()]
     for category in CATEGORIES:
         items = [f for f in report["findings"] if f["category"] == category]
         lines += ["", f"### {category}: " + (f"{len(items)} finding(s)" if items else "none")]
@@ -217,7 +240,7 @@ def render_summary(report: dict) -> str:
 def cmd_summarize(args: argparse.Namespace) -> int:
     expect = [r for r in (args.expect or "").split(",") if r]
     parts = list(json.loads(args.parts.read_text(encoding="utf-8"))) if args.parts else [""]
-    report = summarize(args.artifacts, expect, args.refs_result, parts)
+    report = summarize(args.artifacts, expect, args.refs_result, parts, [r for r in args.second.split(",") if r])
     args.out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     text = render_summary(report)
     if args.summary:
@@ -281,10 +304,11 @@ def untested(report: dict) -> list[str]:
 def plan(category: str, findings: list[dict], issue: Optional[dict], *, complete: bool = True) -> Optional[str]:
     """``create`` | ``comment`` | ``close`` | None for one category, given its open issue (``{"number",
     "texts"}``: body and comments in order) or None. ``complete`` is False when a ref went untested: nothing
-    tested is not "resolved", so only the infrastructure issue may then close."""
+    tested is not "resolved", so only the infrastructure issue may then close, and that of the second Hermes, whose own gaps are
+    findings of its own."""
     fp = fingerprint(findings)
     if not findings:
-        if issue is None or not (complete or category == "infrastructure"):
+        if issue is None or not (complete or category in ("infrastructure", SECOND)):
             return None
         return "close"
     if issue is None:
@@ -306,8 +330,9 @@ def render_issue(category: str, findings: list[dict], report: dict, run_url: str
     if run_url:
         lines.append(f"Run: {run_url}")
     lines.append("")
+    tested = report.get("second", {}) if category == SECOND else report["refs"]
     for f in findings:
-        sha = (report["refs"].get(f["ref"]) or {}).get("hermes_sha", "")
+        sha = (tested.get(f["ref"]) or {}).get("hermes_sha", "")
         lines.append(f"- {neutral(f['ref'])}{' @ ' + neutral(sha[:10]) if sha else ''}: {neutral(f['text'])}")
     return "\n".join(lines) + "\n"
 
@@ -339,12 +364,14 @@ def cmd_issues(args: argparse.Namespace) -> int:
     gaps = untested(report)
     titles = {category: args.title_prefix + text for category, text in TITLES.items()}
     for category in CATEGORIES:
+        if category == SECOND and not report.get("second"):     # it was not to run: that says nothing about an open issue
+            continue
         findings = [f for f in report["findings"] if f["category"] == category]
         title = titles[category]
         issue = None if args.dry_run else _open_issue(args.repo, title, args.label, args.bot_login)
         action = plan(category, findings, issue, complete=not gaps)
         body = render_issue(category, findings, report, args.run_url,
-                            untested=() if category == "infrastructure" else gaps, titles=titles)
+                            untested=() if category in ("infrastructure", SECOND) else gaps, titles=titles)
         print(f"{category}: {action or 'nothing to do'}")
         if args.dry_run or action is None:
             continue
@@ -381,6 +408,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     summ.add_argument("--out", type=Path, required=True)
     summ.add_argument("--summary", type=Path)
     summ.add_argument("--parts", type=Path, help="the parts of the contract suite, each run by a job of its own")
+    summ.add_argument("--second", default="", help="the refs whose suite of the second Hermes ran as well")
     iss = sub.add_parser("issues")
     iss.add_argument("report", type=Path)
     iss.add_argument("--repo", required=True)

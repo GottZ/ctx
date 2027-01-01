@@ -81,6 +81,17 @@ def build(port: int) -> None:
         sys.exit(f"nobody was let in: {report.pending} {report.problems}")
 
 
+def attachment(name: str, kind: str, content: bytes):
+    """As discord.py puts one on a message, but that nothing is fetched for it: its bytes are here."""
+    import discord
+
+    class Attachment(discord.Attachment):
+        async def read(self, *, use_cached: bool = False) -> bytes:
+            return content
+    where = f"https://cdn.discordapp.com/attachments/1/2/{name}"
+    return Attachment(state=SimpleNamespace(http=None), data={"id": "5", "filename": name, "content_type": kind, "size": len(content), "url": where, "proxy_url": where})
+
+
 class Gateway:
     """Started as ``hermes gateway run`` starts it (``gateway/run_bootstrap.py:start_gateway``), as far as that needs no
     connection: the homes reserved, a session authority for each of them, the Discord adapter made and wired by the runner,
@@ -116,7 +127,7 @@ class Gateway:
         self.begun: list[str] = []
         self.sent: list[str] = []
         self.answers: list[list[str]] = []              # the message each is a reply to, and its text
-        self.attached: tuple = ()                       # as Hermes' adapter hands on what it fetched from Discord
+        self.attached: list = []                        # to the next message: what Hermes' adapter fetches from Discord, each an ``attachment``
         self.numbers = iter(range(700, 9000))
         begin = AIAgent.run_conversation
 
@@ -138,9 +149,6 @@ class Gateway:
         async def capture(event):
             self.events.append(event)
 
-        async def attachments(_attachments, files_only=()):
-            return self.attached or ([], [], [], None)
-
         async def send(chat_id, content=None, reply_to=None, metadata=None, **_):
             self.sent.append(str(content))
             self.answers.append([str(reply_to or ""), str(content)])
@@ -154,7 +162,7 @@ class Gateway:
 
         type(d.guild).fetch_member = fetch_member
 
-        adapter.handle_message, adapter._collect_attachment_media, adapter.send = capture, attachments, send
+        adapter.handle_message, adapter.send = capture, send
         adapter.send_typing = adapter.stop_typing = nothing
 
     @staticmethod
@@ -179,6 +187,7 @@ class Gateway:
         msg = message(SimpleNamespace(d=self.d), author or self.d.member, self.d.channel, next(self.numbers), text,
                       mention=mention)
         msg.created_at = datetime.datetime.now(datetime.timezone.utc)       # Hermes writes it into its queue
+        msg.attachments = list(self.attached)
         admitted, role = self.adapter._discord_message_admission(msg, claim=True)
         if not admitted:
             raise RuntimeError("Hermes' admission refused the message")
@@ -206,30 +215,24 @@ class Gateway:
         await self._told(name, events, [stacks.within(LIMIT * len(events), all_of_them(), name, ROOT)])
 
     @staticmethod
-    def fetched(what: str) -> tuple:
-        """As Hermes' adapter hands on what it fetched from Discord, in the cache Hermes itself puts it in."""
-        from gateway.platforms.base import cache_document_from_bytes, cache_image_from_bytes
-
+    def these(what: str) -> list:
+        """What a member attaches."""
         if what == "a text file":
-            return ([cache_document_from_bytes(b"what the notes say", "notes.txt")], ["text/plain"], [True],
-                    "[Content of notes.txt]:\nwhat the notes say")
+            return [attachment("notes.txt", "text/plain", b"what the notes say")]
         if what == "a document":
-            return [cache_document_from_bytes(b"%PDF-1.7", "plan.pdf")], ["application/pdf"], [False], None
+            return [attachment("plan.pdf", "application/pdf", b"%PDF-1.7")]
         pictures = [PICTURE, PICTURE + b"another"][:2 if what == "two pictures" else 1]
-        return [cache_image_from_bytes(p, ".png") for p in pictures], ["image/png"] * len(pictures), [False] * len(pictures), None
+        return [attachment("picture.png", "image/png", picture) for picture in pictures]
 
     async def tell(self, name: str, *messages, limit: float = LIMIT, attached: str = "", joined: bool = False) -> None:
-        """``attached``: what :meth:`fetched` knows. ``joined``: by Hermes, before anybody has seen one of them."""
-        from gateway.platforms.base import MessageType, merge_pending_message_event
+        """``attached``: what :meth:`these` knows. ``joined``: by Hermes, before anybody has seen one of them."""
+        from gateway.platforms.base import merge_pending_message_event
 
         events = []
         for text, author in messages:
-            if attached:
-                self.attached = self.fetched(attached)
-            events.append(event := await self.event(text, author))
-            if attached:
-                event.message_type = MessageType.PHOTO if "picture" in attached else MessageType.DOCUMENT
-        self.attached = ()
+            self.attached = self.these(attached) if attached else []
+            events.append(await self.event(text, author))
+        self.attached = []
         if joined:
             slot: dict = {}
             for event in events:
