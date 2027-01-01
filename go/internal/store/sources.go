@@ -129,10 +129,6 @@ func InsertChunk(ctx context.Context, pool *pgxpool.Pool, sourceID string, chunk
 			return err
 		}
 		if sent != nil {
-			// The gate goes before the bounds, as in an upsert (refused).
-			if chunkSlotHeld(ctx, tx, sourceID, chunkIndex, scope) {
-				return ErrPackProtected
-			}
 			err := bounds.refusal(ctx, tx, boundedWrite{tags: "$1::text[]", metadata: keptIssueKeysSQL("$2::jsonb", "")},
 				`source_id = $3::uuid AND chunk_index = $4 AND scope = $5 AND NOT is_archived AND lifecycle_state = 'chunk' FOR NO KEY UPDATE`,
 				tags, metadata, sourceID, chunkIndex, scope)
@@ -140,6 +136,14 @@ func InsertChunk(ctx context.Context, pool *pgxpool.Pool, sourceID string, chunk
 				return sent
 			}
 			if err != nil {
+				// The gate's answer goes before the bound's, as in an upsert
+				// (refused). Asked after the bound's own read, which holds
+				// the row: a source id that is no UUID has left above with
+				// the bound's answer, and is not read a second time in a
+				// transaction its first read aborted.
+				if chunkSlotHeld(ctx, tx, sourceID, chunkIndex, scope) {
+					return ErrPackProtected
+				}
 				return fmt.Errorf("store: insert chunk: %w", err)
 			}
 		}

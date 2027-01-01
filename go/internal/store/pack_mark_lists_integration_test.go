@@ -93,6 +93,20 @@ func TestPackMarkChunkWrite_Integration(t *testing.T) {
 			t.Errorf("free chunk after the refused write: %q", got.content)
 		}
 	})
+	t.Run("a_source_id_that_is_no_uuid_over_the_bounds", func(t *testing.T) {
+		// The bound's own answer, as before the gate: the gate's read must
+		// not run first and abort the transaction (25P02 on the next one).
+		bounded := store.WithBlockBounds(ctx, store.BlockBounds{TagsBytes: 1000, MetadataBytes: 100})
+		var bound *store.BlockBoundError
+		_, err := store.InsertChunk(bounded, pool, "not-a-uuid", 0, pmCategory, "pm.md #0", "x", nil,
+			map[string]any{"a": strings.Repeat("m", 900)}, pmScope)
+		if !errors.As(err, &bound) {
+			t.Errorf("chunk write over the bound with a malformed source id: %v, want a *BlockBoundError", err)
+		}
+		if _, err := store.InsertChunk(ctx, pool, "not-a-uuid", 0, pmCategory, "pm.md #0", "x", nil, nil, pmScope); !errors.Is(err, store.ErrChunkNotWritable) {
+			t.Errorf("chunk write within the bound with a malformed source id: %v, want ErrChunkNotWritable", err)
+		}
+	})
 	t.Run("a_slot_nothing_holds_is_written", func(t *testing.T) {
 		b, err := write(ctx, 2, "first", nil)
 		if err != nil {
