@@ -527,6 +527,10 @@ func TestWorkerTidies(t *testing.T) {
 	ctx := context.Background()
 	f := newPackFixture(t)
 	none := &Worker{Argv: []string{filepath.Join(f.dir, "nope")}, Life: ctx}
+	if _, err := none.Tidy(ctx, f.pool); err == nil {
+		t.Error("a directory that the catalog does not know is not entered")
+	}
+	f.exec(t, `INSERT INTO context_call_archive_stores (id, place) VALUES (gen_random_uuid(), '/archive')`)
 	if kept, err := none.Tidy(ctx, f.pool); err != nil || kept == nil || len(kept) != 0 {
 		t.Errorf("with nothing left: %v %v", kept, err)
 	}

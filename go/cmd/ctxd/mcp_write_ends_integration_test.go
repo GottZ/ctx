@@ -146,11 +146,12 @@ func TestMCPStoreEndsWhereItsRestTwinEnds(t *testing.T) {
 			}
 			return time.Since(start)
 		}
-		until("both at their bookings", 9*time.Second, func(n int) bool { return n == 2 })
+		came := until("one at its booking", 9*time.Second, func(n int) bool { return n > 0 })
+		apart := until("both at their bookings", 9*time.Second, func(n int) bool { return n == 2 }) - came
 		first := until("one booking given up", 15*time.Second, func(n int) bool { return n < 2 })
 		last := until("both bookings given up", 15*time.Second, func(n int) bool { return n == 0 })
 		t.Logf("the bookings were given up after %v and %v", first, last)
-		if last-first > 2*time.Second {
+		if last-first > apart+2*time.Second {
 			t.Errorf("the two bookings end %v apart", last-first)
 		}
 		for _, path := range paths {

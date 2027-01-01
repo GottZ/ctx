@@ -166,14 +166,21 @@ func TestMigration212(t *testing.T) {
 		if _, err := dump.Exec(ctx, `LOCK TABLE context_blocks IN ACCESS SHARE MODE`); err != nil {
 			t.Fatal(err)
 		}
-		start := time.Now()
-		err = store.RunMigrations(ctx, pool)
-		var pgErr *pgconn.PgError
-		if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
-			t.Fatalf("beside the dump: %v; want 55P03", err)
-		}
-		if took := time.Since(start); took < 3*time.Second || took > 10*time.Second {
-			t.Errorf("it gave up after %s, want the 3 s of the lock_timeout", took)
+		took, waited := testdb.MeasureWait(t, m18xLockTimeout, func() (_, _ time.Duration) {
+			since, start := testdb.ServerClock(t, pool), time.Now()
+			err := store.RunMigrations(ctx, pool)
+			took := time.Since(start)
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+				t.Fatalf("beside the dump: %v; want 55P03", err)
+			}
+			if took > 10*time.Second {
+				t.Errorf("it gave up after %s, want about %s", took, m18xLockTimeout)
+			}
+			return took, since()
+		})
+		if took < m18xLockTimeout {
+			t.Errorf("it gave up after %s, %s by the server's clock, want about the %s of the lock_timeout and no less", took, waited, m18xLockTimeout)
 		}
 		var there bool
 		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'context_blocks'::regclass AND attname = 'embed_parked')

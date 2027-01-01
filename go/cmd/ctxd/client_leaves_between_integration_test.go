@@ -308,13 +308,34 @@ func TestSecondConfirmWaitsForTheFirst(t *testing.T) {
 			t.Run(path+" "+c.name, func(t *testing.T) {
 				title := "clb second " + path + " " + c.name
 				hash := f.stage(t, "store", `{"category":"learnings","title":"`+title+`","content":"x"}`)
-				if c.lapses {
-					f.exec(t, `UPDATE context_pending_writes SET expires_at = clock_timestamp() + interval '1500 ms' WHERE payload_hash = $1`, hash)
-				}
 				pid, release := holdTable(t, f.side, "context_blocks", "SHARE")
-				first, leave := f.start(t, path, confirmOver(path, hash))
-				if !waitParked(t, f.side, pid, true, 10*time.Second) {
-					t.Fatal("the first confirm never reached its statement")
+				var first <-chan string
+				var leave context.CancelFunc
+				// The way to the card has no bound: a first confirm that finds
+				// it expired already asks again.
+				for turn := 1; ; turn++ {
+					if c.lapses {
+						f.exec(t, `UPDATE context_pending_writes SET expires_at = clock_timestamp() + interval '1500 ms' WHERE payload_hash = $1`, hash)
+					}
+					first, leave = f.start(t, path, confirmOver(path, hash))
+					parked, over := false, false
+					for deadline := time.Now().Add(10 * time.Second); !parked && !over && time.Now().Before(deadline); {
+						select {
+						case <-f.over:
+							over = true
+						default:
+							parked = waitParked(t, f.side, pid, true, 0)
+						}
+					}
+					if parked {
+						break
+					}
+					if !over {
+						t.Fatal("the first confirm never reached its statement")
+					}
+					if a := <-first; !c.lapses || turn == 10 || !strings.Contains(a, saysExpired) {
+						t.Fatalf("the first confirm ended in front of its statement: %s", a)
+					}
 				}
 				if c.lapses {
 					time.Sleep(1700 * time.Millisecond)

@@ -11,8 +11,10 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"sort"
@@ -139,28 +141,21 @@ func packExportRun(cmd *cobra.Command, f packExportFlags, getClient func() (*Cli
 	// what it has written so far.
 	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// The first signal is the command's to act on. From then on the signals
+	// are the system's again, so that a second one ends a command that does
+	// not come to its end.
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
 	answer, err := client.Stream(ctx, "/api/pack/export", body)
 	if err != nil {
 		return exitErr(1, "pack export: %s", packLine(err.Error()))
 	}
 	defer func() { _ = answer.Close() }()
 
-	out, errOut := cmd.OutOrStdout(), cmd.ErrOrStderr()
-	pack := packexport.Pack{
-		Out: f.out, Name: f.name, Version: f.version, Title: f.title, Description: f.description,
-		License: f.license, DryRun: f.dryRun, Alive: ctx.Err,
-		// Titles and details are text of the store: nothing of them reaches
-		// the terminal unfiltered.
-		OnRefused: func(r packexport.Refusal) {
-			_, _ = fmt.Fprintln(errOut, "  "+packLine(fmt.Sprintf("%s: %s: %s (%s)", r.ID, r.Code, r.Detail, r.Title)))
-		},
-	}
-	if f.dryRun {
-		pack.OnBlock = func(b packexport.Block) {
-			_, _ = fmt.Fprintln(out, packLine(fmt.Sprintf("%s  %-11s  %8d  %s / %s", b.ID, b.Sensitivity, b.Bytes, b.Category, b.Title)))
-		}
-	}
-	res, err := packexport.Receive(answer, pack)
+	out := cmd.OutOrStdout()
+	res, err := packExportReceive(ctx, answer, f, out, cmd.ErrOrStderr())
 	summary := packExportSummary(f, res)
 	if errors.Is(err, packexport.ErrNoBlocks) {
 		return exitErr(1, "pack export: no block to write. %s", summary)
@@ -175,6 +170,28 @@ func packExportRun(cmd *cobra.Command, f packExportFlags, getClient func() (*Cli
 		return exitErr(1, "pack export: write summary: %v", err)
 	}
 	return nil
+}
+
+// packExportReceive turns the answer of an export into the pack the flags
+// name, or under --dry-run into its listing on out. The refusals go to errOut
+// as they arrive. A ctx that ended, also after the last line of the answer
+// was read, leaves no pack.
+func packExportReceive(ctx context.Context, answer io.Reader, f packExportFlags, out, errOut io.Writer) (packexport.Result, error) {
+	pack := packexport.Pack{
+		Out: f.out, Name: f.name, Version: f.version, Title: f.title, Description: f.description,
+		License: f.license, DryRun: f.dryRun, Alive: ctx.Err,
+		// Titles and details are text of the store: nothing of them reaches
+		// the terminal unfiltered.
+		OnRefused: func(r packexport.Refusal) {
+			_, _ = fmt.Fprintln(errOut, "  "+packLine(fmt.Sprintf("%s: %s: %s (%s)", r.ID, r.Code, r.Detail, r.Title)))
+		},
+	}
+	if f.dryRun {
+		pack.OnBlock = func(b packexport.Block) {
+			_, _ = fmt.Fprintln(out, packLine(fmt.Sprintf("%s  %-11s  %8d  %s / %s", b.ID, b.Sensitivity, b.Bytes, b.Category, b.Title)))
+		}
+	}
+	return packexport.Receive(answer, pack)
 }
 
 // packExportSummary is the one line that says what the export held.

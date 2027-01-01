@@ -24,6 +24,7 @@ func (f *packFixture) janitor(t *testing.T, directory bool, p record.Policy) rec
 	t.Helper()
 	o := record.Options{Pool: f.pool, Policy: func() record.Policy { return p }, JanitorEvery: time.Hour}
 	if directory {
+		o.Directory = f.dir
 		o.Tidy = func(ctx context.Context) (map[string]callarchive.KeptFile, error) {
 			return Tidy(ctx, f.options(testHooks{}))
 		}
@@ -83,6 +84,7 @@ func TestAFullDumpLosesNoDay(t *testing.T) {
 			t.Run(fmt.Sprintf("%s, at once with the directory %v", name, first), func(t *testing.T) {
 				f := newPackFixture(t)
 				ids := f.seed(t, 12)
+				f.alone(t)
 				f.row(t, packDay.AddDate(0, 0, 10), 1)
 				var dump string
 				f.pack(t, testHooks{after: func(n int, _ attempt) error {
@@ -135,6 +137,7 @@ func TestADayWithAFileThatStays(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newPackFixture(t)
 			f.seed(t, 12)
+			f.alone(t)
 			f.row(t, packDay.AddDate(0, 0, 10), 1)
 			h := testHooks{after: func(n int, _ attempt) error { return map[bool]error{true: errDisk}[n == 5] }, disk: func(d disk) disk { return keeping{d} }}
 			if _, err := Pack(context.Background(), f.options(h), packDay); err == nil {
@@ -179,6 +182,7 @@ func TestADayStaysOwed(t *testing.T) {
 		t.Run(fmt.Sprintf("step %d", at), func(t *testing.T) {
 			f := newPackFixture(t)
 			ids := f.seed(t, 12)
+			f.alone(t)
 			f.row(t, packDay.AddDate(0, 0, 10), 1)
 			if _, err := Pack(ctx, f.options(fails(at)), packDay); err == nil {
 				t.Fatal("the run did not fail")
