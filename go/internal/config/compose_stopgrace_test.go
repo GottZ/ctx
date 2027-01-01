@@ -2,8 +2,10 @@ package config
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +41,31 @@ func TestComposeCtxStopGracePeriod(t *testing.T) {
 	}
 	if d < minCtxStopGrace {
 		t.Errorf("ctx stop_grace_period = %s, want >= %s (15 s HTTP shutdown + 1 s forced meter settle + 5 s refusal ledger flush + 2 × 5 s llmlog settle, the gateway flush alongside the first)", d, minCtxStopGrace)
+	}
+}
+
+// TestTheManualNamesTheStopGracePeriodOfToday (#698): whoever runs ctx from a compose file of
+// their own takes the value from the manual. So a value to set is the shipped one, and the least
+// that is said to do is the floor. Both were said too low once the shutdown had grown.
+func TestTheManualNamesTheStopGracePeriodOfToday(t *testing.T) {
+	shipped, _ := ctxServiceKey(t, "stop_grace_period")
+	manual, err := os.ReadFile("../../../docs/operations.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ what, want string }{
+		{"stop_grace_period: ([0-9a-z]+)", shipped},
+		{"own compose file needs at least ([0-9]+ s)", fmt.Sprintf("%.0f s", minCtxStopGrace.Seconds())},
+	} {
+		named := regexp.MustCompile(c.what).FindAllStringSubmatch(string(manual), -1)
+		if len(named) == 0 {
+			t.Errorf("the manual has no %q", c.what)
+		}
+		for _, n := range named {
+			if n[1] != c.want {
+				t.Errorf("the manual says %q, want %s", n[0], c.want)
+			}
+		}
 	}
 }
 
