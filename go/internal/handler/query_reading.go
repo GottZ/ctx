@@ -45,7 +45,8 @@ type reading struct {
 // asked. The error is that of the fusion.
 //
 // Where no candidate speaks of a day of the period, the period has nothing to
-// put in front, and the question as typed has all places (speaksOf).
+// put in front, and the question as typed has all places (speaksOf). So it has
+// where what the period would put there is about something else (holdsTopic).
 //
 // What fails takes no place: where the period's reading is not finished, by its
 // fusion or by its reranker beside one that answered, the question as typed
@@ -97,10 +98,12 @@ func (h *QueryHandler) rankQuestion(ctx context.Context, in *rankInput, typed *r
 	case period.empty:
 		slog.Info("no candidate speaks of the question's period, it is ranked as typed", "request_id", in.requestID)
 		return asTyped()
+	case places < in.limit && in.rerank.Enabled && (!typed.reranked || !period.reranked):
+		return typed, nil
+	case !h.holdsTopic(ctx, in, period, places):
+		return asTyped()
 	case places == in.limit:
 		return period, nil
-	case in.rerank.Enabled && (!typed.reranked || !period.reranked):
-		return typed, nil
 	}
 	typed.results = sharedResults(period.results, typed.results, places)
 	typed.uncalibrated = typed.uncalibrated || period.uncalibrated
@@ -141,6 +144,48 @@ func (h *QueryHandler) speaksOf(ctx context.Context, blocks []rrf.SearchResult, 
 		}
 	}
 	return false
+}
+
+// holdsTopic asks the model whether one of the blocks the period would put into
+// the answer, the first places of its ranking, is about what the question asks
+// and of its time. Where that is not judged, by an error, a timeout or an
+// answer that is none, they count as about something else: the question as
+// typed then has the answer it has without a period.
+func (h *QueryHandler) holdsTopic(ctx context.Context, in *rankInput, period *reading, places int) bool {
+	blocks := period.results[:min(places, len(period.results))]
+	entries, err := h.topicEntries(ctx, blocks)
+	holds := false
+	if err == nil {
+		holds, err = h.temporalJudge(in.ar, in.cfg).HoldsTopic(ctx, rerankRequired(in.querySens, blocks, len(blocks)), in.question, period.times.Periods(), entries)
+	}
+	switch {
+	case err != nil:
+		slog.Warn("what the question's period holds was not judged, it is ranked as typed", "error", err, "request_id", in.requestID)
+		markAbandonedWait(loggedRequest(ctx), err)
+	case !holds:
+		slog.Info("the question's period holds nothing it asks for, it is ranked as typed", "request_id", in.requestID)
+	}
+	return holds
+}
+
+// topicEntries are blocks with their days, as the judgement reads them, without
+// those that are gone by now.
+func (h *QueryHandler) topicEntries(ctx context.Context, blocks []rrf.SearchResult) ([]llm.TopicEntry, error) {
+	ids := make([]string, len(blocks))
+	for i, b := range blocks {
+		ids[i] = b.ID
+	}
+	days, err := store.FetchBlockDays(ctx, h.pool, ids)
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]llm.TopicEntry, 0, len(blocks))
+	for _, b := range blocks {
+		if d, ok := days[b.ID]; ok {
+			entries = append(entries, llm.TopicEntry{ID: b.ID, Scope: b.Scope, Title: b.Title, Content: b.Content, Written: d.Made, Days: d.Named})
+		}
+	}
+	return entries, nil
 }
 
 // sharedResults is one list of two: the first places of period, then typed in

@@ -387,6 +387,87 @@ func TestArchiveQueryCallsAreTheCallersTenants(t *testing.T) {
 	}
 }
 
+// TestArchiveTemporalJudgements: both judgements of a question's time are
+// recorded with the inputs their prompt is rendered from. The one that reads
+// blocks names them and their scopes, whether the prompt shows their text
+// whole or its start; a block of a tenant that does not record keeps the call
+// out, and a block without a known scope leaves no row.
+func TestArchiveTemporalJudgements(t *testing.T) {
+	f := newArchFix(t)
+	policy := *f.pol.Load()
+	policy.Pipelines = map[string]bool{"query-temporal-purpose": true, "query-temporal-topic": true}
+	f.pol.Store(&policy)
+	b := newWireBackend(t, func(*http.Request) []byte {
+		return []byte(`{"choices":[{"index":0,"message":{"role":"assistant","content":"A"},"finish_reason":"stop",
+			"logprobs":{"content":[{"token":"A","logprob":-0.01,"top_logprobs":[{"token":"A","logprob":-0.01}]}]}}]}`)
+	}, nil)
+	judge := llm.TemporalJudge{DB: f.pool, QuotaScope: "al-a1", APIKeyID: attrKey, Adm: integrationAdmission(t),
+		Pool: seedPool(backends.Backend{ID: "w", Name: "w", Host: b.srv.URL, Protocol: backends.ProtocolOpenAI, Model: "m",
+			Trust: backends.TrustFull, Enabled: true, Roles: []string{backends.RoleTranslate}})}
+	const question = "Was wurde letzte Woche am Boot repariert?"
+	now := time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC)
+	entry := func(scope, title, content string) llm.TopicEntry {
+		return llm.TopicEntry{ID: f.block(t, scope, title, content), Scope: scope, Title: title, Content: content,
+			Written: now.AddDate(0, 0, -5), Days: []time.Time{now.AddDate(0, 0, -6)}}
+	}
+	a1, a2 := entry("al-a1", "Ruderlager", "Das Ruderlager ist getauscht."), entry("al-a2", "Werft", strings.Repeat("Ein langer Bericht. ", 60))
+	b1 := entry("al-b1", "Fremd", "Ein Block des Mandanten B.")
+	times := llm.NormalizeTemporalRules(question, now)
+	holds := func(entries ...llm.TopicEntry) {
+		t.Helper()
+		if ok, err := judge.HoldsTopic(owner(f.a, "al-a1"), backends.SensInternal, question, times.Dates, entries); !ok || err != nil {
+			t.Fatalf("HoldsTopic: %v, %v", ok, err)
+		}
+	}
+	if err := times.JudgePeriods(owner(f.a, "al-a1"), judge, backends.SensPersonal, question, now, 5); err != nil {
+		t.Fatal(err)
+	}
+	holds(a1, a2)
+	f.settle(t)
+	for pipeline, want := range map[string]archLLMRow{
+		"query-temporal-purpose": {sensitivity: string(backends.SensPersonal), promptID: "llm.temporalPurposePrompt", scopes: []string{"al-a1"}},
+		"query-temporal-topic": {sensitivity: string(backends.SensInternal), promptID: "llm.temporalTopicPrompt", scopes: []string{"al-a1", "al-a2"},
+			blockIDs: callarchive.SortedSet(a1.ID, a2.ID)},
+	} {
+		rows := f.rows(t, pipeline)
+		if len(rows) != 1 {
+			t.Fatalf("%s: %d rows, want 1", pipeline, len(rows))
+		}
+		r := rows[0]
+		if r.sensitivity != want.sensitivity || r.promptID != want.promptID || !slices.Equal(r.scopes, want.scopes) || !slices.Equal(r.blockIDs, want.blockIDs) {
+			t.Errorf("%s: sensitivity %q, prompt %q, scopes %v, blocks %v; want %q, %q, %v, %v", pipeline,
+				r.sensitivity, r.promptID, r.scopes, r.blockIDs, want.sensitivity, want.promptID, want.scopes, want.blockIDs)
+		}
+		if f.llmlogCallID(t, pipeline) != r.callID {
+			t.Errorf("%s: call_id is not the llmlog row's", pipeline)
+		}
+		var key string
+		var blocks []string
+		if err := f.pool.QueryRow(t.Context(), `SELECT coalesce(api_key_id::text, ''), coalesce(block_ids::text[], '{}') FROM context_llm_log WHERE pipeline = $1`, pipeline).Scan(&key, &blocks); err != nil {
+			t.Fatal(err)
+		}
+		if slices.Sort(blocks); key != attrKey || !slices.Equal(blocks, want.blockIDs) {
+			t.Errorf("%s: the llmlog row has the caller %q and the blocks %v, want %q and %v", pipeline, key, blocks, attrKey, want.blockIDs)
+		}
+		var sent struct {
+			Messages []struct{ Content string } `json:"messages"`
+		}
+		if err := json.Unmarshal(r.req, &sent); err != nil || len(sent.Messages) != 2 {
+			t.Fatalf("%s: request %s", pipeline, r.req)
+		}
+		if system, user, err := llm.TemporalJudgementForTest(pipeline, r.inputs); err != nil || system != sent.Messages[0].Content || user != sent.Messages[1].Content {
+			t.Errorf("%s: the archived inputs render %q, %v; sent was %q", pipeline, user, err, sent.Messages[1].Content)
+		}
+	}
+	holds(a1, b1)
+	a1.Scope = ""
+	holds(a1)
+	f.settle(t)
+	if n := f.count(t); n != 2 {
+		t.Errorf("%d rows, want the 2 of the calls above alone", n)
+	}
+}
+
 // TestArchiveSynthesisShowsItsSourcesScopes is the synthesis call's: the
 // row names the scopes and ids of every source the prompt shows next to the
 // caller's home scope, its inputs render the sent prompt again, a source of

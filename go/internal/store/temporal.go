@@ -755,6 +755,33 @@ func FetchContentTimes(ctx context.Context, pool *pgxpool.Pool, blockIDs []strin
 	return result, nil
 }
 
+// BlockDays are the times a block carries by itself: when it was made, and the
+// dates its content names (content_times).
+type BlockDays struct {
+	Made  time.Time
+	Named []time.Time
+}
+
+// FetchBlockDays reads the days of the blocks in one statement. A block that is
+// gone is not in the map.
+func FetchBlockDays(ctx context.Context, pool *pgxpool.Pool, blockIDs []string) (map[string]BlockDays, error) {
+	rows, err := pool.Query(ctx, `SELECT id, created_at, content_times FROM context_blocks WHERE id = ANY($1)`, blockIDs)
+	if err != nil {
+		return nil, fmt.Errorf("store: temporal: fetch block days: %w", err)
+	}
+	days := make(map[string]BlockDays, len(blockIDs))
+	var id string
+	var d BlockDays
+	_, err = pgx.ForEachRow(rows, []any{&id, &d.Made, &d.Named}, func() error {
+		days[id] = d
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("store: temporal: fetch block days: %w", err)
+	}
+	return days, nil
+}
+
 // BlockDimension is the (dimension, value) pair returned by FetchBlockDimensions.
 // Keeps the type minimal (no source_time) to match rrf.TemporalDim semantics.
 type BlockDimension struct {

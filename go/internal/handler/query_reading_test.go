@@ -7,6 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GottZ/ctx/internal/auth"
+	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/config"
+	"github.com/GottZ/ctx/internal/llm"
 	"github.com/GottZ/ctx/internal/rrf"
 )
 
@@ -86,5 +90,18 @@ func TestTogether(t *testing.T) {
 		if slices.Sort(done); len(done) != len(rs) {
 			t.Errorf("%d readings: %v ran", len(rs), done)
 		}
+	}
+}
+
+// TestTemporalJudgeIsTheCallers: the judgements of a question's time run for
+// its caller, under the caller's quota and the handler's admission.
+func TestTemporalJudgeIsTheCallers(t *testing.T) {
+	h := &QueryHandler{backendPool: backends.NewPool(nil, nil), quota: backends.NewQuotaAccountant(nil, 0), admitter: snapshotTestAdmitter(t)}
+	cfg := &config.Config{}
+	cfg.Pool.ExternalNumCtxFallback = 4096
+	got := h.temporalJudge(&auth.AuthResult{ApiKeyID: "key", HomeScope: "home", ReadScopes: []string{"home", "other"}}, cfg)
+	want := llm.TemporalJudge{Pool: h.backendPool, Quota: h.quota, QuotaScope: "home", APIKeyID: "key", WindowFallback: 4096, Adm: h.admission()}
+	if got != want {
+		t.Errorf("the judge is %+v, want %+v", got, want)
 	}
 }

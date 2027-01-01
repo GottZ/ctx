@@ -3804,7 +3804,7 @@ type ArchiveConfig struct {
 	// consumers that record theirs with the translation of their
 	// recordings); a pipeline without a call context records nothing
 	// whatever this says.
-	Pipelines string `key:"archive.pipelines" env:"-" default:"guard-verdict,dream-eval,dream-recurrence,dream-keywords,dream-temporal,dream-daily-synthesis,query-translate,query-temporal,query-temporal-purpose,query-rerank-judge,query-synthesize,cluster-label,distill-insights,sensitivity-audit,web-chat,query-embed,embed-backfill,dream-keyword-embed,embed-migrate,query-rerank,gateway-chat,gateway-embeddings,gateway-rerank,recording-translate" mut:"hot" tenancy:"global-only"`
+	Pipelines string `key:"archive.pipelines" env:"-" default:"guard-verdict,dream-eval,dream-recurrence,dream-keywords,dream-temporal,dream-daily-synthesis,query-translate,query-temporal,query-temporal-purpose,query-temporal-topic,query-rerank-judge,query-synthesize,cluster-label,distill-insights,sensitivity-audit,web-chat,query-embed,embed-backfill,dream-keyword-embed,embed-migrate,query-rerank,gateway-chat,gateway-embeddings,gateway-rerank,recording-translate" mut:"hot" tenancy:"global-only"`
 	// RetentionDays drops a day's chunk once it is older (0: no time limit,
 	// the budget alone bounds the table). With a directory for the archive's
 	// files a day goes only when a file has it, for its age as for MaxBytes.

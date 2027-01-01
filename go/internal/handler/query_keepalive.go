@@ -39,7 +39,9 @@ import (
 // failure answered after that is the 200 whose body carries the error (`error`
 // or `error_code`, the body the status would have carried). That is why the
 // bytes before the search are opt-in: every refusal of the request path (quota,
-// embed, grants, search) happens before it.
+// embed, grants, search) happens before it, but for one: where the period of a
+// question gives back every place of the answer, the question as typed is
+// searched for behind it (rankQuestion).
 //
 // The handler reaches the writer through this type only, and every method that
 // touches the connection takes the mutex, so handler writes and ticks never

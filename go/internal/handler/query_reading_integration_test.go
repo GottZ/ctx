@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -24,8 +25,10 @@ import (
 
 	"github.com/GottZ/ctx/internal/auth"
 	"github.com/GottZ/ctx/internal/backends"
+	"github.com/GottZ/ctx/internal/blocktype"
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/rrf"
 	"github.com/GottZ/ctx/internal/store"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -45,7 +48,7 @@ func (e *periodEnv) answerOf(ctx context.Context, t *testing.T, h *QueryHandler,
 func (e *periodEnv) answerTo(ctx context.Context, t *testing.T, h *QueryHandler, question string, p float64) (sources, asked []string, body string) {
 	t.Helper()
 	e.mu.Lock()
-	e.purpose, e.rerank, e.judge = p, nil, nil
+	e.purpose, e.rerank, e.judge, e.topics = p, nil, nil, nil
 	e.mu.Unlock()
 	raw, _ := json.Marshal(map[string]any{"query": question, "synthesize": false, "limit": 5, "category": "learnings"})
 	req := httptest.NewRequest(http.MethodPost, "/api/query", bytes.NewReader(raw))
@@ -370,6 +373,179 @@ func TestQueryPeriodNothingSpeaksOf(t *testing.T) {
 	h.pool = failingPool(t, e.pool, func(q pgx.TraceQueryStartData) bool { return strings.Contains(q.SQL, "SELECT id, content_times") })
 	if _, asked, _ := e.answerOf(ctx, t, h, 1); !reflect.DeepEqual(asked, []string{readingQuestion}) {
 		t.Errorf("unreadable dates: the reranker was asked %q, want the question as typed", asked)
+	}
+}
+
+// TestQueryPeriodWithoutItsTopic: what the period would put into the answer is
+// judged at once, subject and time together. Only where the model says that one
+// of the blocks has both, the period keeps its places; where it says no, cannot
+// be asked or does not judge, the answer is that of the question as typed, byte
+// for byte, however sure the model is that the question asks for its time.
+func TestQueryPeriodWithoutItsTopic(t *testing.T) {
+	e := newPeriodEnv(t)
+	e.asTyped = -4 // told no days, the reranker has nothing for them
+	rows := []string{"embed", "purpose", "rerank"}
+	h := e.handler(t, true, rows...)
+	ctx := t.Context()
+	inPeriod := readingQuestion + " (" + e.day(0) + " – " + e.day(6) + ")"
+	typed, _, typedBody := e.answerOf(ctx, t, h, 0)
+	if len(e.topics) != 0 {
+		t.Errorf("no place for the period, and its blocks were judged %d times", len(e.topics))
+	}
+	byPeriod, _, _ := e.answerOf(ctx, t, h, 1)
+
+	places := map[float64]int{0.7: 3, 1: 5}
+	for p, n := range places {
+		e.topic = 0.6
+		if got, _, _ := e.answerOf(ctx, t, h, p); !reflect.DeepEqual(got, share(t, byPeriod, typed, n)) || len(e.topics) != 1 {
+			t.Errorf("p=%v, it holds the topic: after %d judgements the sources are\n%s\nwant %d of the period", p, len(e.topics), strings.Join(got, "\n"), n)
+			continue
+		}
+		// The judgement reads the blocks of the period's places and no others.
+		want := "Input:\n" + readingQuestion + "\n\nThe time in it: " + e.day(0) + " – " + e.day(6) + "\n\nEntries:"
+		for i, s := range byPeriod[:n] {
+			var b struct{ Title, Content string }
+			var made time.Time
+			if err := e.pool.QueryRow(ctx, `SELECT title, content, created_at FROM context_blocks WHERE id = $1`, sourceID(t, s)).Scan(&b.Title, &b.Content, &made); err != nil {
+				t.Fatal(err)
+			}
+			day := strings.TrimSuffix(b.Content[strings.LastIndex(b.Content, " ")+1:], ".")
+			want += fmt.Sprintf("\n\n%d. written %s, days named: %s\n%s\n%s", i+1, made.UTC().Format("2006-01-02"), day, b.Title, b.Content)
+		}
+		if e.topics[0] != want {
+			t.Errorf("p=%v: the judgement was asked\n%s\nwant\n%s", p, e.topics[0], want)
+		}
+	}
+
+	// without judges the answer where the period has to give its places back.
+	without := func(name string, h *QueryHandler, topic float64, judged int) {
+		t.Helper()
+		for p, n := range places {
+			e.topic = topic
+			_, asked, got := e.answerOf(ctx, t, h, p)
+			if got != typedBody || len(e.topics) != judged {
+				t.Errorf("%s, p=%v (%d places): after %d judgements answered\n%s\nwant after %d\n%s", name, p, n, len(e.topics), got, judged, typedBody)
+			}
+			if want := []string{readingQuestion, inPeriod}; !reflect.DeepEqual(asked, want) {
+				t.Errorf("%s, p=%v: the reranker was asked %q, want %q", name, p, asked, want)
+			}
+		}
+	}
+	without("it holds something else", h, 0.4, 1)
+	without("the judgement fails", e.handler(t, true, rows...), -1, 1)
+	h = e.handler(t, true, rows...)
+	h.pool = failingPool(t, e.pool, func(q pgx.TraceQueryStartData) bool {
+		return strings.Contains(q.SQL, "SELECT id, created_at, content_times")
+	})
+	without("the days of the blocks cannot be read", h, 1, 0)
+
+	// A row that may have the question and not the blocks is asked the first
+	// judgement alone.
+	if _, err := e.pool.Exec(ctx, `UPDATE context_blocks SET sensitivity = 'credentials' WHERE title = 'Release week 0'`); err != nil {
+		t.Fatal(err)
+	}
+	h = e.handler(t, true, "embed", "careful", "rerank")
+	h.cfg.Snapshot().Pool.DefaultQuerySensitivity = backends.SensPersonal
+	e.purposes = 0
+	without("the row may not have the blocks", h, 1, 0)
+	if e.purposes != len(places) {
+		t.Errorf("the row that may have the question judged its time %d times, want %d", e.purposes, len(places))
+	}
+
+	// Where the question as typed cannot be searched for when it gets the places
+	// back, the request fails as it does without a period, and does not answer
+	// from nothing. With a synthesis the 200 is out by then, and its body carries
+	// the failure.
+	h = e.handler(t, true, rows...)
+	h.pool = failingPool(t, e.pool, func(q pgx.TraceQueryStartData) bool {
+		return slices.ContainsFunc(q.Args, func(a any) bool {
+			s, _ := a.(string)
+			if p, ok := a.(*string); ok && p != nil {
+				s = *p
+			}
+			return strings.HasPrefix(s, e.day(0)+" OR "+e.monday.Format("2006-01")+" OR ")
+		})
+	})
+	e.purpose, e.topic = 1, 0.4
+	for synthesize, status := range map[bool]int{false: http.StatusInternalServerError, true: http.StatusOK} {
+		rec := e.post(ctx, h, false, map[string]any{"query": readingQuestion, "synthesize": synthesize, "category": "learnings"})
+		if rec.Code != status || strings.TrimSpace(rec.Body.String()) != `{"error":"search failed","success":false}` {
+			t.Errorf("the question as typed cannot be searched for, synthesize=%v: status %d: %s", synthesize, rec.Code, rec.Body.String())
+		}
+	}
+
+	// A block that is gone by then is not among the entries, and the days of the
+	// others stay with their own.
+	gone := []rrf.SearchResult{{ID: sourceID(t, byPeriod[0]), Scope: titleFloorScope}, {ID: "00000000-0000-7000-8000-000000000000"}, {ID: sourceID(t, typed[0])}}
+	entries, err := e.handler(t, true, rows...).topicEntries(ctx, gone)
+	if err != nil || len(entries) != 2 || entries[0].ID != gone[0].ID || entries[1].ID != gone[2].ID ||
+		entries[0].Scope != titleFloorScope || len(entries[0].Days) != 1 || len(entries[1].Days) != 1 || !entries[0].Days[0].After(entries[1].Days[0]) || entries[0].Written.IsZero() {
+		t.Errorf("a block is gone: %+v, %v", entries, err)
+	}
+
+	// Where a reranker fails beside one that answered, the period has lost its
+	// places already, and nothing is judged.
+	h = e.handler(t, true, rows...)
+	e.topic, e.onRerank = 1, func(question string, _ *http.Request) int {
+		if question == inPeriod {
+			return http.StatusInternalServerError
+		}
+		return 0
+	}
+	if _, _, got := e.answerOf(ctx, t, h, 0.7); got != typedBody || len(e.topics) != 0 {
+		t.Errorf("the reranker fails for the period: after %d judgements answered\n%s\nwant without one\n%s", len(e.topics), got, typedBody)
+	}
+}
+
+// post sends the request body as a caller of the corpus' scope.
+func (e *periodEnv) post(ctx context.Context, h *QueryHandler, admin bool, body map[string]any) *httptest.ResponseRecorder {
+	raw, _ := json.Marshal(body)
+	ar := &auth.AuthResult{ApiKeyID: "rl-key", HomeScope: titleFloorScope, ReadScopes: []string{titleFloorScope}, IsValid: true, IsAdmin: admin}
+	rec := httptest.NewRecorder()
+	h.HandleQuery(rec, httptest.NewRequest(http.MethodPost, "/api/query", bytes.NewReader(raw)).WithContext(context.WithValue(ctx, authResultKey, ar)))
+	return rec
+}
+
+// TestQueryPeriodShowsNoShadowBlock: a shadow measurement asks no model about
+// the time of its question, since what the period holds would be read by one.
+// The same block under a type the caller can see is read: that is what the
+// measurement would have shown.
+func TestQueryPeriodShowsNoShadowBlock(t *testing.T) {
+	e := newPeriodEnv(t)
+	ctx := t.Context()
+	if _, err := e.pool.Exec(ctx, `INSERT INTO context_block_types (name, scope, builtin, is_default, config) VALUES ($1, '_global', false, false, $2::jsonb)`, mw2ShadowType, mw2TypeConfig); err != nil {
+		t.Fatal(err)
+	}
+	b, err := store.UpsertBlock(ctx, e.pool, "learnings", "Shadow note", "Release of "+e.day(2)+".", nil, nil, titleFloorScope, true, store.SensitivityWrite{}, "knowledge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StoreEmbedding(ctx, e.pool, b.ID, "stub-tf507", titleFloorVec(0.95, 30)); err != nil {
+		t.Fatal(err)
+	}
+	h := e.handler(t, false, "embed", "purpose")
+	rows := h.backendPool.Snapshot()
+	for i := range rows {
+		rows[i].Locality = backends.LocalityLAN // what a shadow request demands of its chains
+	}
+	h.backendPool.SeedSnapshotForTest(rows)
+	reg := blocktype.NewRegistry()
+	if err := reg.Reload(ctx, e.pool); err != nil {
+		t.Fatal(err)
+	}
+	h.blocktypes = reg
+	body := map[string]any{"query": readingQuestion, "synthesize": false, "arm_ranks": true, "category": "learnings"}
+	if rec := e.post(ctx, h, true, body); rec.Code != http.StatusOK || len(e.topics) != 1 || !strings.Contains(e.topics[0], "Shadow note") {
+		t.Fatalf("premise: status %d, the judgement was asked %q", rec.Code, e.topics)
+	}
+	if _, err := e.pool.Exec(ctx, `UPDATE context_blocks SET type_name = $1 WHERE id = $2`, mw2ShadowType, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	body["shadow_types"] = []string{mw2ShadowType}
+	e.topics, e.purposes = nil, 0
+	if rec := e.post(ctx, h, true, body); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), b.ID) || len(e.topics) != 0 || e.purposes != 0 {
+		t.Errorf("status %d, measured the shadow block: %v, %d judgements of the time and %q of the period; want it measured and no model asked",
+			rec.Code, strings.Contains(rec.Body.String(), b.ID), e.purposes, e.topics)
 	}
 }
 

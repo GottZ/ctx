@@ -1055,9 +1055,11 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 
 	// judgePeriods asks the model which of the resolved times the question asks
 	// for (issue #980). A temporal pin leaves it out like the fallback below: a
-	// question it could not judge is ranked as one without a period.
+	// question it could not judge is ranked as one without a period. So does a
+	// shadow measurement: what a period holds is read by the model before it
+	// takes its places (holdsTopic), and no model may see a shadow block.
 	judgePeriods := func() {
-		if req.PinnedTemporal != nil {
+		if req.PinnedTemporal != nil || len(req.ShadowTypes) > 0 {
 			return
 		}
 		if err := temporalResult.JudgePeriods(ctx, h.temporalJudge(ar, cfg), querySens, originalQuery, now, limit); err != nil {
@@ -1329,7 +1331,9 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 		granted: grantedBlockIDs, filter: reqFilter, floor: floor,
 	}
 	ranked, err := h.rankQuestion(ctx, in, &reading{times: temporalResult, terms: temporal}, func() {
-		// RRF (the last 500-capable stage) has succeeded. From here the keepalive
+		// RRF has succeeded. What can fail behind it is the search for the
+		// question as typed, where its period gives every place back
+		// (rankQuestion); every later stage fails open. From here the keepalive
 		// bytes run UNCONDITIONALLY for the synthesis path (X4, F3-P2): with pool
 		// chains ANY synthesis can exceed 60s (the CPU link runs minutes, a
 		// failover attempt adds latency) — the old rerank-only gate left the
@@ -1347,7 +1351,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 			"error", err,
 			"request_id", requestID,
 		)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "search failed"})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "search failed"})
 		return
 	}
 	results, selectorDec := ranked.results, ranked.selector

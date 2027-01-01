@@ -94,6 +94,7 @@ var callSites = map[string]siteEntry{
 	"internal/llm/translate.go:TranslateQuery":                      {1, siteContext, "query-translate"},
 	"internal/llm/temporal.go:NormalizeTemporal":                    {1, siteContext, "query-temporal"},
 	"internal/llm/temporal_purpose.go:TemporalJudge.judgePurpose":   {1, siteContext, "query-temporal-purpose"},
+	"internal/llm/temporal_topic.go:TemporalJudge.judgeTopic":       {1, siteContext, "query-temporal-topic"},
 	"internal/llm/classify.go:ClassifyBlockBool":                    {1, siteContext, "sensitivity-audit"},
 	"internal/llm/synthesize.go:Synthesize":                         {1, siteContext, "query-synthesize"},
 	"internal/rrf/rerank.go:Rerank":                                 {1, siteContext, "query-rerank-judge"},

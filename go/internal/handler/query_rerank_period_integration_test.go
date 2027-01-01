@@ -11,6 +11,7 @@ package handler
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -39,6 +40,8 @@ type periodEnv struct {
 	fallback string   // the temporal fallback's answer
 	purpose  float64  // how likely the model takes a time for asked; below 0 it fails
 	purposes int      // calls that asked for it
+	topic    float64  // how likely the model takes the period's blocks for an answer; below 0 it fails
+	topics   []string // user prompts of the calls that asked for it
 	// onRerank, if set, sees each cross-encoder call before it is answered; a
 	// status other than 0 is the answer.
 	onRerank func(question string, r *http.Request) int
@@ -50,7 +53,7 @@ func newPeriodEnv(t *testing.T) *periodEnv {
 	t.Helper()
 	now := time.Now().UTC()
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-	e := &periodEnv{rlEnv: &rlEnv{pool: testdb.SetupTestDB(t)}, purpose: 1, monday: today.AddDate(0, 0, -(int(today.Weekday())+6)%7-7)}
+	e := &periodEnv{rlEnv: &rlEnv{pool: testdb.SetupTestDB(t)}, purpose: 1, topic: 1, monday: today.AddDate(0, 0, -(int(today.Weekday())+6)%7-7)}
 	ctx := context.Background()
 	add := func(j int, title string, day time.Time, cos float64) {
 		category := "learnings"
@@ -115,15 +118,23 @@ func newPeriodEnv(t *testing.T) *periodEnv {
 				Messages []struct{ Content string } `json:"messages"`
 			}
 			_ = json.Unmarshal(raw, &req)
+			judged := e.topic
 			switch {
-			case !isPurposeCall(req.Messages[0].Content):
-				_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"role": "assistant", "content": e.fallback}}}})
-			case e.purpose < 0:
-				w.WriteHeader(http.StatusInternalServerError)
+			case isPurposeCall(req.Messages[0].Content):
+				if judged = e.purpose; judged >= 0 {
+					e.purposes++
+				}
+			case isTopicCall(req.Messages[0].Content):
+				e.topics = append(e.topics, req.Messages[1].Content)
 			default:
-				e.purposes++
-				_ = json.NewEncoder(w).Encode(purposeAnswer(e.purpose))
+				_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"role": "assistant", "content": e.fallback}}}})
+				return
 			}
+			if judged < 0 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(judgedAnswer(judged))
 		case "/v1/rerank":
 			e.rerank = append(e.rerank, raw)
 			var req struct {
@@ -162,13 +173,15 @@ func (e *periodEnv) handler(t *testing.T, rerank bool, rows ...string) *QueryHan
 			Roles: []string{backends.RoleSynthesis, backends.RoleTranslate}},
 		"purpose": {Host: e.srv.URL, Protocol: backends.ProtocolOpenAI, Model: "stub-purpose", NumCtx: 32768, Priority: 2,
 			Roles: []string{backends.RoleTranslate}},
+		"careful": {Host: e.srv.URL, Protocol: backends.ProtocolOpenAI, Model: "stub-purpose", NumCtx: 32768, Trust: backends.TrustNoCredentials,
+			Roles: []string{backends.RoleTranslate}},
 		"rerank": {Host: e.srv.URL, Protocol: "rerank", Model: "stub-rerank", Roles: []string{backends.RoleRerank}},
 		"gone":   {Host: e.srv.URL + "/gone", Protocol: "rerank", Model: "stub-rerank", Roles: []string{backends.RoleRerank}},
 	}
 	var pool []backends.Backend
 	for _, name := range rows {
 		b := all[name]
-		b.ID, b.Name, b.Trust, b.Enabled, b.Priority = name, name, backends.TrustFull, true, max(b.Priority, 1)
+		b.ID, b.Name, b.Trust, b.Enabled, b.Priority = name, name, cmp.Or(b.Trust, backends.TrustFull), true, max(b.Priority, 1)
 		pool = append(pool, b)
 	}
 	h.backendPool.SeedSnapshotForTest(pool)

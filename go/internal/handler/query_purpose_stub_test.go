@@ -11,18 +11,24 @@ import (
 	"github.com/GottZ/ctx/internal/backends"
 )
 
-// purposeStub is the backend row that is asked what a time in a question is
-// for (issue #980): an OpenAI-compatible server, since the answer is read off
-// the token's probabilities.
+// The backend row that judges the time of a question (issue #980) is an
+// OpenAI-compatible server, since the answer is read off the token's
+// probabilities.
 
-// isPurposeCall reports whether system is the prompt of that call.
+// isPurposeCall reports whether system asks what a time in a question is for.
 func isPurposeCall(system string) bool {
 	return strings.Contains(system, "what a time in a search input is for")
 }
 
-// purposeAnswer is the answer of a model that takes the time for asked with
-// probability p and for beside the point otherwise.
-func purposeAnswer(p float64) map[string]any {
+// isTopicCall reports whether system asks whether the entries of a period
+// answer the question.
+func isTopicCall(system string) bool {
+	return strings.Contains(system, "judge whether any of them can answer the input")
+}
+
+// judgedAnswer is the answer of a model that says yes (A) with probability p
+// and no (B) otherwise.
+func judgedAnswer(p float64) map[string]any {
 	var top []map[string]any
 	for token, p := range map[string]float64{"A": p, "B": 1 - p} {
 		if p > 0 {
@@ -40,7 +46,7 @@ func purposePool(t *testing.T, p float64) *backends.Pool {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(purposeAnswer(p))
+		_ = json.NewEncoder(w).Encode(judgedAnswer(p))
 	}))
 	t.Cleanup(srv.Close)
 	pool := backends.NewPool(nil, nil)

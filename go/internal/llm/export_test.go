@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 )
@@ -48,4 +49,19 @@ func RenderSynthesisForTest(s SynthesisSettings, nonce string, now time.Time, qu
 // and buildClassifyUser) for the call archive's tests (#680).
 func ClassifyPromptForTest(question, title, content string) (system, user string) {
 	return classifySystemPrompt, buildClassifyUser(question, title, content)
+}
+
+// TemporalJudgementForTest renders the prompt of a call of TemporalJudge from
+// its archived inputs; pipeline names the call.
+func TemporalJudgementForTest(pipeline string, inputs []byte) (system, user string, err error) {
+	if pipeline == "query-temporal-purpose" {
+		var in purposeInputs
+		err = json.Unmarshal(inputs, &in)
+		system, user = purposePrompt(in.Query, in.Time)
+		return system, user, err
+	}
+	var in topicInputs
+	err = json.Unmarshal(inputs, &in)
+	system, user = topicPrompt(in.Query, in.Periods, in.Entries)
+	return system, user, err
 }

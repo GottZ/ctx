@@ -100,3 +100,22 @@ func TestNormalizeTemporalQuotaGated(t *testing.T) {
 		t.Fatalf("control: res %+v err %v hits %d; want one resolved date from one wire call", res, err, hits.Load())
 	}
 }
+
+// TestTemporalJudgeQuotaGated: the two judgements of a question's time stand
+// behind the same gate. Over it there is no call and no judgement, so the
+// question is ranked as it was typed.
+func TestTemporalJudgeQuotaGated(t *testing.T) {
+	over, _ := quotaAccountantForTranslate()
+	const question = "Was wurde gestern geändert?"
+	for scope, calls := range map[string]int{"t-over": 0, "t-free": 2} {
+		s := newPurposeStub(t, answerWith(tokenAnswer("A", map[string]float64{"A": 0})))
+		judge := TemporalJudge{Pool: questionPool([]backends.Backend{s.row}), Quota: over, QuotaScope: scope, Adm: testAdmission(t, dispatch.ClassInteractive)}
+		r := NormalizeTemporalRules(question, periodNow)
+		asked := r.JudgePeriods(testPrincipalCtx(), judge, backends.SensPersonal, question, periodNow, 5)
+		holds, held := judge.HoldsTopic(testPrincipalCtx(), backends.SensPersonal, question, r.Dates, topicEntries)
+		var qe *backends.ErrQuotaExceeded
+		if gated := calls == 0; errors.As(asked, &qe) != gated || errors.As(held, &qe) != gated || holds == gated || len(r.judged) == 0 != gated || len(s.asks) != calls {
+			t.Errorf("%s: %v (judged %v), %v (holds %v) after %d calls; want %d and the refusal of both: %v", scope, asked, r.judged, held, holds, len(s.asks), calls, gated)
+		}
+	}
+}
