@@ -125,6 +125,19 @@ func SetupTestDBUpTo(t *testing.T, maxVersion int) *pgxpool.Pool {
 	return pool
 }
 
+// StoreColumns gives a database capped below migration 219 the one column
+// today's store reads where it writes a block (context_blocks.pack, in its
+// write gates), the way that migration adds it. A test that seeds an older
+// schema through the store calls it before its first write; the migration
+// itself still applies afterwards (ADD COLUMN IF NOT EXISTS) and brings the
+// trigger and the type.
+func StoreColumns(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	if _, err := pool.Exec(context.Background(), `ALTER TABLE context_blocks ADD COLUMN IF NOT EXISTS pack JSONB`); err != nil {
+		t.Fatalf("testdb: add the pack column: %v", err)
+	}
+}
+
 // SetupTestDBUpToWithDSN behaves exactly like SetupTestDBUpTo but also returns
 // the database's connection string — the capped counterpart of
 // SetupTestDBWithDSN. It exists for tests that have to complete the migration

@@ -104,6 +104,12 @@ func (h *ManageHandler) handleDreamLinkResolve(w http.ResponseWriter, r *http.Re
 		writeJSONReject(w, rej)
 		return
 	}
+	if errors.Is(err, store.ErrPackProtected) {
+		// The confirm would settle a block an import holds from a pack as
+		// untrusted (migration 219): the answer of a declaration onto it.
+		writeJSONReject(w, classPackProtected.reject(packProtectedMsg))
+		return
+	}
 	if rej := writeConflictReject(err); rej != nil {
 		writeJSONReject(w, rej)
 		return

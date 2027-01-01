@@ -61,6 +61,7 @@ func m188Applied(t *testing.T, pool *pgxpool.Pool) bool {
 // connection, the migration on another.
 func TestMigration188ReplacesTheFunctionInPlace(t *testing.T) {
 	pool := testdb.SetupTestDBUpTo(t, 187)
+	testdb.StoreColumns(t, pool)
 	ctx := context.Background()
 	set := blocktype.NewRegistry().Snapshot()
 	zero := m188Fixture(t, pool)
@@ -149,6 +150,7 @@ func TestMigration188ConcurrentRuns(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			pool := testdb.SetupTestDBUpTo(t, 187)
+			testdb.StoreColumns(t, pool)
 			ctx := context.Background()
 			other, err := pool.Begin(ctx)
 			if err != nil {

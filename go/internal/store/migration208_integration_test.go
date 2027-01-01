@@ -80,6 +80,7 @@ func TestMigration208(t *testing.T) {
 
 	t.Run("inline_below_threshold", func(t *testing.T) {
 		pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 207)
+		testdb.StoreColumns(t, pool)
 		m208Seed(t, pool)
 		run := m18xApply(t, dsn, pool, raw, "context_blocks", 0, m208Read, m208Write)
 		t.Logf("migration 208 inline: %s; locks %v; reader waited %v, writer waited %v", run.took, run.modes, run.readerWaited, run.writerWaited)
@@ -128,6 +129,7 @@ func TestMigration208(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 207)
+			testdb.StoreColumns(t, pool)
 			m208Seed(t, pool)
 			if c.reltuples > 0 {
 				m193Analysed(t, pool)
@@ -170,6 +172,7 @@ func TestMigration208(t *testing.T) {
 	// first, then the index; the runner adopts both.
 	t.Run("built_before_the_upgrade", func(t *testing.T) {
 		pool := testdb.SetupTestDBUpTo(t, 207)
+		testdb.StoreColumns(t, pool)
 		m208Seed(t, pool)
 		m182Exec(t, pool, fn)
 		m182Exec(t, pool, "CREATE INDEX CONCURRENTLY "+m208Bare)
@@ -186,6 +189,7 @@ func TestMigration208(t *testing.T) {
 	// extensions: the function finds it, and so does the index build.
 	t.Run("extension_schema", func(t *testing.T) {
 		pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 207)
+		testdb.StoreColumns(t, pool)
 		m208Seed(t, pool)
 		m182Exec(t, pool, `CREATE SCHEMA "ext-783"; ALTER EXTENSION pg_trgm SET SCHEMA "ext-783"`)
 		run := m18xApply(t, dsn, pool, raw, "context_blocks", 0, m208Read, m208Write)
@@ -206,6 +210,7 @@ func TestMigration208(t *testing.T) {
 			return n
 		}
 		pool := testdb.SetupTestDBUpTo(t, 207)
+		testdb.StoreColumns(t, pool)
 		if before := note(pool); !strings.HasPrefix(before, "Kanonisches") {
 			t.Fatalf("the note on 207 is %q", before)
 		}
@@ -217,6 +222,8 @@ func TestMigration208(t *testing.T) {
 		}
 
 		own := testdb.SetupTestDBUpTo(t, 207)
+
+		testdb.StoreColumns(t, own)
 		m182Exec(t, own, `UPDATE context_embed_models SET notes = 'our own words' WHERE model_key = 'qwen3-embedding-8b'`)
 		if err := store.RunMigrationsUpTo(ctx, own, 208); err != nil {
 			t.Fatal(err)

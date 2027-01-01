@@ -288,6 +288,7 @@ func TestDreamDefaultOnFreshInstallOffOnUpgrade(t *testing.T) {
 	// (migration 191) that holds a block written through the store.
 	existing := func(t *testing.T) string {
 		pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 191)
+		testdb.StoreColumns(t, pool)
 		if _, err := store.UpsertBlock(ctx, pool, "decisions", "An existing installation", "written before the upgrade",
 			nil, nil, "private", true, store.SensitivityWrite{}, ""); err != nil {
 			t.Fatalf("seed existing block: %v", err)

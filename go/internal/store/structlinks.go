@@ -62,24 +62,33 @@ type StructuralLink struct {
 // (UpdateBlock) takes the row FOR NO KEY UPDATE — a scope is no key column —
 // which waits for FOR SHARE but not for FOR KEY SHARE, and its link sweep then
 // finds the committed link (issue #503). Missing ids are simply absent from
-// the map.
-func blockScopes(ctx context.Context, tx pgx.Tx, ids []string) (map[string]string, error) {
+// the map. Whether an import holds the block as untrusted is read in the same
+// locked row, so the parent check needs no second read of it.
+func blockScopes(ctx context.Context, tx pgx.Tx, ids []string) (map[string]lockedBlock, error) {
 	rows, err := tx.Query(ctx,
-		`SELECT id::text, scope FROM context_blocks WHERE id = ANY($1::uuid[]) FOR SHARE`,
+		`SELECT id::text, scope, `+packHeldSQL+` FROM context_blocks WHERE id = ANY($1::uuid[]) FOR SHARE`,
 		ids)
 	if err != nil {
 		return nil, fmt.Errorf("structural link: lock blocks: %w", err)
 	}
 	defer rows.Close()
-	out := make(map[string]string, len(ids))
+	out := make(map[string]lockedBlock, len(ids))
 	for rows.Next() {
-		var id, scope string
-		if err := rows.Scan(&id, &scope); err != nil {
+		var id string
+		var b lockedBlock
+		if err := rows.Scan(&id, &b.scope, &b.packHeld); err != nil {
 			return nil, fmt.Errorf("structural link: scan block scope: %w", err)
 		}
-		out[id] = scope
+		out[id] = b
 	}
 	return out, rows.Err()
+}
+
+// lockedBlock is what blockScopes reads of a block it locked: its scope, and
+// whether an import holds it as untrusted (packHeldSQL).
+type lockedBlock struct {
+	scope    string
+	packHeld bool
 }
 
 // lockLinkTargetsBelowSQL locks the link targets of a writer that takes a
@@ -136,8 +145,9 @@ func PutStructuralLink(ctx context.Context, tx pgx.Tx, l StructuralLink, allowed
 	if err != nil {
 		return err
 	}
-	srcScope, srcOK := scopes[l.SourceID]
-	tgtScope, tgtOK := scopes[l.TargetID]
+	src, srcOK := scopes[l.SourceID]
+	tgt, tgtOK := scopes[l.TargetID]
+	srcScope, tgtScope := src.scope, tgt.scope
 	// Unknown source/target, cross-scope, or source not writable ⇒ ONE error.
 	if !srcOK || !tgtOK || srcScope != tgtScope || !scopeWritable(srcScope, allowedWriteScopes) {
 		return ErrLinkScopeViolation
@@ -174,7 +184,8 @@ func DeleteStructuralLink(ctx context.Context, tx pgx.Tx, sourceID, targetID, cl
 	if err != nil {
 		return err
 	}
-	srcScope, ok := scopes[sourceID]
+	src, ok := scopes[sourceID]
+	srcScope := src.scope
 	if !ok || !scopeWritable(srcScope, allowedWriteScopes) {
 		return ErrLinkScopeViolation
 	}
@@ -201,9 +212,19 @@ func PutBlockParent(ctx context.Context, tx pgx.Tx, childID, parentID string, al
 	if err != nil {
 		return err
 	}
-	childScope, cOK := scopes[childID]
-	parentScope, pOK := scopes[parentID]
-	if !cOK || !pOK || childScope != parentScope || !scopeWritable(childScope, allowedWriteScopes) {
+	child, cOK := scopes[childID]
+	parent, pOK := scopes[parentID]
+	if !cOK || !pOK || child.scope != parent.scope || !scopeWritable(child.scope, allowedWriteScopes) {
+		return ErrLinkScopeViolation
+	}
+	// A block an import holds as untrusted is no parent and takes none
+	// (migration 219). As a parent: parent_id is ON DELETE CASCADE, so a block
+	// a client hung under it would go with the pack when the pack is removed.
+	// As a child: the link is a write to the block. ParentLinkable refuses the
+	// parent earlier on the client surfaces; this is the write every path ends
+	// in, InsertCommentBlock's too. The answer is the one of every id the write
+	// cannot name, so the mark tells a caller nothing about the id.
+	if child.packHeld || parent.packHeld {
 		return ErrLinkScopeViolation
 	}
 	_, err = tx.Exec(ctx,
@@ -217,8 +238,9 @@ func PutBlockParent(ctx context.Context, tx pgx.Tx, childID, parentID string, al
 
 // ParentLinkable reports whether parentID may become the parent of the block a
 // write addresses — the row its upsert key (childCategory, childTitle,
-// childScope) resolves to. nil = linkable. Unknown id, archived block, foreign
-// scope, a malformed uuid and the write's OWN identity ALL collapse into
+// childScope) resolves to. nil = linkable. Unknown id, archived block, a block
+// an import holds as untrusted, foreign scope, a malformed uuid and the
+// write's OWN identity ALL collapse into
 // ErrLinkScopeViolation — the same uniform verdict PutBlockParent gives, so the
 // difference cannot be used to probe a foreign block id for existence
 // (§4.3/§5.2).
@@ -267,7 +289,7 @@ func parentLinkable(ctx context.Context, q pgxdb.Rower, lockClause, parentID, ch
 	}
 	var parentCategory, parentTitle string
 	err := q.QueryRow(ctx,
-		`SELECT category, title FROM context_blocks WHERE id = $1::uuid AND scope = $2 AND NOT is_archived`+lockClause,
+		`SELECT category, title FROM context_blocks WHERE id = $1::uuid AND scope = $2 AND NOT is_archived AND NOT `+packHeldSQL+lockClause,
 		parentID, childScope).Scan(&parentCategory, &parentTitle)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrLinkScopeViolation

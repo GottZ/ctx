@@ -265,6 +265,7 @@ internal/testdb/setup.go	SetupTestDB	# testdb: integration-getaggtes Container-/
 internal/testdb/setup.go	SetupTestDBUpTo	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	SetupTestDBUpToWithDSN	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	SetupTestDBWithDSN	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
+internal/testdb/setup.go	StoreColumns	# testdb: integration-getaggte Hilfe, die einem unter 219 gekappten Schema die Spalte context_blocks.pack gibt, die der heutige Store in seinen Schreib-Gates liest (PR #1019), 0 Prod
 internal/testdb/setup.go	buildSeeded	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	buildShared	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod
 internal/testdb/setup.go	dsnForDB	# testdb: integration-getaggtes Container-/Template-DB-Setup, 393 Test-Importeure, 0 Prod

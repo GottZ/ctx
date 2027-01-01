@@ -184,17 +184,17 @@ func searchPageColumns(compact bool) (page, outer string) {
 	}
 	// The redacted metadata holds a subquery per row: computed over the
 	// page, as the planner postponed it past the sort before.
-	return fullPageCols, `id, category, tags, title, scope, sensitivity, type_name, lifecycle_state, type_source, content, ` + guardRedactedMetadataSQL("$1") + `, created_at, updated_at, ` + untrustedOriginCol
+	return fullPageCols, `id, category, tags, title, scope, sensitivity, type_name, lifecycle_state, type_source, content, ` + guardRedactedMetadataSQL("$1") + `, created_at, updated_at, ` + untrustedOriginCol + `, ` + packHeldSQL
 }
 
 // fullPageCols are the columns the arms of the full browse hand up.
-const fullPageCols = `id, category, tags, title, scope, sensitivity, type_name, lifecycle_state, type_source, content, metadata, created_at, updated_at, untrusted_origin`
+const fullPageCols = `id, category, tags, title, scope, sensitivity, type_name, lifecycle_state, type_source, content, metadata, created_at, updated_at, untrusted_origin, pack`
 
 // recentPageCols are the columns of recent's page; recentPreviewCols the
 // columns of its answer, computed over the page (compactPageCols).
 const (
-	recentPageCols    = `id, category, tags, title, scope, type_name, lifecycle_state, type_source, content, created_at, updated_at, untrusted_origin`
-	recentPreviewCols = `id, category, tags, title, scope, type_name, lifecycle_state, type_source, LEFT(content, 200), char_length(content), created_at, updated_at, ` + untrustedOriginCol
+	recentPageCols    = `id, category, tags, title, scope, type_name, lifecycle_state, type_source, content, created_at, updated_at, untrusted_origin, pack`
+	recentPreviewCols = `id, category, tags, title, scope, type_name, lifecycle_state, type_source, LEFT(content, 200), char_length(content), created_at, updated_at, ` + untrustedOriginCol + `, ` + packHeldSQL
 )
 
 // recentIndexSQL is the walk for RecentBlocks, for an already clamped limit.

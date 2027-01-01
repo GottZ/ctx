@@ -458,8 +458,15 @@ func provenanceRejectOr(err error, fallback *writeReject) *writeReject {
 		return classProvenanceProtected.reject(
 			"block carries derived provenance — a client write cannot replace its content or metadata")
 	}
+	if errors.Is(err, store.ErrPackProtected) {
+		return classPackProtected.reject(packProtectedMsg)
+	}
 	return cmp.Or(issueMilestoneReject(err), fallback)
 }
+
+// packProtectedMsg is the one wording of the refusal of a write to a block an
+// import holds as untrusted (store.ErrPackProtected).
+const packProtectedMsg = "block was imported from a pack as untrusted — a client write cannot replace, edit, archive or supersede it"
 
 // issueMilestoneMsg is the one wording of the issue #508 refusal.
 const issueMilestoneMsg = `metadata: "milestone" of an issue is written by the forge pull alone and never pushed, so a local write cannot ` +
@@ -488,6 +495,13 @@ func issueMilestoneReject(err error) *writeReject {
 func derivativeTargetReject(target *store.Block) *writeReject {
 	if _, derivative := target.Metadata[derived.MetadataKey]; derivative {
 		return provenanceRejectOr(store.ErrProvenanceProtected, nil)
+	}
+	// A block an import holds as untrusted is the second target the store's
+	// WHERE excludes (store.notServerHeldSQL, migration 219): a card that
+	// promised its update or its archive could only be refused at the
+	// confirm. The mark is read with the block (Block.Pack).
+	if target.Pack.Held() {
+		return provenanceRejectOr(store.ErrPackProtected, nil)
 	}
 	return nil
 }

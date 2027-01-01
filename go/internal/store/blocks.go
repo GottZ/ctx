@@ -81,6 +81,12 @@ type Block struct {
 	// tests on an older schema run (Präambel 6), and the store surfaces answer
 	// a write, not a read.
 	UntrustedOrigin string `json:"untrusted_origin,omitempty"`
+	// Pack is the mark of a block an import took from a pack (migration 219),
+	// nil (omitempty: an absent key) for every other block. Filled by the
+	// reads of a block by id; a write's answer leaves it out, as it leaves
+	// UntrustedOrigin out. A block whose mark holds it as untrusted
+	// (PackMark.Held) reads Untrusted whatever its type says.
+	Pack *PackMark `json:"pack,omitempty"`
 	// Archived marks a block answered by GetArchivedBlock, the one read that
 	// returns an archived row (issue #201: the opt-in `include_archived` of MCP
 	// get and manage get). Every other path leaves it false — the read paths
@@ -363,7 +369,7 @@ type GuardListItem struct {
 // (no existence oracle — the structural-links doctrine).
 type GuardSkip struct {
 	ID     string `json:"id"`
-	Reason string `json:"reason"` // invalid_id | not_found | already_archived | not_flagged | live_twin (keep of a verdict archive)
+	Reason string `json:"reason"` // invalid_id | not_found | pack_protected (held from a pack as untrusted) | already_archived | not_flagged | live_twin (keep of a verdict archive)
 }
 
 // GuardStats holds guard state statistics.
@@ -912,6 +918,20 @@ func provenanceGateSQL(writer provenanceIdentity, badged bool, args []any) (stri
 		conflictRowDerivedSQL, derived.MetadataKey, len(args)-1, derived.MetadataKey, len(args)), args
 }
 
+// upsertGateSQL is the whole condition an upsert puts on the row it writes
+// over, in both forms: the provenance gate, and that no import holds the row
+// as untrusted (migration 219). It is decided where the provenance gate is and
+// for its reason: PostgreSQL evaluates the WHERE on the row the statement
+// locked, also one another transaction wrote while this one waited for it. A
+// badged writer is refused such a row too: the derived layer writes its own
+// blocks and no imported one. A row of a pack imported as trusted passes: it
+// is written over like any block, and its mark stays, because the SET list
+// does not name the column.
+func upsertGateSQL(writer provenanceIdentity, badged bool, args []any) (string, []any) {
+	gate, args := provenanceGateSQL(writer, badged, args)
+	return "(" + gate + ") AND NOT " + conflictRowPackHeldSQL, args
+}
+
 // guardInsertPath is the INSERT half of the gate (see provenanceWriter): the
 // identity must not be claimed by a derivative, live or archived — for a
 // badged writer, by a derivative of another identity.
@@ -1086,7 +1106,7 @@ func prepareUpsert(bounds BlockBounds, category, title, content string, tags []s
 	// they refuse is a row the statement leaves as it is (fitsSQL).
 	writer, badged := provenanceWriter(sens, metadata)
 	setClauses, bounded := upsertOverRow(func(column string) string { return "EXCLUDED." + column }, scopeExplicit, sens, typeName)
-	gate, args := provenanceGateSQL(writer, badged, args)
+	gate, args := upsertGateSQL(writer, badged, args)
 	query := fmt.Sprintf(`INSERT INTO context_blocks (%s)
 		VALUES (%s)
 		ON CONFLICT (category, title, scope) WHERE NOT is_archived DO UPDATE SET
@@ -1114,7 +1134,7 @@ func prepareUpsert(bounds BlockBounds, category, title, content string, tags []s
 		}
 		return param[column]
 	}, scopeExplicit, sens, typeName)
-	gate, heldArgs = provenanceGateSQL(writer, badged, heldArgs)
+	gate, heldArgs = upsertGateSQL(writer, badged, heldArgs)
 	overHeld := fmt.Sprintf(`UPDATE context_blocks SET
 			%s
 		WHERE id = $1::uuid AND %s
@@ -1179,13 +1199,13 @@ func upsertMetadataSQL(content, metadata, typeName string) string {
 }
 
 // refused is the reason the statement left the row it met as it is: the
-// request's bounds, or the S3 gate, which goes first. The statement holds the
-// row either way.
+// request's bounds, or the gate of upsertGateSQL, which goes first. The
+// statement holds the row either way.
 func (u upsertStatement) refused(ctx context.Context, tx pgx.Tx) error {
 	if u.bounds == (BlockBounds{}) {
-		return ErrProvenanceProtected
+		return u.gateRefusal(ctx, tx)
 	}
-	gate, args := provenanceGateSQL(u.writer, u.badged, slices.Clone(u.args[:6])) // category, tags, title, content, metadata, scope
+	gate, args := upsertGateSQL(u.writer, u.badged, slices.Clone(u.args[:6])) // category, tags, title, content, metadata, scope
 	err := u.bounds.refusal(ctx, tx, boundedWrite{tags: "$2::text[]", metadata: upsertMetadataSQL("$4", "$5::jsonb", u.typeName)},
 		LiveIdentitySQL("$1", "$3", "$6")+` AND `+gate, args...)
 	var bound *BlockBoundError
@@ -1195,12 +1215,28 @@ func (u upsertStatement) refused(ctx context.Context, tx pgx.Tx) error {
 	case err != nil && !errors.Is(err, pgx.ErrNoRows):
 		return fmt.Errorf("store: upsert block: %w", err)
 	}
-	return ErrProvenanceProtected
+	return u.gateRefusal(ctx, tx)
 }
 
 // exec is the in-transaction half of UpsertBlock: pre-read, the INSERT half of
 // the S3 gate, the upsert (which carries the conflict half) and the
 // stale-vector clear, in the caller's transaction.
+// gateRefusal names which half of upsertGateSQL turned the upsert away: the
+// row it met is held from a pack as untrusted (ErrPackProtected) or carries
+// derived provenance (ErrProvenanceProtected). It is read on the refusal path
+// only, after the statement wrote nothing, so a write that goes through pays
+// no read. It decides the word for the refusal and not the refusal: a read
+// fault, or no live row left to read, keeps the answer this path always gave.
+func (u upsertStatement) gateRefusal(ctx context.Context, tx pgx.Tx) error {
+	var held bool
+	if err := tx.QueryRow(ctx,
+		`SELECT `+packHeldSQL+` FROM context_blocks WHERE `+LiveIdentitySQL("$1", "$2", "$3"),
+		u.category, u.title, u.scope).Scan(&held); err != nil || !held {
+		return ErrProvenanceProtected //nolint:nilerr // a read fault keeps the answer of the gate before 219
+	}
+	return ErrPackProtected
+}
+
 func (u upsertStatement) exec(ctx context.Context, tx pgx.Tx) (*Block, error) {
 	category, title, scope := u.category, u.title, u.scope
 
@@ -1901,19 +1937,23 @@ func blockByIDColumns(omit BlockReadOmit) string {
 		metadata = "NULL::jsonb AS metadata"
 	}
 	return `id, category, tags, title, ` + content + `, ` + metadata + `, scope, sensitivity, sensitivity_source, type_name, lifecycle_state, type_source, created_at, updated_at,
-		        ` + untrustedOriginCol
+		        ` + untrustedOriginCol + `, ` + packMarkCol
 }
 
 // scanBlockByID scans one row of blockByIDColumns and fills the V-11 framing
 // from the caller's registry snapshot.
 func scanBlockByID(row pgx.Row, set *blocktype.Set) (*Block, error) {
 	b := &Block{}
+	var mark []byte
 	if err := row.Scan(&b.ID, &b.Category, &b.Tags, &b.Title, &b.Content, &b.Metadata, &b.Scope,
 		&b.Sensitivity, &b.SensitivitySource, &b.TypeName, &b.LifecycleState, &b.TypeSource, &b.CreatedAt, &b.UpdatedAt,
-		&b.UntrustedOrigin); err != nil {
+		&b.UntrustedOrigin, &mark); err != nil {
 		return nil, err
 	}
-	b.Untrusted = untrustedOf(set, b.TypeName) // V-11
+	b.Pack = scanPackMark(mark)
+	// V-11, and the mark as its second anchor: a block held as untrusted is
+	// foreign text also where its type's row does not say so.
+	b.Untrusted = untrustedOf(set, b.TypeName) || b.Pack.Held()
 	return b, nil
 }
 
@@ -1938,7 +1978,7 @@ func DeleteBlock(ctx context.Context, pool *pgxpool.Pool, id string, writeScopes
 	found, err := archiveSupersedesSource(ctx, pool, "store: delete block", id, writeScopes,
 		`UPDATE context_blocks SET is_archived = true, updated_at = now()
 		 WHERE id = $1 AND scope = ANY($2::text[]) AND NOT is_archived
-		   AND `+notDerivedSQL+`
+		   AND `+notServerHeldSQL+`
 		 RETURNING id, category, title, scope, created_at, updated_at`,
 		&b.ID, &b.Category, &b.Title, &b.Scope, &b.CreatedAt, &b.UpdatedAt)
 	if err != nil {
@@ -2571,21 +2611,18 @@ func pinnedUpdateMissReason(ctx context.Context, pool *pgxpool.Pool, id string, 
 // fail-open direction here on purpose: this function decides the MESSAGE, never
 // the outcome — the write itself was already refused by the WHERE.
 func updateBlockMissReason(ctx context.Context, pool *pgxpool.Pool, id string, writeScopes []string) error {
-	var protected bool
+	var notDerived, packHeld bool
 	if err := pool.QueryRow(ctx,
-		`SELECT metadata ? '`+derived.MetadataKey+`' FROM context_blocks
+		`SELECT `+notDerivedSQL+`, `+packHeldSQL+` FROM context_blocks
 		 WHERE id = $1 AND scope = ANY($2::text[]) AND NOT is_archived`,
 		id, writeScopes,
-	).Scan(&protected); err != nil {
+	).Scan(&notDerived, &packHeld); err != nil {
 		// No row (the ordinary miss) or a read fault: both leave the pre-wave
 		// answer in place. Not an error return — the outcome was already
 		// decided by the UPDATE that wrote nothing.
-		protected = false
+		return nil //nolint:nilerr // decides the message, never the outcome
 	}
-	if protected {
-		return ErrProvenanceProtected
-	}
-	return nil
+	return serverHeldReason(!notDerived, packHeld)
 }
 
 // runBlockUpdate runs a prepared by-id block update as ONE transaction: on a
@@ -3366,7 +3403,7 @@ func searchBlocksSQL(p searchParams) (string, []any) {
 			orderBy = `updated_at DESC, id DESC`
 		}
 	} else {
-		selectFields = `id, category, tags, title, scope, sensitivity, type_name, lifecycle_state, type_source, content, ` + guardRedactedMetadataSQL("$1") + `, created_at, updated_at, ` + untrustedOriginCol
+		selectFields = `id, category, tags, title, scope, sensitivity, type_name, lifecycle_state, type_source, content, ` + guardRedactedMetadataSQL("$1") + `, created_at, updated_at, ` + untrustedOriginCol + `, ` + packHeldSQL
 		if hasQuery {
 			// The same tie-break as the compact form (#368).
 			orderBy = fmt.Sprintf(
@@ -3414,10 +3451,10 @@ func searchBlocksSQL(p searchParams) (string, []any) {
 // sort by the planner itself (it holds a subquery).
 const (
 	// compactPageCols are the columns the page subquery hands up.
-	compactPageCols = `id, category, tags, title, scope, sensitivity, type_name, lifecycle_state, type_source, content, created_at, updated_at, untrusted_origin`
+	compactPageCols = `id, category, tags, title, scope, sensitivity, type_name, lifecycle_state, type_source, content, created_at, updated_at, untrusted_origin, pack`
 	// compactPreviewCols are the columns of a compact answer, in the order
 	// runSearchBlocks scans them, computed over the page.
-	compactPreviewCols = `id, category, tags, title, scope, sensitivity, type_name, lifecycle_state, type_source, LEFT(content, 200) AS content_preview, length(content) AS content_length, created_at, updated_at, ` + untrustedOriginCol
+	compactPreviewCols = `id, category, tags, title, scope, sensitivity, type_name, lifecycle_state, type_source, LEFT(content, 200) AS content_preview, length(content) AS content_length, created_at, updated_at, ` + untrustedOriginCol + `, ` + packHeldSQL
 )
 
 // runSearchBlocks executes a statement built by searchBlocksSQL and scans it
@@ -3433,16 +3470,17 @@ func runSearchBlocks(ctx context.Context, db pgxdb.Querier, set *blocktype.Set, 
 	results := make([]BlockPreview, 0)
 	for rows.Next() {
 		bp := BlockPreview{}
+		var held bool // the pack mark holds the row as untrusted (packHeldSQL)
 		if compact {
-			if err := rows.Scan(&bp.ID, &bp.Category, &bp.Tags, &bp.Title, &bp.Scope, &bp.Sensitivity, &bp.TypeName, &bp.LifecycleState, &bp.TypeSource, &bp.ContentPreview, &bp.ContentLength, &bp.CreatedAt, &bp.UpdatedAt, &bp.UntrustedOrigin); err != nil {
+			if err := rows.Scan(&bp.ID, &bp.Category, &bp.Tags, &bp.Title, &bp.Scope, &bp.Sensitivity, &bp.TypeName, &bp.LifecycleState, &bp.TypeSource, &bp.ContentPreview, &bp.ContentLength, &bp.CreatedAt, &bp.UpdatedAt, &bp.UntrustedOrigin, &held); err != nil {
 				return nil, fmt.Errorf("store: search blocks scan: %w", err)
 			}
 		} else {
-			if err := rows.Scan(&bp.ID, &bp.Category, &bp.Tags, &bp.Title, &bp.Scope, &bp.Sensitivity, &bp.TypeName, &bp.LifecycleState, &bp.TypeSource, &bp.Content, &bp.Metadata, &bp.CreatedAt, &bp.UpdatedAt, &bp.UntrustedOrigin); err != nil {
+			if err := rows.Scan(&bp.ID, &bp.Category, &bp.Tags, &bp.Title, &bp.Scope, &bp.Sensitivity, &bp.TypeName, &bp.LifecycleState, &bp.TypeSource, &bp.Content, &bp.Metadata, &bp.CreatedAt, &bp.UpdatedAt, &bp.UntrustedOrigin, &held); err != nil {
 				return nil, fmt.Errorf("store: search blocks scan: %w", err)
 			}
 		}
-		bp.Untrusted = untrustedOf(set, bp.TypeName) // V-11
+		bp.Untrusted = untrustedOf(set, bp.TypeName) || held // V-11; the mark frames whatever the type's row says (migration 219)
 		results = append(results, bp)
 	}
 	if err := rows.Err(); err != nil {
@@ -3483,10 +3521,11 @@ func RecentBlocks(ctx context.Context, pool *pgxpool.Pool, set *blocktype.Set, r
 	results := make([]BlockPreview, 0, limit)
 	for rows.Next() {
 		bp := BlockPreview{}
-		if err := rows.Scan(&bp.ID, &bp.Category, &bp.Tags, &bp.Title, &bp.Scope, &bp.TypeName, &bp.LifecycleState, &bp.TypeSource, &bp.ContentPreview, &bp.ContentLength, &bp.CreatedAt, &bp.UpdatedAt, &bp.UntrustedOrigin); err != nil {
+		var held bool // as in runSearchBlocks
+		if err := rows.Scan(&bp.ID, &bp.Category, &bp.Tags, &bp.Title, &bp.Scope, &bp.TypeName, &bp.LifecycleState, &bp.TypeSource, &bp.ContentPreview, &bp.ContentLength, &bp.CreatedAt, &bp.UpdatedAt, &bp.UntrustedOrigin, &held); err != nil {
 			return nil, fmt.Errorf("store: recent blocks scan: %w", err)
 		}
-		bp.Untrusted = untrustedOf(set, bp.TypeName) // V-11
+		bp.Untrusted = untrustedOf(set, bp.TypeName) || held // V-11; the mark frames whatever the type's row says (migration 219)
 		results = append(results, bp)
 	}
 	if err := rows.Err(); err != nil {
@@ -4036,9 +4075,18 @@ func GetGuardStats(ctx context.Context, pool *pgxpool.Pool, readScopes []string)
 // supersedes state and stays one statement on one row.
 func GuardResolve(ctx context.Context, pool *pgxpool.Pool, id, resolution string, writeScopes []string) (*Block, error) {
 	if resolution == GuardResolutionRetry {
-		resolved, _, err := guardRetryVerdicts(ctx, pool, []string{id}, writeScopes)
-		if err != nil || len(resolved) == 0 {
+		resolved, skipped, err := guardRetryVerdicts(ctx, pool, []string{id}, writeScopes)
+		if err != nil {
 			return nil, err
+		}
+		if len(resolved) == 0 {
+			// One id has one answer: a block held from a pack as untrusted
+			// is refused by name, as archive and keep refuse it, and every
+			// other skip stays the miss it was.
+			if len(skipped) == 1 && skipped[0].Reason == "pack_protected" {
+				return nil, ErrPackProtected
+			}
+			return nil, nil
 		}
 		return &resolved[0], nil
 	}
@@ -4061,7 +4109,7 @@ func GuardResolve(ctx context.Context, pool *pgxpool.Pool, id, resolution string
 			),
 			updated_at = now()
 		WHERE id = $1 AND scope = ANY($2::text[]) AND NOT is_archived
-		  AND ` + notDerivedSQL + `
+		  AND ` + notServerHeldSQL + `
 		RETURNING id, title, category, scope, guard_status, created_at, updated_at`
 	case "keep":
 		query = `UPDATE context_blocks SET
@@ -4072,6 +4120,7 @@ func GuardResolve(ctx context.Context, pool *pgxpool.Pool, id, resolution string
 			),
 			updated_at = now()
 		WHERE id = $1 AND scope = ANY($2::text[]) AND NOT is_archived
+		  AND NOT ` + packHeldSQL + `
 		RETURNING id, title, category, scope, guard_status, created_at, updated_at`
 	default:
 		return nil, fmt.Errorf("store: guard resolve: invalid resolution %q (must be 'archive' or 'keep')", resolution)
@@ -4095,9 +4144,10 @@ func GuardResolve(ctx context.Context, pool *pgxpool.Pool, id, resolution string
 		return nil, err
 	}
 	if !found {
-		// 'keep' cannot be refused by the S3 conjunct (it does not carry one),
-		// so this diagnosis only ever fires for 'archive' — the same shape
-		// UpdateBlock and DeleteBlock use.
+		// 'keep' does not carry the S3 conjunct, so for a derivative this
+		// diagnosis only ever fires for 'archive'. A block held from a pack
+		// as untrusted is refused for both (migration 219) and named here —
+		// the same shape UpdateBlock and DeleteBlock use.
 		return nil, updateBlockMissReason(ctx, pool, id, writeScopes)
 	}
 	return b, nil
@@ -4152,11 +4202,15 @@ func keepVerdictArchive(ctx context.Context, pool *pgxpool.Pool, id string, writ
 			return err
 		}
 		targets := slices.DeleteFunc(locked, func(x string) bool { return x == id })
+		// Not one an import holds from a pack as untrusted (migration 219):
+		// decided here, on the row this statement locks, so an import that
+		// takes the block over meanwhile is seen.
 		err = tx.QueryRow(ctx, `UPDATE context_blocks SET is_archived = false, guard_status = 'active',
 				metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
 					'guard_resolved_at', now()::text, 'guard_resolution', 'keep'),
 				updated_at = now()
 			WHERE id = $1::uuid AND scope = $2 AND is_archived AND guard_status = '`+GuardStatusArchivedVerdict+`'
+			  AND NOT `+packHeldSQL+`
 			RETURNING id, title, category, scope, guard_status, created_at, updated_at`, id, scope).Scan(dest...)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return pgxdb.ErrRollback
@@ -4235,7 +4289,8 @@ func dedupeGuardBatchIDs(ids []string) (valid []string, skipped []GuardSkip) {
 // audit row through, which FOR UPDATE refused while the inserter held the next
 // block the batch wanted (issue #284). requested tells the batch's rows from
 // the targets.
-const guardBatchLockSQL = `SELECT b.id::text, b.is_archived, COALESCE(b.guard_status, ''), b.id = ANY($1::uuid[])
+const guardBatchLockSQL = `SELECT b.id::text, b.is_archived, COALESCE(b.guard_status, ''), b.id = ANY($1::uuid[]),
+	        ` + packHeldSQL + `
 	   FROM context_blocks b
 	  WHERE b.id = ANY($1::uuid[] || ARRAY(
 	          SELECT dl.target_block_id
@@ -4322,18 +4377,19 @@ func classifyGuardBatch(ctx context.Context, tx pgx.Tx, valid, writeScopes []str
 	type rowState struct {
 		archived bool
 		status   string
+		packHeld bool
 	}
 	states := make(map[string]rowState, len(valid))
 	var locked []string
 	for rows.Next() {
 		var id, status string
-		var archived, requested bool
-		if err := rows.Scan(&id, &archived, &status, &requested); err != nil {
+		var archived, requested, packHeld bool
+		if err := rows.Scan(&id, &archived, &status, &requested, &packHeld); err != nil {
 			return nil, nil, nil, fmt.Errorf("store: guard resolve batch: scan: %w", err)
 		}
 		locked = append(locked, id)
 		if requested {
-			states[id] = rowState{archived: archived, status: status}
+			states[id] = rowState{archived: archived, status: status, packHeld: packHeld}
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -4351,6 +4407,13 @@ func classifyGuardBatch(ctx context.Context, tx pgx.Tx, valid, writeScopes []str
 		switch {
 		case !ok:
 			skipped = append(skipped, GuardSkip{ID: id, Reason: "not_found"})
+		case st.packHeld:
+			// A block an import holds as untrusted is no client's to resolve
+			// (migration 219), flagged or not, live or archived: it can carry
+			// a flag from before the import lowered its pack's level. Decided
+			// on the locked row, ahead of the update, which names the ids
+			// this leaves.
+			skipped = append(skipped, GuardSkip{ID: id, Reason: "pack_protected"})
 		case st.archived:
 			skipped = append(skipped, GuardSkip{ID: id, Reason: "already_archived"})
 		case !slices.Contains(guardBatchResolvable, st.status):

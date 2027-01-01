@@ -36,6 +36,7 @@ func TestFullTextPendingListMeasure(t *testing.T) {
 	for _, blocks := range strings.Split(stores, ",") {
 		t.Run(blocks, func(t *testing.T) {
 			pool := testdb.SetupTestDBUpTo(t, 214)
+			testdb.StoreColumns(t, pool)
 			m212Exec(t, pool, `CREATE EXTENSION IF NOT EXISTS pageinspect`, `CREATE TABLE texts (i INT PRIMARY KEY, body TEXT)`)
 			i := -1
 			if _, err := pool.CopyFrom(ctx, pgx.Identifier{"texts"}, []string{"i", "body"}, pgx.CopyFromFunc(func() ([]any, error) {

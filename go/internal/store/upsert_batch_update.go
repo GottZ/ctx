@@ -100,9 +100,10 @@ func (u *blockUpdate) changedSQL() string {
 }
 
 // rowSQL is the statement's condition on the row it may write: the id within
-// the write scopes, live, not a derivative, at the ExpectUpdatedAt pin.
+// the write scopes, live, not a derivative and not held from a pack as
+// untrusted (notServerHeldSQL), at the ExpectUpdatedAt pin.
 func (u *blockUpdate) rowSQL() string {
-	return fmt.Sprintf("id = $%d AND scope = ANY($%d::text[]) AND NOT is_archived\n\t\t   AND ", u.idIdx, u.scopeIdx) + notDerivedSQL + u.pinSQL()
+	return fmt.Sprintf("id = $%d AND scope = ANY($%d::text[]) AND NOT is_archived\n\t\t   AND ", u.idIdx, u.scopeIdx) + notServerHeldSQL + u.pinSQL()
 }
 
 // pinSQL is the ExpectUpdatedAt condition of the statement, "" without a pin.
@@ -134,7 +135,7 @@ func lockBatchUpdate(ctx context.Context, tx pgx.Tx, u *blockUpdate, held []stri
 		args := append(slices.Clone(u.args), held)
 		err = tx.QueryRow(ctx, fmt.Sprintf(
 			`SELECT id::text, scope, category, title, %s FROM context_blocks
-			  WHERE id = $%d AND scope = ANY($%d::text[]) AND NOT is_archived AND `+notDerivedSQL+`%s AND scope = ANY($%d::text[])
+			  WHERE id = $%d AND scope = ANY($%d::text[]) AND NOT is_archived AND `+notServerHeldSQL+`%s AND scope = ANY($%d::text[])
 			  FOR NO KEY UPDATE`,
 			u.changedSQL(), u.idIdx, u.scopeIdx, u.pinSQL(), len(args)), args...,
 		).Scan(&rowID, &ident.scope, &ident.category, &ident.title, &changed)
@@ -147,7 +148,7 @@ func lockBatchUpdate(ctx context.Context, tx pgx.Tx, u *blockUpdate, held []stri
 		}
 		err = tx.QueryRow(ctx,
 			`SELECT id::text, scope, category, title, content, sensitivity FROM context_blocks
-			  WHERE id = $1 AND scope = ANY($2::text[]) AND NOT is_archived AND `+notDerivedSQL+pin+` AND scope = ANY($3::text[])
+			  WHERE id = $1 AND scope = ANY($2::text[]) AND NOT is_archived AND `+notServerHeldSQL+pin+` AND scope = ANY($3::text[])
 			  FOR NO KEY UPDATE`, args...,
 		).Scan(&rowID, &ident.scope, &ident.category, &ident.title, &content, &sens)
 	}
@@ -200,8 +201,8 @@ func lockBatchUpdate(ctx context.Context, tx pgx.Tx, u *blockUpdate, held []stri
 
 // batchUpdateMiss is the reason an update item's lock found no row, read in
 // the batch's transaction: no live block of the write scopes
-// (ErrBlockNotFound), a derivative (ErrProvenanceProtected, UpdateBlock's
-// answer), a block another transaction moved out of the scopes the batch
+// (ErrBlockNotFound), a derivative or a block held from a pack as untrusted
+// (ErrProvenanceProtected and ErrPackProtected, UpdateBlock's answers), a block another transaction moved out of the scopes the batch
 // locked for it (a scopesToLockError naming the scope it is in now: the batch
 // runs again and locks that scope too, in order), or a confirmed card's block
 // at another updated_at (ErrBlockChanged). A live, writable block found in a
@@ -214,19 +215,19 @@ func lockBatchUpdate(ctx context.Context, tx pgx.Tx, u *blockUpdate, held []stri
 // block has left (issue #369).
 func batchUpdateMiss(ctx context.Context, tx pgx.Tx, u *blockUpdate, held []string) error {
 	var scope string
-	var notDerived bool
+	var notDerived, packHeld bool
 	var updatedAt time.Time
 	err := tx.QueryRow(ctx,
-		`SELECT scope, `+notDerivedSQL+`, updated_at FROM context_blocks
+		`SELECT scope, `+notDerivedSQL+`, `+packHeldSQL+`, updated_at FROM context_blocks
 		  WHERE id = $1 AND scope = ANY($2::text[]) AND NOT is_archived`,
-		u.id, u.writeScopes).Scan(&scope, &notDerived, &updatedAt)
+		u.id, u.writeScopes).Scan(&scope, &notDerived, &packHeld, &updatedAt)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return ErrBlockNotFound
 	case err != nil:
 		return fmt.Errorf("store: upsert block batch: update target: %w", err)
-	case !notDerived:
-		return ErrProvenanceProtected
+	case !notDerived || packHeld:
+		return serverHeldReason(!notDerived, packHeld)
 	case !slices.Contains(held, scope):
 		return &scopesToLockError{scopes: append([]string{scope}, held...)}
 	case u.data.ExpectUpdatedAt != nil && !updatedAt.Equal(*u.data.ExpectUpdatedAt):

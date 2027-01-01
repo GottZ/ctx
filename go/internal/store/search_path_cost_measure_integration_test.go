@@ -38,6 +38,7 @@ func TestFunctionSearchPathCost(t *testing.T) {
 		t.Skip("measurement; set CTX_SEARCHPATH_MEASURE=1")
 	}
 	pool := testdb.SetupTestDBUpTo(t, 180) // the measurement of 179 includes mark_guard_dirty(), dropped by 181 (issue #341)
+	testdb.StoreColumns(t, pool)
 	ctx := context.Background()
 	const seed = 10000
 	if _, err := pool.Exec(ctx, `

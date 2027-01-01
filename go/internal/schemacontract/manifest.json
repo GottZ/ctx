@@ -1,9 +1,9 @@
 {
   "manifest_version": 1,
   "generated_against": {
-    "migration_max": 218,
-    "migration_count": 106,
-    "migration_chain_sha256": "2fc5fe3f4282fa5763a7ce4408432a55d21bc56f544988b1f26d057f08a1e4e2",
+    "migration_max": 219,
+    "migration_count": 107,
+    "migration_chain_sha256": "5dcbe5c90035327c9bb70a6681d1026a123c0ad321e9d7486ea1eca5760f06af",
     "pg_major": 18,
     "image": "pgvector-timescaledb:pg18"
   },
@@ -1125,6 +1125,12 @@
           "not_null": true,
           "default": "false",
           "storage": "p"
+        },
+        {
+          "name": "pack",
+          "type": "jsonb",
+          "not_null": false,
+          "storage": "x"
         }
       ],
       "row_security": false
@@ -8500,6 +8506,9 @@
     "context_blocks_fulltext()": {
       "src_hash": "14475d5dcc5558fd31d2aeec963a26ebab9d54a3e83b25fdca952128a6499c3f"
     },
+    "context_blocks_pack()": {
+      "src_hash": "810c4f27826f868ce04068670ab1224457424e479a20c778ef1b9804b84ebe57"
+    },
     "context_blocks_retype()": {
       "src_hash": "9d26418f2f8cc8ba4e662c06c91901c1a91e7ca83d8d687f96a03717b9221278"
     },
@@ -8637,6 +8646,9 @@
     },
     "context_block_types.trg_block_types_notify": {
       "def_hash": "bcdb355eb429d68b7c32db9216e0cf4c4e8210aa82bc6cc550b13b0f9591da23"
+    },
+    "context_blocks.trg_block_a_pack": {
+      "def_hash": "81b779246076465b9f0249d6b08d49c011ca18ac9b28b8462249480c34b6e9ac"
     },
     "context_blocks.trg_block_counts_del": {
       "def_hash": "73325d94effceb9bdc205988c074d0b424bda66ab64455134f7833a0c878b53e"

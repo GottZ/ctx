@@ -682,6 +682,7 @@ Not read: chunk indexes of a hypertable (schema `_timescaledb_internal`; the `_c
 - `pg_restore` loads `context_blocks` before `context_block_types` and `context_tenant_scopes`. The trigger marks `embed_excluded` against a registry that is still empty, so every block of a never-embedded type (`checkpoint`, `system-meta`, …) first gets `false`; loading the registry queues those names, and the scheduler's embed-excluded reconcile (every 30 s) marks the blocks. Until it has run, the embed pick filters them row by row — a cost, not an embedding.
 - The `COPY` of `context_embed_excluded_queue` fails with a duplicate key when the dump holds a queued entry that loading the registry queued again; `pg_restore` goes on and ends with `errors ignored on restore: 1` (exit 1). Nothing pending is lost: the registry's triggers have queued every name its rows decide. To get exit 0, leave that table's data out (`pg_restore -l` to a list file, comment out its `TABLE DATA` line, restore with `-L`).
 - The block counters count every restored block twice: the dumped `context_block_counts` and `context_block_count_deltas` plus the deltas the triggers append. `stats`, `guard-stats` and `list-categories` show double numbers until `ctx manage stats-reconcile` runs ([Migration 170](#migration-170-block-counters-behind-stats-guard-stats-and-list-categories); the scheduler's next pass comes when its interval since the last one in the dump has passed, [Migration 214](#migration-214-an-arm-knows-across-a-restart-when-it-last-ran)). Leaving the data of both tables out instead keeps only the triggers' deltas, which are exact.
+- `trg_block_a_pack` (migration 219) sets the pack mark of every restored block to `NULL`, and nothing reports it: a block that was held keeps the type `pack` and can be written by clients again. Restore with `--disable-triggers` to keep the marks (not part of the test named above).
 - The audit triggers write one `context_settings_audit` row per restored row of an audited table (settings, secrets, block types, backends, keys, …) next to the restored history (21 → 34 rows in the test): the audit log shows the restore as writes.
 - `context_llm_log` and `context_pending_writes` are TimescaleDB hypertables: their rows sit in chunk tables outside `public`. A dump limited to `public` carries none of them, and a data-only restore of a dump of the whole database fails on every chunk (`relation "_timescaledb_internal._hyper_…" does not exist`) — with or without triggers, the LLM log and the pending writes do not come back this way, and the usage rollup trigger never fires for them. Restoring them follows TimescaleDB's own procedure.
 
@@ -4608,6 +4609,46 @@ COMMIT;
 ```
 
 A release that embeds 218 and boots after that applies the file as an upgrade: the row says `false`, also on a database that was installed with the key on. Set the key there to keep it on.
+
+### Migration 219: the mark of a block from a pack, and the block type `pack`
+
+Part of the knowledge packs ([API, "Blocks from a pack"](api.md)). Migration 219 adds what the store keeps for a pack import, before the import itself exists: the nullable column `context_blocks.pack` (the mark: which pack a block came from, at which of the two levels `untrusted` and `trusted`, and two hashes), the trigger `trg_block_a_pack`, and one registry row, the type `pack` (its twin is compiled into `internal/blocktype/builtin.go`). Nothing in this release writes the mark, so after the upgrade no block carries one and no block is of the type.
+
+**What it touches.** `ALTER TABLE context_blocks ADD COLUMN pack JSONB`, without a default: a change of the catalog under `ACCESS EXCLUSIVE`, which rewrites and reads no row (`TestMigration219` compares `ctid` and `xmin` of every block before and after). `CREATE TRIGGER` on the same table. Then one `INSERT … ON CONFLICT (name, scope) DO NOTHING` into `context_block_types`, with the locks and the audit row of [migration 196](#migration-196-the-block-type-session-digest-for-session-digests-and-facts). `lock_timeout = '3s'`: beside a long transaction on `context_blocks` the file gives up with `55P03`, and the next start applies it. A running `pg_dump` is such a transaction, as for every file that alters the table. Run again, it changes nothing.
+
+**The trigger runs on every insert of a block** and on an update that names `pack` or `type_name`, before the other row triggers. For a statement that is not the import's it sets the mark to what the row held (nothing, on an insert) and returns. The import says who it is with `ctx.pack_writer = 'on'`, set for its transaction only; a role that can set it can already write the table. A row whose mark holds it as untrusted is given the type `pack`: on an insert and for a statement that is not the import's the trigger sets it, while an `UPDATE` of the import that leaves such a row another type is refused (`23514`, `ck_context_blocks_pack_type`), so that the import names `type_name` itself and the triggers on that column (`embed_excluded`) run.
+
+**A row named `pack` from before the upgrade.** `ON CONFLICT DO NOTHING` keeps a `_global` row of that name an operator created, and a tenant's own row of that name stays too. The file then ends with a WARNING that names the scopes. A block an import later holds as untrusted takes the type of that name, so such a row decides how it is ranked and whether guard and dream see it. The framing does not depend on the row: a held block is marked `untrusted` by its mark on a read by id, in the rows of `search` and `recent` and in the sources of a query, and the derived layer counts it as an untrusted source. Compare the row with the shipped one (`ctx types get pack`) before importing a pack.
+
+**Rolling deploy and older binaries.** An older release names neither the column nor the type. Beside this schema it writes blocks as before, and the trigger leaves them without a mark. Its schema contract reports `_migrations:219` without an embedded file, the column, the function and the trigger: in `contract.mode` `enforce` it does not start here before the way back below, in `warn` it logs them. This was not run against the release before; what was run is the way back and the second apply below.
+
+**Way back** (`TestMigration219`). To take the schema back to 218, stop every instance of a release that embeds 219, then run this with `psql -v ON_ERROR_STOP=1`. It refuses while a block carries a mark: a release that imports packs has then written one, and dropping the column would leave its blocks of the type `pack` without the row that frames them.
+
+```sql
+BEGIN;
+SET LOCAL lock_timeout = '3s';
+DO $$
+DECLARE
+    marked BOOLEAN := false;
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_attribute
+                WHERE attrelid = 'public.context_blocks'::regclass AND attname = 'pack' AND NOT attisdropped) THEN
+        EXECUTE 'SELECT EXISTS (SELECT 1 FROM context_blocks WHERE pack IS NOT NULL)' INTO marked;
+    END IF;
+    IF marked THEN
+        RAISE EXCEPTION 'blocks carry a pack mark: remove the imported packs first';
+    END IF;
+END
+$$;
+DROP TRIGGER IF EXISTS trg_block_a_pack ON context_blocks;
+DROP FUNCTION IF EXISTS context_blocks_pack();
+ALTER TABLE context_blocks DROP COLUMN IF EXISTS pack;
+DELETE FROM context_block_types WHERE name = 'pack' AND scope = '_global' AND builtin;
+DELETE FROM _migrations WHERE version = 219;
+COMMIT;
+```
+
+A release that embeds 219 and boots after that applies the file again.
 
 ### `graph_overview.csr_loader`: the rebuild's input substrate
 

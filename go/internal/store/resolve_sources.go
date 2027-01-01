@@ -176,7 +176,8 @@ const resolveFoundSQL = `
 	       content,
 	       sensitivity,
 	       COALESCE(type_name, ''),
-	       COALESCE(metadata->'` + derived.MetadataKey + `'->>'stratum', '0')::int
+	       COALESCE(metadata->'` + derived.MetadataKey + `'->>'stratum', '0')::int,
+	       ` + packHeldSQL + `
 	  FROM context_blocks
 	 WHERE id = ANY($1::uuid[])
 	   AND NOT is_archived
@@ -299,11 +300,14 @@ func (s *SourceSet) readFound(ctx context.Context, q pgxdb.Querier, set *blockty
 		var id string
 		var info sourceInfo
 		var stratum int
-		if err := rows.Scan(&id, &info.title, &info.content, &info.sensitivity, &info.typeName, &stratum); err != nil {
+		var held bool
+		if err := rows.Scan(&id, &info.title, &info.content, &info.sensitivity, &info.typeName, &stratum, &held); err != nil {
 			return fmt.Errorf("store: resolve sources: scan source: %w", err)
 		}
 		info.stratum = derived.Stratum(stratum)
-		info.untrusted = set.IsUntrusted(info.typeName)
+		// A source a pack mark holds as untrusted is foreign text whatever
+		// the row of its type says (migration 219).
+		info.untrusted = held || set.IsUntrusted(info.typeName)
 		s.found[id] = info
 	}
 	if err := rows.Err(); err != nil {

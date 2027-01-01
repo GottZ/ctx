@@ -187,6 +187,7 @@ func TestMigration215(t *testing.T) {
 
 	t.Run("a store with full lists", func(t *testing.T) {
 		pool := testdb.SetupTestDBUpTo(t, 214)
+		testdb.StoreColumns(t, pool)
 		m212Exec(t, pool, `CREATE EXTENSION IF NOT EXISTS pageinspect`)
 		stored := ftFill(t, pool, 0)
 		if err := store.RunMigrations(ctx, pool); err != nil {
@@ -237,6 +238,7 @@ func TestMigration215(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pool := testdb.SetupTestDBUpTo(t, 214)
+			testdb.StoreColumns(t, pool)
 			m212Exec(t, pool, tc.before...)
 			if err := store.RunMigrations(ctx, pool); err != nil {
 				t.Fatal(err)
@@ -249,6 +251,7 @@ func TestMigration215(t *testing.T) {
 
 	t.Run("the server's lower limit stays", func(t *testing.T) {
 		pool := testdb.SetupTestDBUpTo(t, 214)
+		testdb.StoreColumns(t, pool)
 		m212Exec(t, pool, `DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET gin_pending_list_limit = ''512kB''', current_database()); END $$`)
 		pool.Reset() // the setting is a new session's
 		if err := store.RunMigrations(ctx, pool); err != nil {
@@ -272,6 +275,7 @@ func TestMigration215BesideOthers(t *testing.T) {
 	start := func(t *testing.T, stmts ...string) (*pgxpool.Pool, func(sql string) error) {
 		t.Helper()
 		pool := testdb.SetupTestDBUpTo(t, 214)
+		testdb.StoreColumns(t, pool)
 		conn, err := pool.Acquire(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -300,7 +304,9 @@ func TestMigration215BesideOthers(t *testing.T) {
 		pool, _ := start(t, `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`, `LOCK TABLE context_blocks IN ACCESS SHARE MODE`,
 			`COPY context_blocks (id, title) TO STDOUT`)
 		began := time.Now()
-		if err := store.RunMigrations(ctx, pool); err != nil {
+		// This file alone: a later one that adds a column to context_blocks
+		// (219) waits for a dump, as any ALTER TABLE does.
+		if err := store.RunMigrationsUpTo(ctx, pool, 215); err != nil {
 			t.Fatal(err)
 		}
 		if took := time.Since(began); took > time.Second || !bounded(t, pool) {
@@ -339,6 +345,7 @@ func TestMigration215BesideOthers(t *testing.T) {
 
 	t.Run("an autovacuum", func(t *testing.T) {
 		pool := testdb.SetupTestDBUpTo(t, 214)
+		testdb.StoreColumns(t, pool)
 		// One page, then a pause: it runs for as long as the test does.
 		m212Exec(t, pool,
 			`INSERT INTO context_blocks (category, title, content, scope, type_name, metadata) SELECT 'c', 'v ' || g, 'x', 'private', 'checkpoint', jsonb_build_object('pad', repeat(md5(g::text), 20)) FROM generate_series(1, 4000) g`,

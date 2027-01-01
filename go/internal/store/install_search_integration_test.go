@@ -126,7 +126,11 @@ func TestSearchInstallDefault(t *testing.T) {
 			return rows, audit
 		}
 		rows, audit := state()
-		migrate(t, pool)
+		// This file alone: a later one that ships a block type (219) writes
+		// that row's history, which is not a change to what was chosen here.
+		if err := store.RunMigrationsUpTo(ctx, pool, 218); err != nil {
+			t.Fatalf("RunMigrationsUpTo 218: %v", err)
+		}
 		if gotRows, gotAudit := state(); gotRows != rows || gotAudit != audit {
 			t.Errorf("the upgrade changed what an operator chose:\nrows  %s\nwant  %s\naudit %s\nwant  %s", gotRows, rows, gotAudit, audit)
 		}

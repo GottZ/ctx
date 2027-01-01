@@ -714,7 +714,14 @@ func TestPackExportMovesItsDeadline_Integration(t *testing.T) {
 	type span struct{ from, until time.Time }
 	released := make(chan span, 1)
 	go func() {
-		<-began
+		select {
+		case <-began:
+		case <-time.After(time.Minute):
+			// No deadline at all: let the export go, or it waits for good.
+			_ = tx.Rollback(context.Background())
+			released <- span{}
+			return
+		}
 		from := time.Now()
 		time.Sleep(held)
 		until := time.Now()
@@ -723,6 +730,9 @@ func TestPackExportMovesItsDeadline_Integration(t *testing.T) {
 	}()
 	rec = export(began)
 	wait := <-released
+	if wait.from.IsZero() {
+		t.Fatal("the export set no deadline in a minute")
+	}
 	// While it waited the deadline was never left alone for a window.
 	last, moved := wait.from, 0
 	for _, at := range rec.sets() {

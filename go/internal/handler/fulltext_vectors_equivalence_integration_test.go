@@ -80,6 +80,7 @@ func TestSearchFullTextSameAcrossMigration178(t *testing.T) {
 		t.Skip("integration test")
 	}
 	before := testdb.SetupTestDBUpTo(t, 177)
+	testdb.StoreColumns(t, before)
 	after := testdb.SetupTestDB(t)
 	fulltextFixture(t, before)
 	fulltextFixture(t, after)
