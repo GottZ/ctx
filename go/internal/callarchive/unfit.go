@@ -21,7 +21,7 @@ type UnfitFile struct {
 // of its files (cold.CopyOrders).
 type OrderCopies struct {
 	// At is when the orders of the catalog were counted: at each run of the janitor, and
-	// behind each deletion of this instance.
+	// behind each deletion of this instance when it copies the orders (record.OrdersGiven).
 	At     time.Time `json:"at"`
 	Orders int64     `json:"orders"`
 	// NotCopied are those of them that are not known to be in the directory as the catalog

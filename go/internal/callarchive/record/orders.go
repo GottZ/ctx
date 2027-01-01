@@ -36,12 +36,22 @@ func CopiesOrders() bool {
 // OrdersGiven says that a deletion of this instance has ended, whatever came of it: its
 // orders are counted, and the janitor's loop copies them when it comes to it. It waits for
 // neither, so no deletion does.
+//
+// The request does not end the count, and nobody waits for it. So a database that does not
+// answer would have it keep a connection for good, and a ctxd that ends waits for that one
+// before its pool is closed. It has as long as the insert of a row of the archive, which the
+// end of ctxd allows for as well (Settle), its turn behind another count included. One that
+// was cut off says so in the status, until the count of the loop that the deletion wakes.
 func OrdersGiven(ctx context.Context) {
 	if !CopiesOrders() {
 		return
 	}
 	r := current.Load()
-	go r.countOrders(context.WithoutCancel(ctx)) // the loop can be waiting for a directory that does not answer
+	counting, end := context.WithTimeout(context.WithoutCancel(ctx), r.opts.InsertTimeout)
+	go func() { // the loop can be waiting for a directory that does not answer
+		defer end()
+		r.countOrders(counting)
+	}()
 	select {
 	case r.ordersGiven <- struct{}{}:
 	default: // the loop has not come to the last one, and will find this one with it
