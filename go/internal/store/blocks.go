@@ -4171,8 +4171,7 @@ func keepVerdictArchive(ctx context.Context, pool *pgxpool.Pool, id string, writ
 	err = pgxdb.Write(ctx, pool, pgxdb.At("store: guard resolve keep (verdict archive)"), func(tx pgx.Tx) error {
 		var scope string
 		if err := tx.QueryRow(ctx, `SELECT scope FROM context_blocks
-			WHERE id = $1::uuid AND scope = ANY($2::text[]) AND is_archived AND guard_status = '`+GuardStatusArchivedVerdict+`'
-			  AND NOT `+packHeldSQL,
+			WHERE id = $1::uuid AND scope = ANY($2::text[]) AND is_archived AND guard_status = '`+GuardStatusArchivedVerdict+`'`,
 			id, writeScopes).Scan(&scope); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return pgxdb.ErrRollback
@@ -4201,11 +4200,15 @@ func keepVerdictArchive(ctx context.Context, pool *pgxpool.Pool, id string, writ
 			return err
 		}
 		targets := slices.DeleteFunc(locked, func(x string) bool { return x == id })
+		// Not one an import holds from a pack as untrusted (migration 219):
+		// decided here, on the row this statement locks, so an import that
+		// takes the block over meanwhile is seen.
 		err = tx.QueryRow(ctx, `UPDATE context_blocks SET is_archived = false, guard_status = 'active',
 				metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
 					'guard_resolved_at', now()::text, 'guard_resolution', 'keep'),
 				updated_at = now()
 			WHERE id = $1::uuid AND scope = $2 AND is_archived AND guard_status = '`+GuardStatusArchivedVerdict+`'
+			  AND NOT `+packHeldSQL+`
 			RETURNING id, title, category, scope, guard_status, created_at, updated_at`, id, scope).Scan(dest...)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return pgxdb.ErrRollback

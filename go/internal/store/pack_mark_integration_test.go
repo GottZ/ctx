@@ -400,6 +400,22 @@ func TestPackMarkHeldBlockIsNotClientWritable_Integration(t *testing.T) {
 		_, err := store.GuardResolve(ctx, pool, held, "keep", scopes)
 		refused(t, err)
 	})
+	t.Run("guard resolve keep does not bring back one the verdict archived", func(t *testing.T) {
+		gone := pmBlock(t, pool, "held, archived by the verdict", "knowledge", store.PackUntrusted)
+		if _, err := pool.Exec(ctx, `UPDATE context_blocks SET is_archived = true, guard_status = $2 WHERE id = $1::uuid`,
+			gone, store.GuardStatusArchivedVerdict); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := store.GuardResolve(ctx, pool, gone, "keep", scopes); b != nil || err != nil {
+			t.Errorf("keep = %+v, %v; want the miss of an id that is not live", b, err)
+		}
+		if _, skipped, err := store.GuardResolveBatch(ctx, pool, []string{gone}, "keep", scopes); err != nil || len(skipped) != 1 || skipped[0].Reason != "pack_protected" {
+			t.Errorf("keep of a list: skipped %v, %v", skipped, err)
+		}
+		if got := pmRead(t, pool, gone); !got.archived {
+			t.Error("keep brought back a block held from a pack")
+		}
+	})
 	t.Run("guard resolve retry", func(t *testing.T) {
 		_, err := store.GuardResolve(ctx, pool, held, store.GuardResolutionRetry, scopes)
 		refused(t, err)
