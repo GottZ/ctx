@@ -276,12 +276,16 @@ type Recorder struct {
 	jmu    sync.Mutex
 	jstats janitorStats
 	// copied is what the last copying of the erasure orders found in the directory, under
-	// jmu; ordersGiven wakes the janitor's loop for the next one, orderCount serializes the
-	// counts, and copyFailed is that the log has a failure, of the janitor's loop.
+	// jmu; ordersGiven wakes the janitor's loop for the next one, and copyFailed is that the
+	// log has a failure, of the janitor's loop. orderCount is held by the count of the orders
+	// that runs; ordersAsked numbers the counts as they were asked for, and ordersSaid is the
+	// number of the one that the status has, both under jmu.
 	copied      CopiedOrders
 	ordersGiven chan struct{}
-	orderCount  sync.Mutex
 	copyFailed  bool
+	orderCount  chan struct{}
+	ordersAsked int64
+	ordersSaid  int64
 	// janitorRun serializes janitor runs. measureRun holds the measurement
 	// that runs, the janitor's or the writer's first (ensureMeasured), one at
 	// a time; chunkCache holds the per-pipeline sums of the chunks a run
@@ -336,6 +340,7 @@ func New(opts Options) *Recorder {
 	r.copies.live = map[*tapAttempt]struct{}{}
 	r.parking.groups = map[string]*parkedGroup{}
 	r.ordersGiven = make(chan struct{}, 1)
+	r.orderCount = make(chan struct{}, 1)
 	return r
 }
 

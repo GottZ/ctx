@@ -227,7 +227,7 @@ func TestTheServerCopiesTheOrders(t *testing.T) {
 	for n := int64(1); n < 3; n++ {
 		keepUntil(t, "the orders are copied", func() bool {
 			o := record.Installed().Stats().OrderCopies
-			return o != nil && o.Orders == n && o.NotCopied != nil && *o.NotCopied == 0
+			return o != nil && o.Orders != nil && *o.Orders == n && o.NotCopied != nil && *o.NotCopied == 0
 		})
 		if files, err := filepath.Glob(filepath.Join(dir, "*.ctxord")); err != nil || int64(len(files)) != n {
 			t.Errorf("%d orders, and the directory has %q (%v)", n, files, err)

@@ -41,7 +41,8 @@ func CopiesOrders() bool {
 // answer would have it keep a connection for good, and a ctxd that ends waits for that one
 // before its pool is closed. It has as long as the insert of a row of the archive, which the
 // end of ctxd allows for as well (Settle), its turn behind another count included. One that
-// was cut off says so in the status, until the count of the loop that the deletion wakes.
+// was cut off says so in the status, until the next count: that of the loop, which the
+// deletion wakes, at the latest.
 func OrdersGiven(ctx context.Context) {
 	if !CopiesOrders() {
 		return
@@ -100,45 +101,77 @@ func (r *Recorder) copyOrders(ctx context.Context) {
 	r.countOrders(ctx)
 }
 
-// countOrders counts the orders of the catalog against what is known to be copied. One
-// count at a time: the last one that began is the one that stays.
+// countOrders counts the orders of the catalog against what is known to be copied, and the
+// status has it. One count runs at a time, and the last one that was asked for stays. That
+// holds for one whose time was up while it waited behind another one as well: the status then
+// says that nothing is known. What the other one finds can be from before the deletion that
+// this one was asked for, so the other one does not say it, and counts again.
 func (r *Recorder) countOrders(ctx context.Context) {
-	pool := r.opts.Pool
-	if pool == nil {
+	if r.opts.Pool == nil {
 		return
 	}
-	r.orderCount.Lock()
-	defer r.orderCount.Unlock()
-	var c *callarchive.OrderCopies
-	defer func() {
-		r.jmu.Lock()
-		r.jstats.orderCopies = c
-		r.jmu.Unlock()
-	}()
+	asked := r.askCount()
+	select {
+	case r.orderCount <- struct{}{}:
+		defer func() { <-r.orderCount }()
+	case <-ctx.Done():
+		r.sayOrders(asked, uncounted(fmt.Errorf("another count has not ended: %w", ctx.Err())))
+		return
+	}
+	for !r.sayOrders(asked, r.orderCopies(ctx)) && ctx.Err() == nil {
+		asked = r.askCount()
+	}
+}
+
+func (r *Recorder) askCount() int64 {
+	r.jmu.Lock()
+	defer r.jmu.Unlock()
+	r.ordersAsked++
+	return r.ordersAsked
+}
+
+// sayOrders has c in the status, unless that is of a count that was asked for later.
+func (r *Recorder) sayOrders(asked int64, c *callarchive.OrderCopies) bool {
+	r.jmu.Lock()
+	defer r.jmu.Unlock()
+	if asked < r.ordersSaid {
+		return false
+	}
+	r.ordersSaid, r.jstats.orderCopies = asked, c
+	return true
+}
+
+// uncounted is the status when the orders could not be counted: there is no number.
+func uncounted(err error) *callarchive.OrderCopies {
+	return &callarchive.OrderCopies{At: time.Now().UTC(), Error: fmt.Sprintf("the orders could not be counted: %v", err)}
+}
+
+// orderCopies counts. nil: no instance is known to have a directory for the orders, and the
+// status does not speak of them.
+func (r *Recorder) orderCopies(ctx context.Context) *callarchive.OrderCopies {
+	r.jmu.Lock()
+	known := r.copied
+	r.jmu.Unlock()
 	if r.opts.CopyOrders == nil {
-		some, err := store.ArchiveFilesHaveAPlace(ctx, pool)
+		some, err := store.ArchiveFilesHaveAPlace(ctx, r.opts.Pool)
 		if err != nil {
 			slog.Warn("call archive: whether an instance has a directory for the archive's files could not be read", "error", err)
 		}
 		if err != nil || !some {
-			return // no instance has one that is known, and the status does not speak of it
+			return nil
 		}
-		c = &callarchive.OrderCopies{Error: noDirectory}
+		known = CopiedOrders{Error: noDirectory}
 		if r.opts.Directory != "" {
-			c.Error = noCopying
-		}
-		if c.Orders, _, err = store.CountArchiveOrders(ctx, pool, 0, nil); err != nil {
-			c.Error = fmt.Sprintf("the orders could not be counted: %v", err)
-		}
-	} else {
-		r.jmu.Lock()
-		known := r.copied
-		r.jmu.Unlock()
-		c = &callarchive.OrderCopies{Error: known.Error}
-		all, missing, err := store.CountArchiveOrders(ctx, pool, known.Orders, known.Incomplete)
-		if c.Orders, c.NotCopied = all, &missing; err != nil {
-			c.NotCopied, c.Error = nil, fmt.Sprintf("the orders could not be counted: %v", err)
+			known.Error = noCopying
 		}
 	}
-	c.At = time.Now().UTC()
+	all, missing, err := store.CountArchiveOrders(ctx, r.opts.Pool, known.Orders, known.Incomplete)
+	if err != nil {
+		return uncounted(err)
+	}
+	c := &callarchive.OrderCopies{At: time.Now().UTC(), Orders: &all, Error: known.Error}
+	if r.opts.CopyOrders != nil {
+		c.NotCopied = &missing
+	}
+	return c
 }
