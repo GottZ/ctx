@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -263,5 +264,65 @@ func TestCallArchiveStoreRetire(t *testing.T) {
 	}
 	if code, _ := call("/mnt/x"); code != http.StatusConflict {
 		t.Errorf("asked again: %d", code)
+	}
+}
+
+// TestCallArchiveStoreRetireWhileThePlacesAreHeld: a transaction that has written to the
+// table of the places and is still open keeps the command from it for longer than it waits.
+// The answer says so and to ask again, and nothing is retired. Once that one is over, the
+// same request retires the place.
+func TestCallArchiveStoreRetireWhileThePlacesAreHeld(t *testing.T) {
+	pool := testdb.SetupTestDB(t)
+	ctx, stop := context.WithTimeout(context.Background(), 4*callarchive.LockWait)
+	defer stop()
+	h := NewManageHandler(pool, nil, nil, nil, nil, nil, nil, nil)
+	if err := store.IntendArchiveStore(ctx, pool, "/mnt/x"); err != nil {
+		t.Fatal(err)
+	}
+	holder, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Rollback(context.Background()) }()
+	if _, err := holder.Exec(ctx, `INSERT INTO context_call_archive_stores (id, place) VALUES (gen_random_uuid(), '/mnt/y')`); err != nil {
+		t.Fatal(err)
+	}
+	var log bytes.Buffer
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	t.Cleanup(func() { slog.SetDefault(before) })
+	call := func(ctx context.Context) (int, map[string]any) {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, "/api/manage", strings.NewReader(`{"action":"call-archive-store-retire","data":{"place":"/mnt/x"}}`))
+		rec := httptest.NewRecorder()
+		h.HandleManage(rec, r.WithContext(context.WithValue(ctx, authResultKey, &auth.AuthResult{IsValid: true, IsAdmin: true, HomeScope: "_global"})))
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("%v: %s", err, rec.Body)
+		}
+		return rec.Code, body
+	}
+	// The wait that ends with the request says nothing about the places.
+	brief, end := context.WithTimeout(ctx, callarchive.LockWait/2)
+	defer end()
+	if code, body := call(brief); code != http.StatusInternalServerError {
+		t.Errorf("a request that ends before the wait does: %d %v", code, body)
+	}
+	code, body := call(ctx)
+	if _, used := body["in_use"]; code != http.StatusConflict || body["success"] != false || used || body["error"] != "something holds the catalog's places: ask again when it is done" {
+		t.Errorf("while the places are held: %d %v", code, body)
+	}
+	if !strings.Contains(log.String(), "SQLSTATE 55P03") {
+		t.Errorf("the log does not say what was waited for: %s", log.String())
+	}
+	var retired int
+	if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM context_call_archive_stores WHERE retired_at IS NOT NULL`).Scan(&retired); err != nil || retired != 0 {
+		t.Errorf("%d places are retired (%v), want none", retired, err)
+	}
+	if err := holder.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := call(ctx); code != http.StatusOK || body["success"] != true || body["place"] != "/mnt/x" || body["retired_at"] == nil {
+		t.Errorf("once they are not: %d %v", code, body)
 	}
 }

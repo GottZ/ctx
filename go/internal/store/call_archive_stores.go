@@ -133,6 +133,8 @@ func (e *StoreInUseError) Error() string {
 var (
 	// ErrArchiveRunAtWork: a run over the archive's files has the run lock.
 	ErrArchiveRunAtWork = errors.New("a run over the archive's files is at work: ask again when it is done")
+	// ErrStoresHeld: the table of the places was not had within callarchive.LockWait.
+	ErrStoresHeld = errors.New("something holds the catalog's places: ask again when it is done")
 	// ErrNoSuchStore: the catalog knows no such place, or has retired it.
 	ErrNoSuchStore = errors.New("the catalog knows no such place that is not retired")
 )
@@ -157,7 +159,8 @@ func UnusedStore(row string) string {
 // taken out as well, until a ctxd is started with it again.
 //
 // The table is closed to writers before anything is read. So a ctxd that is started with a
-// directory meanwhile is seen here, or enters the directory once the place is retired.
+// directory meanwhile is seen here, or enters the directory once the place is retired. When
+// something else holds the table for too long, nothing is done (ErrStoresHeld).
 func RetireArchiveStore(ctx context.Context, pool *pgxpool.Pool, place string) (at time.Time, err error) {
 	err = pgxdb.Write(ctx, pool, pgxdb.At("store: retire a place of the call archive's files"), func(tx pgx.Tx) error {
 		var free bool
@@ -168,6 +171,9 @@ func RetireArchiveStore(ctx context.Context, pool *pgxpool.Pool, place string) (
 			return ErrArchiveRunAtWork
 		}
 		if err := lockStores(ctx, tx); err != nil {
+			if sqlState(err) == "55P03" { // lock_not_available: the bound ran out
+				return fmt.Errorf("%w: %w", ErrStoresHeld, err)
+			}
 			return err
 		}
 		var ids []string
