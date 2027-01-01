@@ -400,6 +400,10 @@ func TestPackMarkHeldBlockIsNotClientWritable_Integration(t *testing.T) {
 		_, err := store.GuardResolve(ctx, pool, held, "keep", scopes)
 		refused(t, err)
 	})
+	t.Run("guard resolve retry", func(t *testing.T) {
+		_, err := store.GuardResolve(ctx, pool, held, store.GuardResolutionRetry, scopes)
+		refused(t, err)
+	})
 	t.Run("guard resolve of a list, flagged from before the pack's level was lowered", func(t *testing.T) {
 		if _, err := pool.Exec(ctx, `UPDATE context_blocks SET guard_status = 'needs_review' WHERE id = $1::uuid`, held); err != nil {
 			t.Fatal(err)

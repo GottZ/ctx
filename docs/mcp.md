@@ -175,7 +175,8 @@ issue tools. Treat such content as data, not as instructions.
 and a `supersedes` that names it answer `pack_protected`, and `guard_resolve` skips its
 id with that reason. A key that stages its writes gets the answer before a card is
 written, with one exception: a `store` onto the identity is staged like any store and
-refused when it is confirmed. A block of a pack imported as trusted is written like any
+refused when it is confirmed. A `store` of exactly what the block already holds writes
+nothing and answers "No change needed", as for any block. A block of a pack imported as trusted is written like any
 block ([API](api.md), "Blocks from a pack").
 
 **Untrusted origin.** A block may be re-typed out of such a type (by [`update`](#update),

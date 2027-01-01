@@ -4073,9 +4073,18 @@ func GetGuardStats(ctx context.Context, pool *pgxpool.Pool, readScopes []string)
 // supersedes state and stays one statement on one row.
 func GuardResolve(ctx context.Context, pool *pgxpool.Pool, id, resolution string, writeScopes []string) (*Block, error) {
 	if resolution == GuardResolutionRetry {
-		resolved, _, err := guardRetryVerdicts(ctx, pool, []string{id}, writeScopes)
-		if err != nil || len(resolved) == 0 {
+		resolved, skipped, err := guardRetryVerdicts(ctx, pool, []string{id}, writeScopes)
+		if err != nil {
 			return nil, err
+		}
+		if len(resolved) == 0 {
+			// One id has one answer: a block held from a pack as untrusted
+			// is refused by name, as archive and keep refuse it, and every
+			// other skip stays the miss it was.
+			if len(skipped) == 1 && skipped[0].Reason == "pack_protected" {
+				return nil, ErrPackProtected
+			}
+			return nil, nil
 		}
 		return &resolved[0], nil
 	}
