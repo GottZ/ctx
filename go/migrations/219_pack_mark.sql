@@ -83,15 +83,26 @@
 --     the owner of the table: it keeps a client's write out, which has no SQL,
 --     and it is no defence against the operator.
 --   - A row whose mark holds it as untrusted gets type_name 'pack', whatever
---     the statement named. It forces and does not refuse, as the draft of this
---     trigger in PR #670 did and for its reason: a refusal would be a 500 in
---     the writers that re-type without knowing the class (the classifier, the
---     issue verbs), and the type is not theirs to change.
+--     a statement that is not the import's named. It forces and does not
+--     refuse, as the draft of this trigger in PR #670 did and for its reason:
+--     a refusal would be a 500 in the writers that re-type without knowing
+--     the class (the classifier, the issue verbs), and the type is not theirs
+--     to change. Such a statement names type_name, or the trigger would not
+--     run for it, so the triggers on that column run too.
+--   - The import's own UPDATE is held to naming the type: one that leaves a
+--     held row another type than 'pack' is refused (23514,
+--     ck_context_blocks_pack_type). PostgreSQL runs a trigger UPDATE OF
+--     type_name only for a statement that names the column, not for one whose
+--     row another trigger re-typed. Were the type forced for an UPDATE that
+--     names only pack, 176 would not run and a block lowered from a type that
+--     is never embedded would stay out of the embedding as a 'pack'. An
+--     INSERT runs every trigger, so there the type is forced.
 --
 -- The name sorts before trg_block_embed_excluded (176) and trg_block_retype
 -- (174). 176 computes embed_excluded from NEW.type_name and has to see the
--- forced type. 174 then finds the type unchanged and records no
--- untrusted_origin, which is right: the block never left its untrusted type.
+-- forced type. 174 finds the type of a held row unchanged where a client
+-- tried to re-type it and records no untrusted_origin, which is right: the
+-- block never left its untrusted type.
 --
 -- The type row. The full config, as 196's: DecodePolicy gives every absent
 -- axis its wide default, and a wide 'pack' would be the opposite of this
@@ -142,6 +153,16 @@ BEGIN
     -- Held as untrusted: of the type pack. Anything but exactly 'trusted'
     -- holds, so a mark written past this trigger is read closed.
     IF NEW.pack IS NOT NULL AND NEW.pack->>'trust' IS DISTINCT FROM 'trusted' THEN
+        -- The import's UPDATE names the type itself. A type this trigger set
+        -- in an UPDATE that did not name type_name would be one the triggers
+        -- on that column (176, 174) never saw: embed_excluded would stay the
+        -- old type's.
+        IF TG_OP = 'UPDATE' AND NEW.type_name IS DISTINCT FROM 'pack'
+           AND current_setting('ctx.pack_writer', true) IS NOT DISTINCT FROM 'on' THEN
+            RAISE EXCEPTION 'block % is held as untrusted by its pack mark and the statement leaves it the type %: the import sets type_name to pack in the same UPDATE', NEW.id, NEW.type_name
+                USING ERRCODE = 'check_violation',
+                      CONSTRAINT = 'ck_context_blocks_pack_type';
+        END IF;
         NEW.type_name := 'pack';
     END IF;
     RETURN NEW;
@@ -149,7 +170,7 @@ END;
 $$;
 
 COMMENT ON FUNCTION context_blocks_pack() IS
-    'trg_block_a_pack (migration 219): keeps context_blocks.pack server-written (only a transaction that sets ctx.pack_writer to on changes it; its mark must be an object with a text id and a trust of untrusted or trusted, 23514 ck_context_blocks_pack_mark) and gives a block held as untrusted the type pack. Named to run before trg_block_embed_excluded (176) and trg_block_retype (174).';
+    'trg_block_a_pack (migration 219): keeps context_blocks.pack server-written (only a transaction that sets ctx.pack_writer to on changes it; its mark must be an object with a text id and a trust of untrusted or trusted, 23514 ck_context_blocks_pack_mark) and gives a block held as untrusted the type pack (the import''s own UPDATE has to name that type, 23514 ck_context_blocks_pack_type). Named to run before trg_block_embed_excluded (176) and trg_block_retype (174).';
 
 CREATE OR REPLACE TRIGGER trg_block_a_pack
     BEFORE INSERT OR UPDATE OF pack, type_name ON context_blocks

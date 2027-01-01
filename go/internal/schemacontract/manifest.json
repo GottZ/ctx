@@ -3,7 +3,7 @@
   "generated_against": {
     "migration_max": 219,
     "migration_count": 107,
-    "migration_chain_sha256": "c12ceb57aed5b90636596924f86550a8d435974271a8de99bc9929d52c7e4b7e",
+    "migration_chain_sha256": "5dcbe5c90035327c9bb70a6681d1026a123c0ad321e9d7486ea1eca5760f06af",
     "pg_major": 18,
     "image": "pgvector-timescaledb:pg18"
   },
@@ -8507,7 +8507,7 @@
       "src_hash": "14475d5dcc5558fd31d2aeec963a26ebab9d54a3e83b25fdca952128a6499c3f"
     },
     "context_blocks_pack()": {
-      "src_hash": "7287e0a04d458b2ac08d7dd06d182159348b720255a7bb9eaa7a5d4611d21c07"
+      "src_hash": "810c4f27826f868ce04068670ab1224457424e479a20c778ef1b9804b84ebe57"
     },
     "context_blocks_retype()": {
       "src_hash": "9d26418f2f8cc8ba4e662c06c91901c1a91e7ca83d8d687f96a03717b9221278"

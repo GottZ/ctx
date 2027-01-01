@@ -209,15 +209,50 @@ func TestPackMarkTrigger_Integration(t *testing.T) {
 	})
 
 	t.Run("the import changes a mark, and a level it lowers takes the type with it", func(t *testing.T) {
-		id := pmBlock(t, pool, "trusted, then held", "reference", store.PackTrusted)
-		if err := pmAsImport(t, pool, func(tx pgx.Tx) error {
+		// From a type that is never embedded: the lowered block is a 'pack',
+		// which is, and the flag has to follow the type.
+		id := pmBlock(t, pool, "trusted, then held", "checkpoint", store.PackTrusted)
+		excluded := func() (x bool) {
+			t.Helper()
+			if err := pool.QueryRow(ctx, `SELECT embed_excluded FROM context_blocks WHERE id = $1::uuid`, id).Scan(&x); err != nil {
+				t.Fatal(err)
+			}
+			return x
+		}
+		if !excluded() {
+			t.Fatal("premise: a checkpoint is not kept out of the embedding")
+		}
+		// An UPDATE that names only the mark would leave the triggers on
+		// type_name unrun: the import has to name the type.
+		err := pmAsImport(t, pool, func(tx pgx.Tx) error {
 			_, err := tx.Exec(ctx, `UPDATE context_blocks SET pack = $2::jsonb WHERE id = $1::uuid`, id, pmMark(store.PackUntrusted))
+			return err
+		})
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23514" || pgErr.ConstraintName != "ck_context_blocks_pack_type" {
+			t.Fatalf("lowering without the type = %v, want 23514 ck_context_blocks_pack_type", err)
+		}
+		if got := pmRead(t, pool, id); got.typeName != "checkpoint" || pmTrust(got) != store.PackTrusted {
+			t.Fatalf("the refused statement changed the block: type %s, trust %s", got.typeName, pmTrust(got))
+		}
+		if err := pmAsImport(t, pool, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE context_blocks SET pack = $2::jsonb, type_name = 'pack' WHERE id = $1::uuid`, id, pmMark(store.PackUntrusted))
 			return err
 		}); err != nil {
 			t.Fatalf("lower the level: %v", err)
 		}
 		if got := pmRead(t, pool, id); got.typeName != "pack" || pmTrust(got) != store.PackUntrusted {
 			t.Errorf("after the import lowered the level: type %s, trust %s", got.typeName, pmTrust(got))
+		}
+		if excluded() {
+			t.Error("the lowered block is a pack and still kept out of the embedding")
+		}
+		// A mark rewritten on a block that is a pack already names no type.
+		if err := pmAsImport(t, pool, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE context_blocks SET pack = jsonb_set(pack, '{version}', '2') WHERE id = $1::uuid`, id)
+			return err
+		}); err != nil {
+			t.Errorf("a new version on a held block: %v", err)
 		}
 		if err := pmAsImport(t, pool, func(tx pgx.Tx) error {
 			_, err := tx.Exec(ctx, `UPDATE context_blocks SET pack = NULL WHERE id = $1::uuid`, id)
@@ -360,6 +395,29 @@ func TestPackMarkHeldBlockIsNotClientWritable_Integration(t *testing.T) {
 	t.Run("guard resolve archive", func(t *testing.T) {
 		_, err := store.GuardResolve(ctx, pool, held, "archive", scopes)
 		refused(t, err)
+	})
+	t.Run("guard resolve keep", func(t *testing.T) {
+		_, err := store.GuardResolve(ctx, pool, held, "keep", scopes)
+		refused(t, err)
+	})
+	t.Run("guard resolve of a list, flagged from before the pack's level was lowered", func(t *testing.T) {
+		if _, err := pool.Exec(ctx, `UPDATE context_blocks SET guard_status = 'needs_review' WHERE id = $1::uuid`, held); err != nil {
+			t.Fatal(err)
+		}
+		for _, resolution := range []string{"archive", "keep", store.GuardResolutionRetry} {
+			resolved, skipped, err := store.GuardResolveBatch(ctx, pool, []string{held}, resolution, scopes)
+			if err != nil || len(resolved) != 0 || len(skipped) != 1 || skipped[0].Reason != "pack_protected" {
+				t.Errorf("%s: resolved %v, skipped %v, %v; want the id skipped as pack_protected", resolution, resolved, skipped, err)
+			}
+		}
+		var status string
+		var archived bool
+		if err := pool.QueryRow(ctx, `SELECT guard_status, is_archived FROM context_blocks WHERE id = $1::uuid`, held).Scan(&status, &archived); err != nil || status != "needs_review" || archived {
+			t.Errorf("after the list: status %q, archived %v, %v", status, archived, err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE context_blocks SET guard_status = NULL WHERE id = $1::uuid`, held); err != nil {
+			t.Fatal(err)
+		}
 	})
 	t.Run("supersedes", func(t *testing.T) {
 		_, err := store.UpsertBlockSupersedes(ctx, pool, pmCategory, "replaces the held block", "text", nil, nil, pmScope, true,

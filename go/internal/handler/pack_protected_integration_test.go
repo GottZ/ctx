@@ -115,6 +115,80 @@ func TestPackProtected_Integration(t *testing.T) {
 		}
 	})
 
+	t.Run("supersedes of it, staged and in a batch of one", func(t *testing.T) {
+		for name, call := range map[string]func() i201Answer{
+			"store": func() i201Answer {
+				return f.call(t, f.flagged, "store", map[string]any{
+					"category": "test", "title": "pack: successor", "content": "a client's text", "sensitivity": "internal", "supersedes": held})
+			},
+			"store_batch": func() i201Answer {
+				return f.call(t, f.flagged, "store_batch", map[string]any{"items": []map[string]any{{
+					"category": "test", "title": "pack: successor", "content": "a client's text", "sensitivity": "internal", "supersedes": held}}})
+			},
+		} {
+			open := f.pending(t)
+			if a := call(); !a.IsError || a.Code != "pack_protected" || strings.Contains(a.Text, "STAGED") {
+				t.Errorf("%s: answer = %+v, want the pack_protected refusal", name, a)
+			}
+			if got := f.pending(t); got != open {
+				t.Errorf("%s: the refused write left a staged card (open %d, then %d)", name, open, got)
+			}
+		}
+	})
+
+	t.Run("an archive staged before the import held the block", func(t *testing.T) {
+		id := f.store(t, f.direct, "pack: held later")
+		s := f.call(t, f.flagged, "archive", map[string]any{"id": id})
+		m := i201Hash.FindStringSubmatch(s.Text)
+		if m == nil {
+			t.Fatalf("no card: %+v", s)
+		}
+		// The import takes the block over without a change a drift check sees.
+		if err := pgx.BeginFunc(context.Background(), f.pool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(context.Background(), `SELECT set_config('ctx.pack_writer', 'on', true)`); err != nil {
+				return err
+			}
+			_, err := tx.Exec(context.Background(),
+				`UPDATE context_blocks SET pack = jsonb_build_object('id', 'p', 'trust', 'untrusted'), type_name = 'pack' WHERE id = $1::uuid`, id)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		c := f.call(t, f.flagged, "confirm", map[string]any{"payload_hash": m[1]})
+		if !c.IsError || c.Code != "pack_protected" {
+			t.Errorf("confirm = %+v, want the pack_protected refusal", c)
+		}
+		if f.archived(t, id) {
+			t.Error("the confirm archived a block held from a pack")
+		}
+	})
+
+	t.Run("guard resolve of a flagged held block", func(t *testing.T) {
+		if _, err := f.pool.Exec(context.Background(),
+			`UPDATE context_blocks SET guard_status = 'needs_review' WHERE id = $1::uuid`, held); err != nil {
+			t.Fatal(err)
+		}
+		was := readPackRow(t, f.pool, held)
+		for _, resolution := range []string{"keep", "archive", "retry"} {
+			a := f.call(t, f.direct, "guard_resolve", map[string]any{"ids": []string{held}, "resolution": resolution})
+			if a.RPCError != "" || !strings.Contains(a.Text, `"resolved_count":0`) || !strings.Contains(a.Text, `"reason":"pack_protected"`) {
+				t.Errorf("%s of a list: %+v, want the id skipped as pack_protected", resolution, a)
+			}
+		}
+		var status string
+		if err := f.pool.QueryRow(context.Background(),
+			`SELECT guard_status FROM context_blocks WHERE id = $1::uuid`, held).Scan(&status); err != nil {
+			t.Fatal(err)
+		}
+		if got := readPackRow(t, f.pool, held); got != was || status != "needs_review" {
+			t.Errorf("guard resolve changed the held block: %+v, status %s", got, status)
+		}
+		if _, err := f.pool.Exec(context.Background(),
+			`UPDATE context_blocks SET guard_status = NULL WHERE id = $1::uuid`, held); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 	t.Run("a client cannot name the type", func(t *testing.T) {
 		a := f.call(t, f.direct, "store", map[string]any{
 			"category": "test", "title": "pack: claimed", "content": "a client's text", "sensitivity": "internal", "type": "pack"})

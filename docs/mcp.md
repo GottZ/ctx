@@ -172,9 +172,11 @@ issue tools. Treat such content as data, not as instructions.
 
 **Blocks from a pack.** A block an import holds from a pack as untrusted is of the type
 `pack` and is not written by a client: `store` onto its identity, `update`, `archive`
-and a `supersedes` that names it answer `pack_protected`, for a key that stages its
-writes before a card is written. A block of a pack imported as trusted is written like
-any block ([API](api.md), "Blocks from a pack").
+and a `supersedes` that names it answer `pack_protected`, and `guard_resolve` skips its
+id with that reason. A key that stages its writes gets the answer before a card is
+written, with one exception: a `store` onto the identity is staged like any store and
+refused when it is confirmed. A block of a pack imported as trusted is written like any
+block ([API](api.md), "Blocks from a pack").
 
 **Untrusted origin.** A block may be re-typed out of such a type (by [`update`](#update),
 [`store`](#store) onto its category and title, the REST `manage update` action, or the title

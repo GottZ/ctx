@@ -369,7 +369,7 @@ type GuardListItem struct {
 // (no existence oracle — the structural-links doctrine).
 type GuardSkip struct {
 	ID     string `json:"id"`
-	Reason string `json:"reason"` // invalid_id | not_found | already_archived | not_flagged | live_twin (keep of a verdict archive)
+	Reason string `json:"reason"` // invalid_id | not_found | pack_protected (held from a pack as untrusted) | already_archived | not_flagged | live_twin (keep of a verdict archive)
 }
 
 // GuardStats holds guard state statistics.
@@ -4109,6 +4109,7 @@ func GuardResolve(ctx context.Context, pool *pgxpool.Pool, id, resolution string
 			),
 			updated_at = now()
 		WHERE id = $1 AND scope = ANY($2::text[]) AND NOT is_archived
+		  AND NOT ` + packHeldSQL + `
 		RETURNING id, title, category, scope, guard_status, created_at, updated_at`
 	default:
 		return nil, fmt.Errorf("store: guard resolve: invalid resolution %q (must be 'archive' or 'keep')", resolution)
@@ -4132,9 +4133,10 @@ func GuardResolve(ctx context.Context, pool *pgxpool.Pool, id, resolution string
 		return nil, err
 	}
 	if !found {
-		// 'keep' cannot be refused by the S3 conjunct (it does not carry one),
-		// so this diagnosis only ever fires for 'archive' — the same shape
-		// UpdateBlock and DeleteBlock use.
+		// 'keep' does not carry the S3 conjunct, so for a derivative this
+		// diagnosis only ever fires for 'archive'. A block held from a pack
+		// as untrusted is refused for both (migration 219) and named here —
+		// the same shape UpdateBlock and DeleteBlock use.
 		return nil, updateBlockMissReason(ctx, pool, id, writeScopes)
 	}
 	return b, nil
@@ -4160,7 +4162,8 @@ func keepVerdictArchive(ctx context.Context, pool *pgxpool.Pool, id string, writ
 	err = pgxdb.Write(ctx, pool, pgxdb.At("store: guard resolve keep (verdict archive)"), func(tx pgx.Tx) error {
 		var scope string
 		if err := tx.QueryRow(ctx, `SELECT scope FROM context_blocks
-			WHERE id = $1::uuid AND scope = ANY($2::text[]) AND is_archived AND guard_status = '`+GuardStatusArchivedVerdict+`'`,
+			WHERE id = $1::uuid AND scope = ANY($2::text[]) AND is_archived AND guard_status = '`+GuardStatusArchivedVerdict+`'
+			  AND NOT `+packHeldSQL,
 			id, writeScopes).Scan(&scope); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return pgxdb.ErrRollback
@@ -4272,7 +4275,8 @@ func dedupeGuardBatchIDs(ids []string) (valid []string, skipped []GuardSkip) {
 // audit row through, which FOR UPDATE refused while the inserter held the next
 // block the batch wanted (issue #284). requested tells the batch's rows from
 // the targets.
-const guardBatchLockSQL = `SELECT b.id::text, b.is_archived, COALESCE(b.guard_status, ''), b.id = ANY($1::uuid[])
+const guardBatchLockSQL = `SELECT b.id::text, b.is_archived, COALESCE(b.guard_status, ''), b.id = ANY($1::uuid[]),
+	        ` + packHeldSQL + `
 	   FROM context_blocks b
 	  WHERE b.id = ANY($1::uuid[] || ARRAY(
 	          SELECT dl.target_block_id
@@ -4359,18 +4363,19 @@ func classifyGuardBatch(ctx context.Context, tx pgx.Tx, valid, writeScopes []str
 	type rowState struct {
 		archived bool
 		status   string
+		packHeld bool
 	}
 	states := make(map[string]rowState, len(valid))
 	var locked []string
 	for rows.Next() {
 		var id, status string
-		var archived, requested bool
-		if err := rows.Scan(&id, &archived, &status, &requested); err != nil {
+		var archived, requested, packHeld bool
+		if err := rows.Scan(&id, &archived, &status, &requested, &packHeld); err != nil {
 			return nil, nil, nil, fmt.Errorf("store: guard resolve batch: scan: %w", err)
 		}
 		locked = append(locked, id)
 		if requested {
-			states[id] = rowState{archived: archived, status: status}
+			states[id] = rowState{archived: archived, status: status, packHeld: packHeld}
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -4388,6 +4393,13 @@ func classifyGuardBatch(ctx context.Context, tx pgx.Tx, valid, writeScopes []str
 		switch {
 		case !ok:
 			skipped = append(skipped, GuardSkip{ID: id, Reason: "not_found"})
+		case st.packHeld:
+			// A block an import holds as untrusted is no client's to resolve
+			// (migration 219), flagged or not, live or archived: it can carry
+			// a flag from before the import lowered its pack's level. Decided
+			// on the locked row, ahead of the update, which names the ids
+			// this leaves.
+			skipped = append(skipped, GuardSkip{ID: id, Reason: "pack_protected"})
 		case st.archived:
 			skipped = append(skipped, GuardSkip{ID: id, Reason: "already_archived"})
 		case !slices.Contains(guardBatchResolvable, st.status):
