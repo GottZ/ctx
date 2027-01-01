@@ -13,8 +13,10 @@ import (
 	"io/fs"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -56,6 +58,11 @@ import (
 // A file gets its name when it is whole, on the disk and read back from there, and the one
 // of the state before goes after that. So whoever reads the directory finds the orders of a
 // deletion whole, of this state or of the one before, wherever a run was stopped.
+//
+// The name itself lasts only when the names of the directory have been synced since. A run
+// that was stopped before that, or whose sync failed, leaves a file that reads whole under a
+// name that a power cut takes back. So a run that finds a copy syncs the names before it
+// counts it or removes the state before: once, for all that it found when it began.
 
 const (
 	orderSuffix  = ".ctxord"
@@ -201,7 +208,7 @@ func CopyOrders(ctx context.Context, o Options) (*CopiedOrders, error) {
 	if err != nil {
 		return nil, refuse("%s cannot be read: %v", o.Dir, err)
 	}
-	c := &copying{disk: p, pool: o.Pool, there: map[string][]string{}, done: &CopiedOrders{}}
+	c := &copying{disk: p, pool: o.Pool, there: map[string][]string{}, synced: sync.OnceValue(p.Sync), done: &CopiedOrders{}}
 	for _, name := range names {
 		if part := orderName.FindStringSubmatch(name); part != nil {
 			c.there[part[1]] = append(c.there[part[1]], name)
@@ -233,6 +240,7 @@ type copying struct {
 	disk
 	pool   *pgxpool.Pool
 	there  map[string][]string // the finished files, by deletion
+	synced func() error        // syncs their names, once for all of them
 	done   *CopiedOrders
 	others int // errors after the first one
 }
@@ -261,6 +269,13 @@ func (c *copying) deletion(ctx context.Context, id string) (in *deletionOrders, 
 	name := of.name()
 	switch why := want.of(ctx, c, name); {
 	case why == nil:
+		synced := c.synced
+		if !slices.Contains(c.there[id], name) { // it came since, from a run that has lost its lock
+			synced = c.Sync
+		}
+		if err := synced(); err != nil {
+			return nil, fmt.Errorf("the names in the directory cannot be synced, so %s can be gone after a power cut, and its orders do not count as copied: %w", name, err)
+		}
 		return of, c.clear(id, name)
 	case ctx.Err() != nil:
 		return nil, ctx.Err()
