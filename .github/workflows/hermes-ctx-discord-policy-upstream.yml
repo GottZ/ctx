@@ -122,8 +122,12 @@ jobs:
           DSP_CONTRACT_REQUIRED: "1"
         run: |
           mkdir -p "$CONTRACT_OUT"
+          rc=0
           "$HERMES_SRC/.venv/bin/python" -m pytest -q -rfEs tests/contract --junitxml="$CONTRACT_OUT/junit.xml" \
-            --basetemp="$RUNNER_TEMP/pytest-contract"
+            --basetemp="$RUNNER_TEMP/pytest-contract" || rc=$?
+          # After any end but 0 and 1 the file holds what ran until then, which the report must not take for the whole part.
+          if [ "$rc" -gt 1 ] && [ -f "$CONTRACT_OUT/junit.xml" ]; then mv "$CONTRACT_OUT/junit.xml" "$CONTRACT_OUT/junit-until-it-ended.xml"; fi
+          exit "$rc"
 
       - name: Upload results
         if: ${{ always() }}

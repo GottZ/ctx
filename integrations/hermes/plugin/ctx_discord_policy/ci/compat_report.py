@@ -19,8 +19,9 @@ Subcommands (used by ``.github/workflows/hermes-ctx-discord-policy-upstream.yml`
     ``/policy`` or the settings page), ``infrastructure`` (no refs, a ref whose job produced no test results).
     ``--second`` names the refs whose suite of the second Hermes ran as well (``tests/second_hermes``, off by default for an operator):
     ``second-<ref>/junit.xml``, and ``second-<ref>/hermes.json`` with the commit of Hermes that job had. All it finds is in a
-    category of its own, ``second``: a test that failed or was skipped, and a job without results; the job puts the file of a run
-    that ended early aside.
+    category of its own, ``second``: a test that failed or was skipped, and a job without results.
+    A job whose tests ended early is one without results: it puts its file aside as ``junit-until-it-ended.xml``, where the tests that
+    passed say nothing of the whole. One that failed or was skipped there is a finding as well.
     A skipped contract test is a finding because it checked nothing on that ref: a skip cannot say whether the ref
     lacks the case or Hermes renamed what the test looks for. So a contract test does not skip on a ref this run
     tests where the property it holds can be stated there; it asserts what that Hermes does instead. The contract
@@ -68,6 +69,7 @@ TITLES = {
     "infrastructure": "Upstream compatibility run failed",
     SECOND: "Upstream drift: second Hermes",
 }
+ENDED_EARLY = "junit-until-it-ended.xml"
 MARKER = re.compile(rf"<!-- dsp-compat:({'|'.join(CATEGORIES)}):([0-9a-f]{{16}}|none) -->")
 # The account the workflow's GITHUB_TOKEN writes as (REST: user.login, user.type "Bot"). A user login can hold
 # neither "[" nor "]", so nobody else can carry this name.
@@ -145,13 +147,17 @@ def _finding(category: str, ref: str, key: str, text: str) -> dict:
 
 def _read_results(directory: Path, ref: str, part: str, findings: list[dict], category: str = "infrastructure",
                   what: str = "contract") -> list[dict]:
-    """The test cases of one job's ``junit.xml``; a job without readable results is a finding."""
+    """The test cases of one job's ``junit.xml``; a job without readable results is a finding. Of a run that ended early: those that
+    did not pass."""
     junit = directory / part / "junit.xml"
     key, named = (f":{part}", f" (part {part})") if part else ("", "")
     if not junit.is_file():
         findings.append(_finding(category, ref, f"no-results{key}",
                                  f"the {what} job{named} produced no test results (checkout, environment or runner), or its tests ended early"))
-        return []
+        try:
+            return [case for case in read_junit(junit.with_name(ENDED_EARLY)) if case["state"] != "passed"]
+        except (OSError, ET.ParseError):
+            return []
     try:
         tests = read_junit(junit)
     except ET.ParseError as exc:
