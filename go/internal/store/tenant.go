@@ -837,16 +837,13 @@ var pruneScopeDeletes = []struct{ table, sql string }{
 // actor and request id and ALWAYS via='offboarding' — whatever stamp.Via says —
 // so the prune/delete rows name the offboarding, never a psql edit.
 //
-// asOf, at most one, is for a delete that is run again on a database that was restored
-// from an older dump: when the first one ran. Everything of the tenant goes all the
-// same; of the files of the call archive only what they hold up to then, because a name
-// of its scopes can have come back since and be nobody's (ArchiveOrder.takesScopes).
-func PruneTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, stamp AuditStamp, asOf ...time.Time) (err error) {
-	var upTo *time.Time
-	if len(asOf) > 0 {
-		upTo = &asOf[0]
+// with: PruneAsOf and PruneDeletionID.
+func PruneTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, stamp AuditStamp, with ...PruneOption) (err error) {
+	var given pruneGiven
+	for _, w := range with {
+		w(&given)
 	}
-	if err := CheckAsOf(ctx, pool, upTo); err != nil {
+	if err := CheckAsOf(ctx, pool, given.upTo); err != nil {
 		return err
 	}
 	// Existence + the malformed/absent → ErrTenantNotFound contract, reusing the
@@ -890,7 +887,10 @@ func PruneTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, stamp
 	if err != nil {
 		return err
 	}
-	d.upTo = upTo
+	d.upTo = given.upTo
+	if given.deletionID != nil {
+		*given.deletionID = d.id
+	}
 	// 7b + 7, before every data pass (issue #555): the key step — HARD-delete
 	// the tenant's model keys and model consumers (7b, see above), then its
 	// knowledge keys and every key whose home is one of its scopes (7), and

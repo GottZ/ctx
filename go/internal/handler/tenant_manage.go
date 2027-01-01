@@ -682,9 +682,10 @@ func (h *ManageHandler) handleTenantDelete(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": tenantDeleteHelp})
 		return
 	}
-	var asOf []time.Time
+	var deletion string
+	with := []store.PruneOption{store.PruneDeletionID(&deletion)}
 	if spec.AsOf.at != nil {
-		asOf = append(asOf, *spec.AsOf.at)
+		with = append(with, store.PruneAsOf(*spec.AsOf.at))
 	}
 	// The delete runs to its end whatever the client does (issue #555), as a
 	// confirmed purge does: a client that gave up (the CLI's 120 s, a proxy's
@@ -702,7 +703,7 @@ func (h *ManageHandler) handleTenantDelete(w http.ResponseWriter, r *http.Reques
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), tenantDeleteDeadline)
 	defer cancel()
 	defer record.OrdersGiven(dctx) // whatever comes of it
-	err = store.PruneTenant(dctx, h.pool, req.ID, auditStamp(r, ar), asOf...)
+	err = store.PruneTenant(dctx, h.pool, req.ID, auditStamp(r, ar), with...)
 	if errors.Is(err, store.ErrAsOfAhead) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": asOfAhead})
 		return
@@ -726,7 +727,7 @@ func (h *ManageHandler) handleTenantDelete(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	body := map[string]any{"success": true, "deleted": req.ID, "cold_archives": store.TenantColdArchives(dctx, h.pool, id.String()).
-		OrdersToCopy(dctx, h.pool, store.TenantDeletion(dctx, h.pool, id.String()), record.CopiesOrders())}
+		OrdersToCopy(dctx, h.pool, deletion, record.CopiesOrders())}
 	at, scopes := store.TenantDeletedAsOf(dctx, h.pool, id.String())
 	if at != nil {
 		body["as_of"] = at
