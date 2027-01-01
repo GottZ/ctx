@@ -19,7 +19,7 @@ Subcommands (used by ``.github/workflows/hermes-ctx-discord-policy-upstream.yml`
     ``/policy`` or the settings page), ``infrastructure`` (no refs, a ref whose job produced no test results).
     ``--second`` names the refs whose suite of the second Hermes ran as well (``tests/second_hermes``, off by default for an operator):
     ``second-<ref>/junit.xml``. All it finds is in a category of its own, ``second``: a test that failed or was skipped, and a job
-    without results.
+    without results; the job puts the file of a run that ended early aside.
     A skipped contract test is a finding because it checked nothing on that ref: a skip cannot say whether the ref
     lacks the case or Hermes renamed what the test looks for. So a contract test does not skip on a ref this run
     tests where the property it holds can be stated there; it asserts what that Hermes does instead. The contract
@@ -149,7 +149,7 @@ def _read_results(directory: Path, ref: str, part: str, findings: list[dict], ca
     key, named = (f":{part}", f" (part {part})") if part else ("", "")
     if not junit.is_file():
         findings.append(_finding(category, ref, f"no-results{key}",
-                                 f"the {what} job{named} produced no test results (checkout, environment or runner)"))
+                                 f"the {what} job{named} produced no test results (checkout, environment or runner), or its tests ended early"))
         return []
     try:
         tests = read_junit(junit)

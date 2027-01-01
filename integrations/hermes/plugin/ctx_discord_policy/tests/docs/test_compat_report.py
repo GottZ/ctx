@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -302,6 +304,47 @@ def test_the_daily_run_has_the_suite_of_the_second_hermes_at_main(report):
     seconds = int(re.search(r"^timeout (\d+) ", tests["run"], re.MULTILINE)[1])
     assert seconds < job["timeout-minutes"] * 60
     assert steps["Upload results"]["if"] == "${{ always() }}" and steps["Upload results"]["with"]["path"] == "out/"
+
+
+ENDS = """
+import os
+import pytest
+
+
+def test_one():
+    pass
+
+
+def test_two():
+    {}
+
+
+def test_three():
+    pass
+"""
+
+
+@pytest.mark.parametrize("two, found, then", [
+    ("pass", None, "close"), ("assert False", "test:tests.second_hermes.test_ends::test_two:failed", "comment"),
+    ("pytest.exit('over', returncode=3)", "no-results", "comment"), ("raise KeyboardInterrupt", "no-results", "comment"),
+    ("os.kill(os.getpid(), 9)", "no-results", "comment")])
+def test_a_run_of_the_second_hermes_that_ended_early_closes_no_issue(report, tmp_path, two, found, then):
+    """The step of the daily job as the runner starts it, with a suite of three tests. pytest writes its results also where it ends
+    before the last test: all of them passed then, and they are not all."""
+    job = _load_yaml(_workflow().read_text(encoding="utf-8"))["jobs"]["second-hermes"]
+    step = next(step for step in job["steps"] if step.get("name") == "The broker with a real second Hermes")
+    suite, out = tmp_path / "tests" / "second_hermes", tmp_path / "out"
+    suite.mkdir(parents=True)
+    (suite / "test_ends.py").write_text(ENDS.format(two), encoding="utf-8")
+    (tmp_path / ".venv").symlink_to(sys.prefix)
+    ran = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]], cwd=tmp_path, capture_output=True, text=True,
+                         env={"PATH": os.environ["PATH"], "HERMES_SRC": str(tmp_path), "SECOND_OUT": str(out / "second-main"),
+                              "RUNNER_TEMP": str(tmp_path)})
+    assert ran.returncode == 0 and ("::warning::" in ran.stdout) is bool(found), ran       # the job stays green
+    _junit(out / "compat-main", [("tests.contract.test_with_plugin", "test_gate", "passed")])
+    rep = report.summarize(out, ["main"], second=["main"])
+    assert _findings(rep, "second") == ([("main", found)] if found else []), (rep["findings"], ran)
+    assert report.plan("second", rep["findings"], {"number": 1, "texts": []}) == then
 
 
 def _forge_setup(report):
