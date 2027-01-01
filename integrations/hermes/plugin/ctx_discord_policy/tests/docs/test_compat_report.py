@@ -220,13 +220,16 @@ def test_an_issue_of_the_second_hermes_names_the_commit_its_own_job_had(report, 
         assert f"- `main`{commit}: `tests." in body, body
 
 
-@pytest.mark.parametrize("there, key", [("nothing", "no-results"), ("no tests", "no-tests"), ("half a file", "junit")])
+@pytest.mark.parametrize("there, key", [("nothing", "no-results"), ("no tests", "no-tests"), ("half a file", "junit"),
+                                        ("half a file, put aside", "no-results")])
 def test_a_job_of_the_second_hermes_without_results_is_a_finding_there(report, tmp_path, there, key):
     _junit(tmp_path / "compat-main", [("tests.contract.test_with_plugin", "test_gate", "passed")])
     if there != "nothing":
         _junit(tmp_path / "second-main", [])
-    if there == "half a file":
+    if there.startswith("half a file"):
         (tmp_path / "second-main" / "junit.xml").write_text("<testsuites>", encoding="utf-8")
+    if there.endswith("put aside"):
+        (tmp_path / "second-main" / "junit.xml").rename(tmp_path / "second-main" / "junit-until-it-ended.xml")
     rep = report.summarize(tmp_path, ["main"], second=["main"])
     assert _findings(rep, "second") == [("main", key)] and len(rep["findings"]) == 1
 
@@ -339,26 +342,66 @@ def test_three():
 """
 
 
+FAILED_THEN_OVER = """assert False
+
+
+def test_then():
+    pytest.exit('over', returncode=3)"""
+
+
+def _run_the_tests_of(name: str, tmp_path: Path, suite: str, two: str, **given: str) -> subprocess.CompletedProcess:
+    """The step of a job of the daily run that writes test results, as the runner starts it, with a suite of three tests. pytest writes
+    its results also where it ends before the last test: all of them may have passed then, and they are not all."""
+    jobs = _load_yaml(_workflow().read_text(encoding="utf-8"))["jobs"]
+    steps = [(job, step) for job in jobs for step in jobs[job]["steps"] if "--junitxml" in step.get("run", "")]
+    assert [job for job, _ in steps] == ["contract", "second-hermes"]           # the tests below run every such step
+    step, values = dict(steps)[name], {"github.workspace": str(tmp_path), **given}
+    (tmp_path / suite).mkdir(parents=True)
+    (tmp_path / suite / "test_ends.py").write_text(ENDS.format(two), encoding="utf-8")
+    (tmp_path / "hermes-agent").mkdir()
+    (tmp_path / "hermes-agent" / ".venv").symlink_to(sys.prefix)
+    (tmp_path / "step.sh").write_text(step["run"], encoding="utf-8")
+    env = {key: re.sub(r"\$\{\{ (.+?) \}\}", lambda found: values[found[1]], value) for key, value in step["env"].items()}
+    return subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "step.sh"], cwd=tmp_path, capture_output=True, text=True,
+                          env={"PATH": os.environ["PATH"], "RUNNER_TEMP": str(tmp_path), "HERMES_SHA": "c" * 40, **env})
+
+
+@pytest.mark.parametrize("two, code, passed, done", [
+    ("pass", 0, 3, ["close"]), ("assert False", 1, 2, ["comment"]), ("pytest.exit('over', returncode=3)", 3, 0, ["create"]),
+    ("raise KeyboardInterrupt", 2, 0, ["create"]), ("os.kill(os.getpid(), 9)", 137, 0, ["create"]),
+    (FAILED_THEN_OVER, 3, 0, ["comment", "create"])])
+def test_a_part_of_the_contract_suite_that_ended_early_closes_no_issue(report, tmp_path, monkeypatch, two, code, passed, done):
+    """The other parts passed, and the issue of the protection is open. The run opens the one of a job without results beside it, and
+    a test that failed before the end is a finding as it is in a whole suite."""
+    jobs, out, path, calls = _load_yaml(_workflow().read_text(encoding="utf-8"))["jobs"], tmp_path / "out", tmp_path / "report.json", []
+    part, *others = jobs["contract"]["strategy"]["matrix"]["part"]
+    ran = _run_the_tests_of("contract", tmp_path, "tests/contract", two, **{"matrix.ref": "main", "matrix.part": part})
+    assert ran.returncode == code, ran                                          # the job is as red as its tests
+    for other in others:
+        _junit(out / "compat-main" / other, [("tests.contract.test_with_plugin", "test_gate", "passed")])
+    assert report.main(["summarize", str(out), "--expect", "main", "--parts", str(ROOT / "tests" / "contract" / "parts.json"),
+                        "--out", str(path)]) == 0
+    monkeypatch.setattr(report, "_gh", _fake_gh(report.TITLES["security"], {"user": BOT, "body": ""}, [], calls))
+    assert report.main(["issues", str(path), "--repo", "o/r"]) == 0
+    assert [call[1] for call in calls if call[0] == "issue" and call[1] != "list"] == done, ran
+    rep = json.loads(path.read_text(encoding="utf-8"))
+    assert _findings(rep, "infrastructure") == ([("main", f"no-results:{part}")] if "create" in done else []), ran
+    assert _findings(rep, "security") == ([("main", "test:tests.contract.test_ends::test_two:failed")] if "comment" in done else []), ran
+    assert sum(case["state"] == "passed" for case in rep["refs"]["main"]["tests"]) == len(others) + passed
+
+
 @pytest.mark.parametrize("two, found, then", [
-    ("pass", None, "close"), ("assert False", "test:tests.second_hermes.test_ends::test_two:failed", "comment"),
-    ("pytest.exit('over', returncode=3)", "no-results", "comment"), ("raise KeyboardInterrupt", "no-results", "comment"),
-    ("os.kill(os.getpid(), 9)", "no-results", "comment")])
+    ("pass", [], "close"), ("assert False", ["test:tests.second_hermes.test_ends::test_two:failed"], "comment"),
+    ("pytest.exit('over', returncode=3)", ["no-results"], "comment"), ("raise KeyboardInterrupt", ["no-results"], "comment"),
+    ("os.kill(os.getpid(), 9)", ["no-results"], "comment"),
+    (FAILED_THEN_OVER, ["no-results", "test:tests.second_hermes.test_ends::test_two:failed"], "comment")])
 def test_a_run_of_the_second_hermes_that_ended_early_closes_no_issue(report, tmp_path, two, found, then):
-    """The step of the daily job as the runner starts it, with a suite of three tests. pytest writes its results also where it ends
-    before the last test: all of them passed then, and they are not all."""
-    job = _load_yaml(_workflow().read_text(encoding="utf-8"))["jobs"]["second-hermes"]
-    step = next(step for step in job["steps"] if step.get("name") == "The broker with a real second Hermes")
-    suite, out = tmp_path / "tests" / "second_hermes", tmp_path / "out"
-    suite.mkdir(parents=True)
-    (suite / "test_ends.py").write_text(ENDS.format(two), encoding="utf-8")
-    (tmp_path / ".venv").symlink_to(sys.prefix)
-    ran = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]], cwd=tmp_path, capture_output=True, text=True,
-                         env={"PATH": os.environ["PATH"], "HERMES_SRC": str(tmp_path), "SECOND_OUT": str(out / "second-main"),
-                              "RUNNER_TEMP": str(tmp_path), "HERMES_SHA": "c" * 40})
+    out = tmp_path / "out"
+    ran = _run_the_tests_of("second-hermes", tmp_path, "tests/second_hermes", two)
     assert ran.returncode == 0 and ("::warning::" in ran.stdout) is bool(found), ran       # the job stays green
     _junit(out / "compat-main", [("tests.contract.test_with_plugin", "test_gate", "passed")])
     rep = report.summarize(out, ["main"], second=["main"])
-    assert _findings(rep, "second") == ([("main", found)] if found else []), (rep["findings"], ran)
+    assert _findings(rep, "second") == [("main", key) for key in found], (rep["findings"], ran)
     assert report.plan("second", rep["findings"], {"number": 1, "texts": []}) == then
     assert rep["second"]["main"]["hermes_sha"] == "c" * 40         # whatever became of the tests
 
