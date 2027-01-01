@@ -3,7 +3,7 @@
 // The deletions and the copies of their erasure orders (#698): each one's answer counts the
 // orders of its own run, and each one has the copying woken, whatever came of it.
 //
-//	go test -tags=integration ./internal/handler/ -run TestEachDeleteOfATenant -count=1 -v
+//	go test -tags=integration ./internal/handler/ -run 'TestEachDeleteOfATenant|TestADeletionWakes' -count=1 -v
 package handler
 
 import (
@@ -68,16 +68,60 @@ func (w *orderWatch) woken(behind string, n int64) {
 	}
 }
 
-func manageAsServer(t *testing.T, h *ManageHandler, action, id, data string) (int, map[string]any) {
+// manageAnswer is the answer to a request of a server admin.
+type manageAnswer struct {
+	code int
+	body map[string]any
+}
+
+// standing starts the request and returns when it stands before its first statement with
+// needle in it. goOn lets it go on, and answer waits for its end.
+func standing(ctx context.Context, t *testing.T, dsn, needle, action, id, data string) (goOn func(), answer func() manageAnswer) {
 	t.Helper()
-	r := httptest.NewRequest(http.MethodPost, "/api/manage", strings.NewReader(`{"action":"`+action+`","id":"`+id+`","data":`+data+`}`))
-	rec := httptest.NewRecorder()
-	h.HandleManage(rec, r.WithContext(context.WithValue(r.Context(), authResultKey, &auth.AuthResult{IsValid: true, IsAdmin: true, HomeScope: "_global"})))
-	var body map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Errorf("%s: %v: %s", action, err, rec.Body)
+	stands, free, ended := make(chan struct{}), make(chan struct{}), make(chan manageAnswer, 1)
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return rec.Code, body
+	cfg.ConnConfig.Tracer = &onStatement{needle: needle, do: func() {
+		close(stands)
+		select {
+		case <-free:
+		case <-ctx.Done():
+		}
+	}}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	go func() {
+		r := httptest.NewRequest(http.MethodPost, "/api/manage", strings.NewReader(`{"action":"`+action+`","id":"`+id+`","data":`+data+`}`))
+		rec := httptest.NewRecorder()
+		NewManageHandler(pool, nil, nil, nil, nil, nil, nil, nil).HandleManage(rec, r.WithContext(context.WithValue(r.Context(), authResultKey, &auth.AuthResult{IsValid: true, IsAdmin: true, HomeScope: "_global"})))
+		a := manageAnswer{code: rec.Code}
+		if err := json.Unmarshal(rec.Body.Bytes(), &a.body); err != nil {
+			t.Errorf("%s: %v: %s", action, err, rec.Body)
+		}
+		ended <- a
+	}()
+	select {
+	case <-stands:
+	case a := <-ended:
+		t.Fatalf("%s ended before it stood: %+v", action, a)
+	case <-ctx.Done():
+		t.Fatalf("%s does not come to %q", action, needle)
+	}
+	return func() { close(free) }, func() manageAnswer {
+		t.Helper()
+		select {
+		case a := <-ended:
+			return a
+		case <-ctx.Done():
+			t.Fatalf("%s does not end", action)
+			return manageAnswer{}
+		}
+	}
 }
 
 // tenantToDelete has a scope with a block, so that its delete gives an order for the block
@@ -98,6 +142,35 @@ func tenantToDelete(t *testing.T, pool *pgxpool.Pool, slug string) (id string) {
 	return tn.ID
 }
 
+// TestADeletionWakesTheCopying: behind each of the three deletions the orders are copied at
+// once, and not at the next run of the janitor. Not before it either: each of them stands
+// before it can give an order, and what wakes the copying until then is used up by then.
+func TestADeletionWakesTheCopying(t *testing.T) {
+	pool, dsn := testdb.SetupTestDBWithDSN(t)
+	ctx := testdb.HangGuard(t)
+	id := tenantToDelete(t, pool, "wake-a")
+	w := watchOrders(t, pool)
+	for _, d := range []struct{ action, id, data string }{
+		{"call-archive-clear", "", `{"scope":"wake-a"}`},
+		{"purge", "", `{"scope":"wake-a","category":"learnings","confirm_blocks":1}`},
+		{"tenant-delete", id, `null`},
+	} {
+		before := w.count()
+		goOn, answer := standing(ctx, t, dsn, "hashtext('ctx:archive-erase')", d.action, d.id, d.data)
+		record.OrdersGiven(ctx)
+		w.woken("a word of this test", before)
+		goOn()
+		if a := answer(); a.code != http.StatusOK || a.body["success"] != true {
+			t.Fatalf("%s: %+v", d.action, a)
+		}
+		given := w.count()
+		if given <= before {
+			t.Fatalf("%s gave no order: %d before, %d after", d.action, before, given)
+		}
+		w.woken(d.action, given)
+	}
+}
+
 // TestEachDeleteOfATenantCountsItsOwnOrders: two deletes of one tenant run side by side. The
 // answer of the one that ends first says how many orders it gave itself, while the other,
 // which began later, has given fewer. The other finds the tenant gone, and the order that it
@@ -107,81 +180,31 @@ func TestEachDeleteOfATenantCountsItsOwnOrders(t *testing.T) {
 	ctx := testdb.HangGuard(t)
 	id := tenantToDelete(t, pool, "side-a")
 	w := watchOrders(t, pool)
-	type answer struct {
-		code int
-		body map[string]any
-	}
-	// start starts a delete and returns when it stands between two of its transactions:
-	// it has gone over the scope once, and has given the orders of that.
-	start := func() (goOn func(), ended <-chan answer) {
-		stands, free, out := make(chan struct{}), make(chan struct{}), make(chan answer, 1)
-		cfg, err := pgxpool.ParseConfig(dsn)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cfg.ConnConfig.Tracer = &onStatement{needle: "FROM context_projects WHERE tenant_id = $1::uuid ORDER BY id", do: func() {
-			close(stands)
-			select {
-			case <-free:
-			case <-ctx.Done():
-			}
-		}}
-		p, err := pgxpool.NewWithConfig(ctx, cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(p.Close)
-		go func() {
-			code, body := manageAsServer(t, NewManageHandler(p, nil, nil, nil, nil, nil, nil, nil), "tenant-delete", id, `null`)
-			out <- answer{code, body}
-		}()
-		select {
-		case <-stands:
-		case a := <-out:
-			t.Fatalf("the delete ended before it stood: %+v", a)
-		case <-ctx.Done():
-			t.Fatal("the delete does not come to the projects")
-		}
-		return func() { close(free) }, out
-	}
-	// orders are those of each run, the one that began first before the other.
-	orders := func() []int64 {
-		rows, err := pool.Query(ctx, `SELECT count(*) FROM context_call_archive_erasures GROUP BY deletion_id ORDER BY deletion_id`)
-		if err != nil {
-			t.Fatal(err)
-		}
-		n, err := pgx.CollectRows(rows, pgx.RowTo[int64])
-		if err != nil {
-			t.Fatal(err)
-		}
-		return n
-	}
-	end := func(which string, ended <-chan answer) answer {
-		select {
-		case a := <-ended:
-			return a
-		case <-ctx.Done():
-			t.Fatalf("%s does not end", which)
-			return answer{}
-		}
-	}
-	firstGoesOn, first := start()
-	secondGoesOn, second := start()
+	// Each stands between two of its transactions: it has gone over the scope once, and has
+	// given the orders of that.
+	const projects = "FROM context_projects WHERE tenant_id = $1::uuid ORDER BY id"
+	firstGoesOn, first := standing(ctx, t, dsn, projects, "tenant-delete", id, `null`)
+	secondGoesOn, second := standing(ctx, t, dsn, projects, "tenant-delete", id, `null`)
 
 	firstGoesOn()
-	a := end("the first delete", first)
-	n := orders()
-	if len(n) != 2 || n[0] == n[1] {
-		t.Fatalf("orders of the runs %v, want two runs that differ", n)
+	a := first()
+	// The orders of each run, the one that began first before the other.
+	rows, err := pool.Query(ctx, `SELECT count(*) FROM context_call_archive_erasures GROUP BY deletion_id ORDER BY deletion_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil || len(n) != 2 || n[0] == n[1] {
+		t.Fatalf("orders of the runs %v (%v), want two runs that differ", n, err)
 	}
 	cold, _ := a.body["cold_archives"].(map[string]any)
 	if a.code != http.StatusOK || cold["orders_not_copied"] != float64(n[0]) {
-		t.Errorf("the first delete: %d %v, want its own %d orders, not the %d of the other", a.code, a.body, n[0], n[1])
+		t.Errorf("the first delete: %+v, want its own %d orders, not the %d of the other", a, n[0], n[1])
 	}
 	w.woken("the first delete", n[0]+n[1])
 	secondGoesOn()
-	if a := end("the second delete", second); a.code != http.StatusNotFound {
-		t.Errorf("the second delete: %d %v, want 404", a.code, a.body)
+	if a := second(); a.code != http.StatusNotFound {
+		t.Errorf("the second delete: %+v, want 404", a)
 	}
 	w.woken("the delete that found the tenant gone", n[0]+n[1])
 }
