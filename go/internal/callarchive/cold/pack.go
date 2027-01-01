@@ -86,10 +86,20 @@ func Pack(ctx context.Context, o Options, day time.Time) (*Result, error) {
 	r := &run{Options: o, start: day.UTC(), end: day.UTC().AddDate(0, 0, 1)}
 	res, err := r.pack(ctx)
 	var no *Refusal
-	if owed && errors.As(err, &no) {
+	if owed && errors.As(err, &no) && stillOwed(ctx, o.Pool, day) {
 		err = fmt.Errorf("%w. %s", err, DayStays)
 	}
 	return res, err
+}
+
+// stillOwed: a day that was owed a file when its packing began is owed one now that this has
+// failed. It can have been given up under the run (store.GiveUpSQL). Where that cannot be
+// told, it was not.
+func stillOwed(ctx context.Context, pool *pgxpool.Pool, day time.Time) bool {
+	ctx, stop := context.WithTimeout(context.WithoutCancel(ctx), cleanupGrace)
+	defer stop()
+	owed, err := owes(ctx, pool, day)
+	return owed || err != nil
 }
 
 // DayStays is what holds of a day that is owed a file.
@@ -128,13 +138,19 @@ func owe(ctx context.Context, pool *pgxpool.Pool, day time.Time) (owed bool, err
 	   WHERE c.hypertable_schema = current_schema() AND c.hypertable_name = 'context_call_archive' AND c.range_start = $2 AND c.range_end = $3 AND c.range_end <= now()
 	  ON CONFLICT (range_start, range_end, part) DO NOTHING`, newID(), start, end)
 	if err == nil {
-		err = pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive_cold WHERE range_start = $1 AND range_end = $2 AND part = 1 AND state = 'packing')
-		  AND EXISTS (SELECT 1 FROM context_call_archive t WHERE `+inRange+`)`, start, end).Scan(&owed)
+		owed, err = owes(ctx, pool, day)
 	}
 	if err != nil {
 		return false, fmt.Errorf("call archive: enter the day as one to pack: %w", err)
 	}
 	return owed, nil
+}
+
+// owes: the catalog has the UTC day that begins at day as one that is owed a file, and the
+// table has a row of it.
+func owes(ctx context.Context, pool *pgxpool.Pool, day time.Time) (owed bool, err error) {
+	return owed, pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM context_call_archive_cold WHERE range_start = $1 AND range_end = $2 AND part = 1 AND state = 'packing')
+	  AND EXISTS (SELECT 1 FROM context_call_archive t WHERE `+inRange+`)`, day.UTC(), day.UTC().AddDate(0, 0, 1)).Scan(&owed)
 }
 
 // pack is Pack, once the day is in the catalog.
@@ -451,7 +467,7 @@ func (r *run) attempt(ctx context.Context) (stats *RunStats, err error) {
 		}
 		dctx, stop := context.WithTimeout(context.WithoutCancel(ctx), cleanupGrace)
 		defer stop()
-		published, derr := discard(dctx, r.Pool, r.place, a)
+		published, derr := discard(dctx, r.Pool, r.place, a, true)
 		switch {
 		case derr != nil:
 			err = fmt.Errorf("%v; what the run left is still there, the next run removes it: %w", err, derr) //nolint:errorlint // the run is over, whatever err was

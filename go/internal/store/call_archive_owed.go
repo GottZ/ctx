@@ -92,9 +92,13 @@ const EntryOfDay = `(f.state IN ('packed', 'cold', 'empty') OR f.state = 'packin
 // seen, or comes when the day is gone, and finds no row. Whoever has the entry locked, to
 // publish or to clear its attempt, waits for one of these locks: the entry is left to that
 // run then, which finds the day gone.
+//
+// While it waits for a reader of the day, a long query or a dump, deletions wait for the
+// first lock and packing runs of any day for the second. So it waits for no lock longer than a
+// drop of the janitor does, and then fails with nothing done.
 func GiveUpSQL(day time.Time, attempt string) string {
 	from, to := day.UTC().Format(time.DateOnly), day.UTC().AddDate(0, 0, 1).Format(time.DateOnly)
-	return fmt.Sprintf(`BEGIN ISOLATION LEVEL READ COMMITTED; SELECT pg_advisory_xact_lock(hashtext('ctx:archive-erase'), 0); LOCK TABLE context_call_archive_cold IN SHARE MODE; SELECT drop_chunks('context_call_archive', newer_than => timestamptz '%[1]sZ', older_than => timestamptz '%[2]sZ') WHERE NOT EXISTS (SELECT 1 FROM context_call_archive_cold f WHERE f.range_start < '%[2]sZ' AND f.range_end > '%[1]sZ' AND `+EntryOfDay+` AND (f.state = 'packing' AND f.attempt %[3]s) IS NOT TRUE); DELETE FROM context_call_archive_cold WHERE id IN (SELECT id FROM context_call_archive_cold WHERE state = 'packing' AND attempt %[3]s AND part = 1 AND range_start = '%[1]sZ' FOR UPDATE SKIP LOCKED); COMMIT`, from, to, attempt)
+	return fmt.Sprintf(`BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = %[4]d; SELECT pg_advisory_xact_lock(hashtext('ctx:archive-erase'), 0); LOCK TABLE context_call_archive_cold IN SHARE MODE; SELECT drop_chunks('context_call_archive', newer_than => timestamptz '%[1]sZ', older_than => timestamptz '%[2]sZ') WHERE NOT EXISTS (SELECT 1 FROM context_call_archive_cold f WHERE f.range_start < '%[2]sZ' AND f.range_end > '%[1]sZ' AND `+EntryOfDay+` AND (f.state = 'packing' AND f.attempt %[3]s) IS NOT TRUE); DELETE FROM context_call_archive_cold WHERE id IN (SELECT id FROM context_call_archive_cold WHERE state = 'packing' AND attempt %[3]s AND part = 1 AND range_start = '%[1]sZ' FOR UPDATE SKIP LOCKED); COMMIT`, from, to, attempt, callarchive.LockWait.Milliseconds())
 }
 
 // adoptCommand says what a directory has that the catalog does not know, and with -apply

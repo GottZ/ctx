@@ -18,6 +18,7 @@ import (
 	"github.com/GottZ/ctx/internal/callarchive/record"
 	"github.com/GottZ/ctx/internal/config"
 	"github.com/GottZ/ctx/internal/handler"
+	"github.com/GottZ/ctx/internal/store"
 	"github.com/GottZ/ctx/internal/toolboot"
 )
 
@@ -38,7 +39,7 @@ func callArchiveWorker(ctx context.Context, pool *pgxpool.Pool, cfg *config.Stor
 		slog.Warn("call archive: packing is off, the own executable cannot be found", "error", err)
 		return nil, dir
 	}
-	return &cold.Worker{Argv: []string{exe, cold.WorkerCommand}, Pool: pool, Life: ctx, Every: record.DefaultJanitorEvery, Watch: &archiveWatch}, dir
+	return &cold.Worker{Argv: []string{exe, cold.WorkerCommand}, Pool: pool, Life: ctx, Every: record.DefaultJanitorEvery, Watch: &archiveWatch, Dir: dir}, dir
 }
 
 // wireCallArchivePacker gives `manage call-archive-offload` its packer.
@@ -55,9 +56,20 @@ func wireCallArchivePacker(ctx context.Context, pool *pgxpool.Pool, h *handler.M
 // drops a packed day that is due only through the check of its file, and it has one
 // file a run checked again. All read
 // files whole, and that is the child's work.
+//
+// Before anything else the catalog gets the directory: what becomes of this process, of the
+// setting or of the directory changes nothing then about the days that stay
+// (store.IntendArchiveStore). ctxd does not serve before that. Where it fails, each run of the
+// janitor tries again.
 func coldOptions(ctx context.Context, o record.Options, cfg *config.Store) record.Options {
 	var w *cold.Worker
-	if w, o.Directory = callArchiveWorker(ctx, o.Pool, cfg); w != nil {
+	w, o.Directory = callArchiveWorker(ctx, o.Pool, cfg)
+	if o.Directory != "" {
+		if err := store.IntendArchiveStore(ctx, o.Pool, o.Directory); err != nil {
+			slog.Warn("call archive: archive.cold_dir could not be entered in the catalog, so another instance keeps the days that no file has only while this one runs; the next run of the janitor tries again", "archive.cold_dir", o.Directory, "error", err)
+		}
+	}
+	if w != nil {
 		w.Every = cmp.Or(o.JanitorEvery, w.Every)
 		o.Tidy = func(ctx context.Context) (map[string]callarchive.KeptFile, error) { return w.Tidy(ctx, o.Pool) }
 		o.DropPacked = func(ctx context.Context, day time.Time) error {

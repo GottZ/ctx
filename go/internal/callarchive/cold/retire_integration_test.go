@@ -6,12 +6,14 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/GottZ/ctx/internal/instances"
 	"github.com/GottZ/ctx/internal/store"
@@ -131,6 +133,7 @@ func TestAPlaceIsRetired(t *testing.T) {
 				t.Fatal(err)
 			}
 			table := f.table(t)
+			t.Cleanup(f.called(t, "ctxd nBCD2345 v218 env=")) // a ctxd that has none holds nothing up
 			// No directory at this instance: a setting that is gone switches nothing off.
 			if s := f.janitor(t, false, p); s.DaysKept != 1 || f.table(t) != table {
 				t.Errorf("the catalog knows a place: %+v", s)
@@ -224,14 +227,25 @@ func TestADayGoesByItsFileAlone(t *testing.T) {
 	}
 }
 
-// TestThisCtxdHasADirectory: the instance that is asked counts as well.
+// TestThisCtxdHasADirectory: the instance that is asked counts as well. It is a process of its
+// own, because a name from instances.NameSessions stays for as long as the process runs, and a
+// test that stands for a child of ctxd (TestAPlaceStaysForACtxdThatCameSince) is to have none.
 func TestThisCtxdHasADirectory(t *testing.T) {
+	const childDSN = "NAMED_CHILD_DSN"
+	if dsn := os.Getenv(childDSN); dsn != "" {
+		instances.NameSessions(217, nil, true)
+		pool := must(pgxpool.New(context.Background(), dsn))
+		defer pool.Close()
+		if have, err := instances.ArchiveDirs(context.Background(), pool); err != nil || len(have) != 1 || have[0] != "the ctxd that answers" {
+			t.Errorf("%q %v", have, err)
+		}
+		return
+	}
 	f := newPackFixture(t)
-	t.Setenv("PGAPPNAME", "") // put back at the end
-	instances.NameSessions(217, nil, true)
-	t.Cleanup(func() { instances.NameSessions(217, nil, false) })
-	if have, err := instances.ArchiveDirs(context.Background(), f.pool); err != nil || len(have) != 1 || have[0] != "the ctxd that answers" {
-		t.Errorf("%q %v", have, err)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestThisCtxdHasADirectory$", "-test.v") //nolint:gosec // G204: the test binary itself
+	cmd.Env = append(os.Environ(), childDSN+"="+f.dsn, "PGAPPNAME=")
+	if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "--- PASS: TestThisCtxdHasADirectory") {
+		t.Errorf("%v\n%s", err, out)
 	}
 }
 

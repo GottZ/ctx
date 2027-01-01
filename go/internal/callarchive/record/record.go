@@ -112,8 +112,8 @@ type Options struct {
 	JanitorEvery  time.Duration // janitor interval (DefaultJanitorEvery)
 
 	// Directory is archive.cold_dir, the directory for the archive's files; "": this
-	// instance has none. With one, here or at another running instance, no day leaves the table
-	// unless a file has it.
+	// instance has none. With one, here or at another instance, no day leaves the table
+	// unless a file has it (store.IntendArchiveStore).
 	Directory string
 	// Tidy runs before each run of the janitor, the first one at the start:
 	// what a packing run that was stopped has left, and it returns the files that
@@ -147,14 +147,12 @@ const (
 	defaultSlots = 2
 	// DefaultInsertTimeout bounds one insert, gate included; a COMMIT whose
 	// answer it cuts off is asked about afterwards (committed).
-	defaultInsertTimeout = 5 * time.Second
+	defaultInsertTimeout = callarchive.InsertTimeout
 	// LockWait bounds the wait of a transaction that locks the archive against
 	// deletions and inserts, for all its locks together (Locks): the drop of a
 	// day, one a transaction, here and in internal/callarchive/cold, and the
 	// publication of a file there. Who asks for a lock behind it waits as long.
-	// It is half of what an insert may take, so the wait and the work under the
-	// locks together stay below it.
-	LockWait = defaultInsertTimeout / 2
+	LockWait = callarchive.LockWait
 	// DefaultJanitorEvery is the janitor's interval.
 	DefaultJanitorEvery = 10 * time.Minute
 	// lossWarnInterval throttles the loss WARN, process-wide.
