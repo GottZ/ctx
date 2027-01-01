@@ -35,10 +35,12 @@ func IntendedStore(row string) string {
 
 // FolderStore is the condition that the row of context_call_archive_stores is a place that was
 // a folder in a larger file system when a directory was entered as it, and not the top of one
-// (cold, directory.top): so it can be the folder below a disk that was not mounted. Its id has
-// version 8. One that a release before this one entered has version 7, whatever it was.
+// (cold, isTop): so it can be the folder below a disk that was not mounted. Its id has
+// version 8. One that a release before this one entered has version 7, whatever it was, and so
+// has one of which the kernel did not say what it is. A place with a note is none any more:
+// it has been opened at another path (cold, movedPlace).
 func FolderStore(row string) string {
-	return `coalesce(uuid_extract_version(` + row + `.id) = 8, false)`
+	return `coalesce(uuid_extract_version(` + row + `.id) = 8, false) AND ` + row + `.note IS NULL`
 }
 
 // IntendArchiveStore enters the directory dir, which this ctxd is started with, before

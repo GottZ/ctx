@@ -34,9 +34,10 @@ func (f *packFixture) start(t *testing.T, dir string) error {
 }
 
 // top says that a disk is mounted at dir: the directory f.disk is there (swap).
-func (f *packFixture) top(dir string) bool {
+func (f *packFixture) top(dir string) (top, folder bool) {
 	there, err := os.Stat(dir)
-	return err == nil && f.disk != nil && os.SameFile(there, f.disk)
+	top = err == nil && f.disk != nil && os.SameFile(there, f.disk)
+	return top, !top
 }
 
 // aDisk makes a directory beside dir that counts as a disk, for swap to mount it.
@@ -83,7 +84,7 @@ func refused(t *testing.T, when string, err error, says ...string) {
 const (
 	restartHelps = "it takes the place of that one when ctxd is started with it"
 	anotherPath  = "make an empty directory in it, of mode 0700, and start ctxd with that one"
-	staysThere   = "it gives way to no other, because it was a disk, or an older release entered it: have it back, or, if this one is right, copy ctxarc-store.json from there into this one"
+	staysThere   = "it gives way to no other, because it was a disk, ctxd cannot tell whether it was one, or it has been opened at another path since: have it back, or, if this one is right, copy ctxarc-store.json from there into this one"
 	whereFiles   = "The archive's files are there, another directory that was at this path before: have it back, or, if this is where they belong, copy everything that it holds, ctxarc-store.json included, into this one"
 )
 
@@ -559,6 +560,52 @@ func TestADiskGivesWayToNoOtherPath(t *testing.T) {
 				t.Errorf("%q, the places %q", names, f.places(t))
 			}
 		})
+	}
+}
+
+// TestAMovedPlaceGivesWayToNothing: a folder on a disk is the place, and is moved with its
+// marker to another path before a day was packed. Once ctxd has opened it there, a start without
+// the disk takes nothing at that path either, and the disk is the place as soon as it is back.
+func TestAMovedPlaceGivesWayToNothing(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	f.seed(t, 4)
+	first, moved, away := subdir(t, f.dir, "first"), filepath.Join(f.dir, "moved"), filepath.Join(f.dir, "away")
+	if err := errors.Join(f.start(t, first), os.Rename(first, moved), f.start(t, moved), os.Rename(moved, away)); err != nil {
+		t.Fatal(err)
+	}
+	f.dir = subdir(t, f.dir, "moved")
+	before := f.ids(t, `SELECT id::text FROM context_call_archive_stores`)
+	pack := func() error { _, err := Pack(ctx, f.options(testHooks{top: f.top}), packDay); return err }
+	refused(t, "a start without the disk", f.start(t, f.dir), "has no ctxarc-store.json", "Is the disk mounted? Nothing was written", "it gives way to no other")
+	refused(t, "packing without the disk", pack(), "Is the disk mounted? Nothing was written")
+	if names := f.names(t); len(names) != 0 || !slices.Equal(f.ids(t, `SELECT id::text FROM context_call_archive_stores`), before) {
+		t.Fatalf("in the folder below the disk: %q, the places %q", names, f.places(t))
+	}
+	swap(t, f.dir, away)
+	if err := errors.Join(f.start(t, f.dir), pack()); err != nil || len(f.names(t)) != 3 {
+		t.Errorf("the disk is back: %v, %q", err, f.names(t))
+	}
+}
+
+// TestAPlaceNobodyCanTellGivesWayToNothing: where the kernel does not say whether the directory
+// is the top of a file system, it can have been a disk, and is none that gives way.
+func TestAPlaceNobodyCanTellGivesWayToNothing(t *testing.T) {
+	ctx := context.Background()
+	f := newPackFixture(t)
+	first, other := subdir(t, f.dir, "first"), subdir(t, f.dir, "other")
+	start := func(dir string) error {
+		o := f.options(testHooks{top: func(string) (bool, bool) { return false, false }})
+		o.Dir, o.first = dir, true
+		_, err := Tidy(ctx, o)
+		return err
+	}
+	if err := start(first); err != nil {
+		t.Fatal(err)
+	}
+	refused(t, "another path", start(other), "Is the disk mounted? Nothing was written", staysThere)
+	if names := must(os.ReadDir(other)); len(names) != 0 || !slices.Equal(f.places(t), []string{"place " + first}) {
+		t.Errorf("%q, the places %q", names, f.places(t))
 	}
 }
 

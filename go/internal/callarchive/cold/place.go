@@ -68,7 +68,7 @@ func openPlace(ctx context.Context, o Options) (*place, func(), error) {
 	}
 	p, err := &place{disk: d, dir: o.Dir}, error(nil)
 	if o.test.top != nil {
-		d.top = o.test.top(o.Dir)
+		d.top, d.folder = o.test.top(o.Dir)
 	}
 	if o.test.disk != nil {
 		p.disk = o.test.disk(d)
@@ -175,6 +175,16 @@ func enterPlace(ctx context.Context, pool *pgxpool.Pool, id, dir string, instead
 	return nil
 }
 
+// movedPlace notes that the place id, which was entered at another path, was opened at dir. It
+// gives way to nothing from then on (store.FolderStore): the catalog has the first path alone,
+// so the folder below a disk that is missing at dir later would be one with another path.
+func movedPlace(ctx context.Context, pool *pgxpool.Pool, id, dir string) error {
+	if _, err := pool.Exec(ctx, `UPDATE context_call_archive_stores SET note = $2 WHERE id = $1::uuid AND note IS NULL`, id, "opened at "+dir+" since"); err != nil {
+		return fmt.Errorf("call archive: note the path of the place: %w", err)
+	}
+	return nil
+}
+
 // refuse refuses the directory d, which is none of the places, says why, and what an
 // operator can do.
 func (p places) refuse(d directory, dir, why string) error {
@@ -189,7 +199,7 @@ func (p places) refuse(d directory, dir, why string) error {
 	case p.unused && !slices.Contains(p.folder, false):
 		what = "The catalog never had a file there" + before + ": if this one is right all the same, make an empty directory in it, of mode 0700, and start ctxd with that one as archive.cold_dir and with no other ctxd that has one"
 	case p.unused:
-		what = "The catalog never had a file there" + before + ", but it gives way to no other, because it was a disk, or an older release entered it: have it back, or, if this one is right, copy " + markerName + " from there into this one while ctxd is stopped. If it is gone for good, unset CTX_ARCHIVE_COLD_DIR, restart ctxd, retire it (" + store.RetireCommand(p.at[0]) + "), and set this one again"
+		what = "The catalog never had a file there" + before + ", but it gives way to no other, because it was a disk, ctxd cannot tell whether it was one, or it has been opened at another path since: have it back, or, if this one is right, copy " + markerName + " from there into this one while ctxd is stopped. If it is gone for good, unset CTX_ARCHIVE_COLD_DIR, restart ctxd, retire it (" + store.RetireCommand(p.at[0]) + "), and set this one again"
 	}
 	return refuse("%s %s. Is the disk mounted? Nothing was written. %s", dir, why, what)
 }
@@ -219,7 +229,7 @@ func settleMarker(ctx context.Context, o Options, d directory, out disk) (string
 		return "", known.refuse(d, dir, "has no "+markerName+", and the catalog already knows a place for the archive's files ("+known.at[0]+")")
 	case errors.Is(err, fs.ErrNotExist):
 		id := uuid.Must(uuid.NewV7())
-		if !d.top {
+		if d.folder {
 			id[6] = id[6]&0x0f | 8<<4 // store.FolderStore
 		}
 		want.ID = id.String()
@@ -236,7 +246,10 @@ func settleMarker(ctx context.Context, o Options, d directory, out disk) (string
 		if m.Cluster != want.Cluster || m.Database != want.Database {
 			return "", refuse("%s belongs to another database (%q, cluster %s, oid %d; this one is %q, cluster %s, oid %d). Nothing was written", dir, m.Name, m.Cluster, m.Database, want.Name, want.Cluster, want.Database)
 		}
-		if slices.Contains(known.ids, m.ID) {
+		if i := slices.Index(known.ids, m.ID); i >= 0 {
+			if known.folder[i] && filepath.Clean(known.at[i]) != filepath.Clean(dir) {
+				return m.ID, movedPlace(ctx, pool, m.ID, dir)
+			}
 			return m.ID, nil
 		}
 		if len(known.ids) > len(instead) {

@@ -20,19 +20,19 @@ func TestTheTopOfAFileSystem(t *testing.T) {
 `
 	for _, c := range []struct {
 		what, id, at string
-		top          bool
+		top, folder  bool
 	}{
-		{"a disk", "52", "/srv/the archive", true},
-		{"a folder on it", "52", "/srv/the archive/in it", false},
-		{"the folder below a disk", "41", "/srv/archive", false},
-		{"that folder, given to a container", "61", "/archive", false},
-		{"a disk, given to a container", "62", "/disk", true},
-		{"a folder on it, given to a container", "63", "/folder", false},
-		{"a mount that is gone", "99", "/disk", false},
-		{"no word of the mount", "", "/disk", false},
+		{"a disk", "52", "/srv/the archive", true, false},
+		{"a folder on it", "52", "/srv/the archive/in it", false, true},
+		{"the folder below a disk", "41", "/srv/archive", false, true},
+		{"that folder, given to a container", "61", "/archive", false, true},
+		{"a disk, given to a container", "62", "/disk", true, false},
+		{"a folder on it, given to a container", "63", "/folder", false, true},
+		{"a mount that is gone", "99", "/disk", false, false},
+		{"no word of the mount", "", "/disk", false, false},
 	} {
-		if got := topOfMount("pos:\t0\nflags:\t0100000\nmnt_id:\t"+c.id+"\nino:\t2\n", mounts, c.at); got != c.top {
-			t.Errorf("%s: %v", c.what, got)
+		if top, folder := topOfMount("pos:\t0\nflags:\t0100000\nmnt_id:\t"+c.id+"\nino:\t2\n", mounts, c.at); top != c.top || folder != c.folder {
+			t.Errorf("%s: %v, %v", c.what, top, folder)
 		}
 	}
 	if runtime.GOOS != "linux" {
@@ -43,8 +43,8 @@ func TestTheTopOfAFileSystem(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := isTop(root); got != want {
-			t.Errorf("%s: %v", dir, got)
+		if top, folder := isTop(root); top != want || folder == want {
+			t.Errorf("%s: %v, %v", dir, top, folder)
 		}
 		_ = root.Close()
 	}

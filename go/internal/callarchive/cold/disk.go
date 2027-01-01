@@ -47,7 +47,8 @@ type outFile interface {
 // name of a run anywhere else.
 type directory struct {
 	root *os.Root
-	top  bool // isTop
+	// What isTop says; neither, when the kernel does not say it.
+	top, folder bool
 }
 
 // openDirectory opens dir after it has passed the perimeter of the call
@@ -81,43 +82,49 @@ func openDirectory(dir string) (directory, error) {
 		_ = root.Close()
 		return directory{}, refuse("archive.cold_dir: %v", err)
 	}
-	return directory{root: root, top: isTop(root)}, nil
+	d := directory{root: root}
+	d.top, d.folder = isTop(root)
+	return d, nil
 }
 
 // isTop says whether the directory is the top of a file system: a disk is mounted there, or
 // a container was given the mount point of one. The folder below a disk that is not mounted
-// never is. Where the kernel does not say, it is not.
-func isTop(root *os.Root) bool {
+// never is. folder: it is not the top of one. Where the kernel does not say, it is neither.
+func isTop(root *os.Root) (top, folder bool) {
 	d, err := root.Open(".")
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer func() { _ = d.Close() }()
 	at, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", d.Fd()))
 	if err != nil {
-		return false
+		return false, false
 	}
 	info, err := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", d.Fd()))
 	if err != nil {
-		return false
+		return false, false
 	}
 	mounts, err := os.ReadFile("/proc/self/mountinfo")
-	return err == nil && topOfMount(string(info), string(mounts), at)
+	if err != nil {
+		return false, false
+	}
+	return topOfMount(string(info), string(mounts), at)
 }
 
 // topOfMount reads isTop out of what the kernel says (proc_pid_fdinfo(5),
 // proc_pid_mountinfo(5)): the mount that the open directory is in has the top of its file
 // system, "/", at this path.
-func topOfMount(info, mounts, at string) bool {
+func topOfMount(info, mounts, at string) (top, folder bool) {
 	_, id, _ := strings.Cut(info, "mnt_id:")
 	id, _, _ = strings.Cut(strings.TrimSpace(id), "\n")
 	at = strings.NewReplacer(" ", `\040`, "\t", `\011`, "\n", `\012`, `\`, `\134`).Replace(at)
 	for line := range strings.Lines(mounts) {
 		if f := strings.Fields(line); len(f) > 4 && f[0] == id {
-			return f[3] == "/" && f[4] == at
+			top = f[3] == "/" && f[4] == at
+			return top, !top
 		}
 	}
-	return false
+	return false, false
 }
 
 func (d directory) Create(name string) (outFile, error) {
