@@ -219,6 +219,7 @@ func TestMigration187(t *testing.T) {
 
 	t.Run("stock", func(t *testing.T) {
 		pool := testdb.SetupTestDBUpTo(t, 186)
+		testdb.StoreColumns(t, pool)
 		m187Seed(t, pool, m187Titles)
 		before := m182Fingerprint(t, pool)
 		if err := store.RunMigrationsUpTo(ctx, pool, 187); err != nil {
@@ -250,6 +251,7 @@ func TestMigration187(t *testing.T) {
 
 	t.Run("inline_below_threshold", func(t *testing.T) {
 		pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 186)
+		testdb.StoreColumns(t, pool)
 		m187Seed(t, pool, m187Titles[:3])
 		run := m18xApply(t, dsn, pool, body, "context_blocks", 0, m187Read, m187Write)
 		t.Logf("migration 187 inline: %s; locks %v; reader waited %v, writer waited %v", run.took, run.modes, run.readerWaited, run.writerWaited)
@@ -280,6 +282,7 @@ func TestMigration187(t *testing.T) {
 
 	t.Run("built_out_of_band", func(t *testing.T) {
 		pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 186)
+		testdb.StoreColumns(t, pool)
 		m182Exec(t, pool, m187DDL)
 		before := m182Index(t, pool, "idx_context_derived_identity")
 		run := m18xApply(t, dsn, pool, body, "context_blocks", 0, m187Read, m187Write)
@@ -309,6 +312,7 @@ func TestMigration187(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 186)
+			testdb.StoreColumns(t, pool)
 			for _, s := range c.setup {
 				if !strings.HasPrefix(s, "UPDATE") && !strings.HasPrefix(s, "CREATE") {
 					s = "CREATE INDEX " + s
@@ -349,6 +353,7 @@ func TestMigration187(t *testing.T) {
 
 	t.Run("lock_timeout", func(t *testing.T) {
 		pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 186)
+		testdb.StoreColumns(t, pool)
 		m187Seed(t, pool, m187Titles[:1])
 		hold, err := pool.Begin(ctx)
 		if err != nil {

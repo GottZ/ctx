@@ -483,6 +483,7 @@ func gcProcs(t *testing.T, pool *pgxpool.Pool) []gcProc {
 // arguments, result and default; their bodies change.
 func TestMigration207ReplacesBothFormsInPlace(t *testing.T) {
 	pool := testdb.SetupTestDBUpTo(t, migrationGuardUnrounded-1)
+	testdb.StoreColumns(t, pool)
 	ctx := context.Background()
 	set := blocktype.NewRegistry().Snapshot()
 	rng := rand.New(rand.NewSource(2071))

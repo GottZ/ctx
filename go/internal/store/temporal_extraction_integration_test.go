@@ -188,6 +188,7 @@ func TestRefreshTemporalKeepsTheReviewOfARenamedBlock(t *testing.T) {
 // pick.
 func TestMigration190AddsTheExtractionWithoutTouchingARow(t *testing.T) {
 	pool := testdb.SetupTestDBUpTo(t, 189)
+	testdb.StoreColumns(t, pool)
 	ctx := context.Background()
 	b, err := store.UpsertBlock(ctx, pool, "i466", "Plan", i466Content, nil, nil, "private", false, store.SensitivityWrite{}, "")
 	if err != nil {

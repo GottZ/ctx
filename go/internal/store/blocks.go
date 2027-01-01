@@ -81,6 +81,12 @@ type Block struct {
 	// tests on an older schema run (Präambel 6), and the store surfaces answer
 	// a write, not a read.
 	UntrustedOrigin string `json:"untrusted_origin,omitempty"`
+	// Pack is the mark of a block an import took from a pack (migration 219),
+	// nil (omitempty: an absent key) for every other block. Filled by the
+	// reads of a block by id; a write's answer leaves it out, as it leaves
+	// UntrustedOrigin out. A block whose mark holds it as untrusted
+	// (PackMark.Held) reads Untrusted whatever its type says.
+	Pack *PackMark `json:"pack,omitempty"`
 	// Archived marks a block answered by GetArchivedBlock, the one read that
 	// returns an archived row (issue #201: the opt-in `include_archived` of MCP
 	// get and manage get). Every other path leaves it false — the read paths
@@ -912,6 +918,20 @@ func provenanceGateSQL(writer provenanceIdentity, badged bool, args []any) (stri
 		conflictRowDerivedSQL, derived.MetadataKey, len(args)-1, derived.MetadataKey, len(args)), args
 }
 
+// upsertGateSQL is the whole condition an upsert puts on the row it writes
+// over, in both forms: the provenance gate, and that no import holds the row
+// as untrusted (migration 219). It is decided where the provenance gate is and
+// for its reason: PostgreSQL evaluates the WHERE on the row the statement
+// locked, also one another transaction wrote while this one waited for it. A
+// badged writer is refused such a row too: the derived layer writes its own
+// blocks and no imported one. A row of a pack imported as trusted passes: it
+// is written over like any block, and its mark stays, because the SET list
+// does not name the column.
+func upsertGateSQL(writer provenanceIdentity, badged bool, args []any) (string, []any) {
+	gate, args := provenanceGateSQL(writer, badged, args)
+	return "(" + gate + ") AND NOT " + conflictRowPackHeldSQL, args
+}
+
 // guardInsertPath is the INSERT half of the gate (see provenanceWriter): the
 // identity must not be claimed by a derivative, live or archived — for a
 // badged writer, by a derivative of another identity.
@@ -1086,7 +1106,7 @@ func prepareUpsert(bounds BlockBounds, category, title, content string, tags []s
 	// they refuse is a row the statement leaves as it is (fitsSQL).
 	writer, badged := provenanceWriter(sens, metadata)
 	setClauses, bounded := upsertOverRow(func(column string) string { return "EXCLUDED." + column }, scopeExplicit, sens, typeName)
-	gate, args := provenanceGateSQL(writer, badged, args)
+	gate, args := upsertGateSQL(writer, badged, args)
 	query := fmt.Sprintf(`INSERT INTO context_blocks (%s)
 		VALUES (%s)
 		ON CONFLICT (category, title, scope) WHERE NOT is_archived DO UPDATE SET
@@ -1114,7 +1134,7 @@ func prepareUpsert(bounds BlockBounds, category, title, content string, tags []s
 		}
 		return param[column]
 	}, scopeExplicit, sens, typeName)
-	gate, heldArgs = provenanceGateSQL(writer, badged, heldArgs)
+	gate, heldArgs = upsertGateSQL(writer, badged, heldArgs)
 	overHeld := fmt.Sprintf(`UPDATE context_blocks SET
 			%s
 		WHERE id = $1::uuid AND %s
@@ -1179,13 +1199,13 @@ func upsertMetadataSQL(content, metadata, typeName string) string {
 }
 
 // refused is the reason the statement left the row it met as it is: the
-// request's bounds, or the S3 gate, which goes first. The statement holds the
-// row either way.
+// request's bounds, or the gate of upsertGateSQL, which goes first. The
+// statement holds the row either way.
 func (u upsertStatement) refused(ctx context.Context, tx pgx.Tx) error {
 	if u.bounds == (BlockBounds{}) {
-		return ErrProvenanceProtected
+		return u.gateRefusal(ctx, tx)
 	}
-	gate, args := provenanceGateSQL(u.writer, u.badged, slices.Clone(u.args[:6])) // category, tags, title, content, metadata, scope
+	gate, args := upsertGateSQL(u.writer, u.badged, slices.Clone(u.args[:6])) // category, tags, title, content, metadata, scope
 	err := u.bounds.refusal(ctx, tx, boundedWrite{tags: "$2::text[]", metadata: upsertMetadataSQL("$4", "$5::jsonb", u.typeName)},
 		LiveIdentitySQL("$1", "$3", "$6")+` AND `+gate, args...)
 	var bound *BlockBoundError
@@ -1195,12 +1215,28 @@ func (u upsertStatement) refused(ctx context.Context, tx pgx.Tx) error {
 	case err != nil && !errors.Is(err, pgx.ErrNoRows):
 		return fmt.Errorf("store: upsert block: %w", err)
 	}
-	return ErrProvenanceProtected
+	return u.gateRefusal(ctx, tx)
 }
 
 // exec is the in-transaction half of UpsertBlock: pre-read, the INSERT half of
 // the S3 gate, the upsert (which carries the conflict half) and the
 // stale-vector clear, in the caller's transaction.
+// gateRefusal names which half of upsertGateSQL turned the upsert away: the
+// row it met is held from a pack as untrusted (ErrPackProtected) or carries
+// derived provenance (ErrProvenanceProtected). It is read on the refusal path
+// only, after the statement wrote nothing, so a write that goes through pays
+// no read. It decides the word for the refusal and not the refusal: a read
+// fault, or no live row left to read, keeps the answer this path always gave.
+func (u upsertStatement) gateRefusal(ctx context.Context, tx pgx.Tx) error {
+	var held bool
+	if err := tx.QueryRow(ctx,
+		`SELECT `+packHeldSQL+` FROM context_blocks WHERE `+LiveIdentitySQL("$1", "$2", "$3"),
+		u.category, u.title, u.scope).Scan(&held); err != nil || !held {
+		return ErrProvenanceProtected //nolint:nilerr // a read fault keeps the answer of the gate before 219
+	}
+	return ErrPackProtected
+}
+
 func (u upsertStatement) exec(ctx context.Context, tx pgx.Tx) (*Block, error) {
 	category, title, scope := u.category, u.title, u.scope
 
@@ -1901,19 +1937,23 @@ func blockByIDColumns(omit BlockReadOmit) string {
 		metadata = "NULL::jsonb AS metadata"
 	}
 	return `id, category, tags, title, ` + content + `, ` + metadata + `, scope, sensitivity, sensitivity_source, type_name, lifecycle_state, type_source, created_at, updated_at,
-		        ` + untrustedOriginCol
+		        ` + untrustedOriginCol + `, ` + packMarkCol
 }
 
 // scanBlockByID scans one row of blockByIDColumns and fills the V-11 framing
 // from the caller's registry snapshot.
 func scanBlockByID(row pgx.Row, set *blocktype.Set) (*Block, error) {
 	b := &Block{}
+	var mark []byte
 	if err := row.Scan(&b.ID, &b.Category, &b.Tags, &b.Title, &b.Content, &b.Metadata, &b.Scope,
 		&b.Sensitivity, &b.SensitivitySource, &b.TypeName, &b.LifecycleState, &b.TypeSource, &b.CreatedAt, &b.UpdatedAt,
-		&b.UntrustedOrigin); err != nil {
+		&b.UntrustedOrigin, &mark); err != nil {
 		return nil, err
 	}
-	b.Untrusted = untrustedOf(set, b.TypeName) // V-11
+	b.Pack = scanPackMark(mark)
+	// V-11, and the mark as its second anchor: a block held as untrusted is
+	// foreign text also where its type's row does not say so.
+	b.Untrusted = untrustedOf(set, b.TypeName) || b.Pack.Held()
 	return b, nil
 }
 
@@ -1938,7 +1978,7 @@ func DeleteBlock(ctx context.Context, pool *pgxpool.Pool, id string, writeScopes
 	found, err := archiveSupersedesSource(ctx, pool, "store: delete block", id, writeScopes,
 		`UPDATE context_blocks SET is_archived = true, updated_at = now()
 		 WHERE id = $1 AND scope = ANY($2::text[]) AND NOT is_archived
-		   AND `+notDerivedSQL+`
+		   AND `+notServerHeldSQL+`
 		 RETURNING id, category, title, scope, created_at, updated_at`,
 		&b.ID, &b.Category, &b.Title, &b.Scope, &b.CreatedAt, &b.UpdatedAt)
 	if err != nil {
@@ -2571,21 +2611,18 @@ func pinnedUpdateMissReason(ctx context.Context, pool *pgxpool.Pool, id string, 
 // fail-open direction here on purpose: this function decides the MESSAGE, never
 // the outcome — the write itself was already refused by the WHERE.
 func updateBlockMissReason(ctx context.Context, pool *pgxpool.Pool, id string, writeScopes []string) error {
-	var protected bool
+	var notDerived, packHeld bool
 	if err := pool.QueryRow(ctx,
-		`SELECT metadata ? '`+derived.MetadataKey+`' FROM context_blocks
+		`SELECT `+notDerivedSQL+`, `+packHeldSQL+` FROM context_blocks
 		 WHERE id = $1 AND scope = ANY($2::text[]) AND NOT is_archived`,
 		id, writeScopes,
-	).Scan(&protected); err != nil {
+	).Scan(&notDerived, &packHeld); err != nil {
 		// No row (the ordinary miss) or a read fault: both leave the pre-wave
 		// answer in place. Not an error return — the outcome was already
 		// decided by the UPDATE that wrote nothing.
-		protected = false
+		return nil //nolint:nilerr // decides the message, never the outcome
 	}
-	if protected {
-		return ErrProvenanceProtected
-	}
-	return nil
+	return serverHeldReason(!notDerived, packHeld)
 }
 
 // runBlockUpdate runs a prepared by-id block update as ONE transaction: on a
@@ -4061,7 +4098,7 @@ func GuardResolve(ctx context.Context, pool *pgxpool.Pool, id, resolution string
 			),
 			updated_at = now()
 		WHERE id = $1 AND scope = ANY($2::text[]) AND NOT is_archived
-		  AND ` + notDerivedSQL + `
+		  AND ` + notServerHeldSQL + `
 		RETURNING id, title, category, scope, guard_status, created_at, updated_at`
 	case "keep":
 		query = `UPDATE context_blocks SET

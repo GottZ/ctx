@@ -188,16 +188,22 @@ func TestBuiltinInternalOnlySweep(t *testing.T) {
 				"list is refactored", name)
 		}
 	}
-	if len(locked) != 2 {
-		t.Errorf("write.internal_only carried by %d builtins (%v), want exactly 2 — insight and catalog", len(locked), locked)
+	if len(locked) != 3 {
+		t.Errorf("write.internal_only carried by %d builtins (%v), want exactly 3 — insight, catalog and pack", len(locked), locked)
 	}
-	if want := len(builtinPolicies()) - 2; len(open) != want {
+	if want := len(builtinPolicies()) - 3; len(open) != want {
 		t.Errorf("%d builtins stay claimable, want %d", len(open), want)
 	}
-	// The two lists must be the SAME two names the derived layer owns: a flag
-	// on a name outside StratumOf would be a second, silent derivation order.
+	// The derived two are the names StratumOf refuses when the registry row is
+	// gone (B15). pack (M219) is the third, and no derivation: it is the type
+	// of a block an import holds from a pack as untrusted. Its name is kept
+	// from a client by the registry policy alone (the claim gate reads
+	// write.internal_only, and a type write may not drop the flag of a
+	// built-in that carries it, in any scope), not by derived.StratumOf. What
+	// keeps a client from writing such a block does not hang on the name at
+	// all: the store refuses by the block's mark (store.ErrPackProtected).
 	for name := range locked {
-		if !derived.IsDerivedType(name) {
+		if !derived.IsDerivedType(name) && name != "pack" {
 			t.Errorf("builtin %q is internal_only but not a derived type — if that is intended it "+
 				"needs its own justification here, because derived.StratumOf is what refuses the "+
 				"name when the registry row is gone (B15)", name)

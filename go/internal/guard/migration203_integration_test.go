@@ -29,6 +29,7 @@ const migrationGuardModel = 203
 
 func TestMigration203AddsTheModelFormBesideThe201Form(t *testing.T) {
 	pool := testdb.SetupTestDBUpTo(t, 202)
+	testdb.StoreColumns(t, pool)
 	ctx := context.Background()
 	set := blocktype.NewRegistry().Snapshot()
 	rng := rand.New(rand.NewSource(2041))

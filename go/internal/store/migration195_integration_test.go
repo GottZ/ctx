@@ -98,6 +98,7 @@ func TestMigration195(t *testing.T) {
 
 	t.Run("stock", func(t *testing.T) {
 		pool := testdb.SetupTestDBUpTo(t, 194)
+		testdb.StoreColumns(t, pool)
 		want := m195Seed(t, pool)
 		before := m195Listing(t, pool)
 		if err := store.RunMigrationsUpTo(ctx, pool, 195); err != nil {
@@ -124,6 +125,7 @@ func TestMigration195(t *testing.T) {
 
 	t.Run("inline_below_threshold", func(t *testing.T) {
 		pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 194)
+		testdb.StoreColumns(t, pool)
 		m195Seed(t, pool)
 		run := m18xApply(t, dsn, pool, body, "context_blocks", 0, m195Read, m195Write)
 		t.Logf("migration 195 inline: %s; locks %v; reader waited %v, writer waited %v", run.took, run.modes, run.readerWaited, run.writerWaited)
@@ -162,6 +164,7 @@ func TestMigration195(t *testing.T) {
 	// and leaves the standing one alone.
 	t.Run("one_of_two", func(t *testing.T) {
 		pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 194)
+		testdb.StoreColumns(t, pool)
 		m195Seed(t, pool)
 		m182Exec(t, pool, m195Indexes[0].ddl)
 		kept := m182Index(t, pool, m195Indexes[0].name)
@@ -195,6 +198,7 @@ func TestMigration195(t *testing.T) {
 		} {
 			t.Run(ix.name+"/"+c.name, func(t *testing.T) {
 				pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 194)
+				testdb.StoreColumns(t, pool)
 				m195Seed(t, pool)
 				if c.reltuples > 0 {
 					m193Analysed(t, pool)
@@ -389,6 +393,7 @@ func TestMigration195InlineBuildWriterWait(t *testing.T) {
 	}
 	cic := os.Getenv("CTX_M195_CIC") != ""
 	pool := testdb.SetupTestDBUpTo(t, 194)
+	testdb.StoreColumns(t, pool)
 	m182Exec(t, pool, `DROP INDEX IF EXISTS idx_embedding_hnsw`)
 	have := 0
 	for _, rows := range sizes {

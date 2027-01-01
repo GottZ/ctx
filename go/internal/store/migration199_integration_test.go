@@ -28,6 +28,7 @@ const migration199File = "199_dream_keywords_json_artifacts.sql"
 func TestMigration199(t *testing.T) {
 	ctx := context.Background()
 	pool := testdb.SetupTestDBUpTo(t, 198)
+	testdb.StoreColumns(t, pool)
 
 	cases := []struct {
 		title    string

@@ -22,12 +22,15 @@ import (
 
 // getFieldNames is every name `fields` accepts: the keys a get answer can carry,
 // in answer order. guard_status and workflow_status are keys of store.Block
-// that the by-id read never fills, so they are not among them; the getInput
+// that the by-id read never fills, so they are not among them. pack, the mark
+// of a block from a pack (migration 219), is a field like any other and no
+// framing key: what a reader must not lose of it is `untrusted`, which a held
+// block carries and a projection keeps. The getInput
 // field description lists the same names (get_fields_test.go pins both).
 var getFieldNames = []string{
 	"id", "category", "tags", "title", "content", "metadata", "scope",
 	"sensitivity", "sensitivity_source", "type", "lifecycle_state", "type_source",
-	"untrusted", "untrusted_origin", "archived", "created_at", "updated_at",
+	"untrusted", "untrusted_origin", "pack", "archived", "created_at", "updated_at",
 }
 
 // getFramingKeys are statements about the block rather than data of it: the

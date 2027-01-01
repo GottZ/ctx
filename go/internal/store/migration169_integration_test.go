@@ -143,6 +143,7 @@ func TestMigration169_ChunkLifecycleRepair(t *testing.T) {
 	}
 	ctx := context.Background()
 	pool := testdb.SetupTestDBUpTo(t, 168)
+	testdb.StoreColumns(t, pool)
 
 	pointer, err := store.UpsertBlock(ctx, pool, "decisions", "m169 superseder", "m169 newer block",
 		nil, nil, "private", false, store.SensitivityWrite{}, "")

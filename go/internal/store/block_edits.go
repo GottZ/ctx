@@ -242,12 +242,12 @@ type contentEditPlan struct {
 }
 
 // editTargetWhere is the WHERE of the reads of an update's edits: UpdateBlock's,
-// so a block outside the write scopes, an archived block and a derivative are
-// a miss here as there — no match count is computed over text the caller may
-// not write.
+// so a block outside the write scopes, an archived block, a derivative and a
+// block held from a pack as untrusted are a miss here as there — no match
+// count is computed over text the caller may not write.
 const editTargetWhere = `
 	 WHERE id = $1 AND scope = ANY($2::text[]) AND NOT is_archived
-	   AND ` + notDerivedSQL
+	   AND ` + notServerHeldSQL
 
 // readEditTargetSQL reads the content an update's edits apply to, and its
 // version (content_hash), without a lock.

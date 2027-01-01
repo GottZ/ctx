@@ -83,6 +83,7 @@ func TestMigration193(t *testing.T) {
 
 	t.Run("stock", func(t *testing.T) {
 		pool := testdb.SetupTestDBUpTo(t, 192)
+		testdb.StoreColumns(t, pool)
 		want := m193Seed(t, pool)
 		before := m182Fingerprint(t, pool)
 		if err := store.RunMigrationsUpTo(ctx, pool, 193); err != nil {
@@ -101,6 +102,7 @@ func TestMigration193(t *testing.T) {
 
 	t.Run("inline_below_threshold", func(t *testing.T) {
 		pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 192)
+		testdb.StoreColumns(t, pool)
 		m193Seed(t, pool)
 		run := m18xApply(t, dsn, pool, body, "context_blocks", 0, m193Read, m193Write)
 		t.Logf("migration 193 inline: %s; locks %v; reader waited %v, writer waited %v", run.took, run.modes, run.readerWaited, run.writerWaited)
@@ -131,6 +133,7 @@ func TestMigration193(t *testing.T) {
 
 	t.Run("built_out_of_band", func(t *testing.T) {
 		pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 192)
+		testdb.StoreColumns(t, pool)
 		m182Exec(t, pool, m193DDL)
 		before := m182Index(t, pool, pendingTypeIndex)
 		run := m18xApply(t, dsn, pool, body, "context_blocks", 0, m193Read, m193Write)
@@ -158,6 +161,7 @@ func TestMigration193(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 192)
+			testdb.StoreColumns(t, pool)
 			m193Seed(t, pool)
 			if c.reltuples > 0 {
 				// ctx_migration_rows trusts an estimate only for a table
@@ -205,6 +209,7 @@ func TestMigration193(t *testing.T) {
 
 	t.Run("lock_timeout", func(t *testing.T) {
 		pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 192)
+		testdb.StoreColumns(t, pool)
 		m193Seed(t, pool)
 		hold, err := pool.Begin(ctx)
 		if err != nil {
@@ -275,6 +280,7 @@ func TestMigration193InlineBuildWriterWait(t *testing.T) {
 	}
 	build := "CREATE INDEX " + m193DDL[len("CREATE INDEX CONCURRENTLY "):]
 	pool := testdb.SetupTestDBUpTo(t, 192)
+	testdb.StoreColumns(t, pool)
 	m182Exec(t, pool, `DROP INDEX IF EXISTS idx_embedding_hnsw`)
 	have := 0
 	for _, rows := range sizes {

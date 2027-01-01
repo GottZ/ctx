@@ -72,6 +72,7 @@ func TestMigration194DreamIndex(t *testing.T) {
 
 	t.Run("stock", func(t *testing.T) {
 		pool := testdb.SetupTestDBUpTo(t, 193)
+		testdb.StoreColumns(t, pool)
 		want := m194DreamSeed(t, pool)
 		if err := store.RunMigrationsUpTo(ctx, pool, 194); err != nil {
 			t.Fatalf("run migrations: %v", err)
@@ -87,6 +88,7 @@ func TestMigration194DreamIndex(t *testing.T) {
 
 	t.Run("inline_below_threshold", func(t *testing.T) {
 		pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 193)
+		testdb.StoreColumns(t, pool)
 		m194DreamSeed(t, pool)
 		run := m18xApply(t, dsn, pool, body, "context_blocks", 0, m194Read, m194Write)
 		t.Logf("migration 194 inline: %s; locks %v; reader waited %v, writer waited %v", run.took, run.modes, run.readerWaited, run.writerWaited)
@@ -128,6 +130,7 @@ func TestMigration194DreamIndex(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			pool, dsn := testdb.SetupTestDBUpToWithDSN(t, 193)
+			testdb.StoreColumns(t, pool)
 			m194DreamSeed(t, pool)
 			if c.reltuples > 0 {
 				m193Analysed(t, pool)
@@ -249,6 +252,7 @@ func TestMigration194DreamIndexInlineBuildWriterWait(t *testing.T) {
 	}
 	build := "CREATE INDEX " + m194DDL[len("CREATE INDEX CONCURRENTLY "):]
 	pool := testdb.SetupTestDBUpTo(t, 193)
+	testdb.StoreColumns(t, pool)
 	m182Exec(t, pool, `DROP INDEX IF EXISTS idx_embedding_hnsw`)
 	have := 0
 	for _, rows := range sizes {

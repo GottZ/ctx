@@ -418,17 +418,28 @@ func lockSupersedesPair(ctx context.Context, tx pgx.Tx, category, title, scope, 
 		return supersedesTarget{}, "", fmt.Errorf("store: supersedes: lock source: %w", err)
 	}
 
+	var packHeld bool
 	err = tx.QueryRow(ctx,
-		`SELECT type_name, lifecycle_state = 'chunk' OR (source_id IS NOT NULL AND chunk_index IS NOT NULL)
+		`SELECT type_name, lifecycle_state = 'chunk' OR (source_id IS NOT NULL AND chunk_index IS NOT NULL),
+		        `+packHeldSQL+`
 		   FROM context_blocks
 		  WHERE id = $1::uuid AND scope = $2 AND NOT is_archived
 		  FOR NO KEY UPDATE`,
-		tgt.id, scope).Scan(&tgt.typeName, &tgt.chunk)
+		tgt.id, scope).Scan(&tgt.typeName, &tgt.chunk, &packHeld)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return supersedesTarget{}, "", ErrSupersedesTarget
 	}
 	if err != nil {
 		return supersedesTarget{}, "", fmt.Errorf("store: supersedes: lock target: %w", err)
+	}
+	// A block an import holds as untrusted is not superseded by a client's
+	// (migration 219): the declaration would settle imported text as replaced
+	// by text written here. Decided on the row this transaction locked. Its
+	// type refuses it as well (dream.linkable is off), but as a refusal about
+	// the type; this one is about the block, and the surfaces answer it 403
+	// pack_protected.
+	if packHeld {
+		return supersedesTarget{}, "", ErrPackProtected
 	}
 	if tgt.id == sourceID {
 		return supersedesTarget{}, "", ErrSupersedesTarget

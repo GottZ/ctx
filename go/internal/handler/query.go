@@ -1599,6 +1599,9 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	// Step 6g (issue #280): the untrusted_origin record of each remaining
 	// result (sourceOrigins).
 	origins := h.sourceOrigins(ctx, results, requestID)
+	// The second anchor of the framing below: the blocks an import holds as
+	// untrusted (sourcesHeld), whatever their type's row says.
+	packHeld := h.sourcesHeld(ctx, results, requestID)
 
 	// Step 7: Convert RRF results to LLM source format.
 	now = time.Now()
@@ -1624,7 +1627,7 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 			// snapshot that produced the visibility allowlist this result came
 			// through — so the flag and the type's admission to retrieval can
 			// never come from two generations.
-			Untrusted:       typeSet.IsUntrusted(r.TypeName),
+			Untrusted:       sourceUntrusted(typeSet, r.TypeName, packHeld[r.ID]),
 			UntrustedOrigin: origins[r.ID],
 		}
 	}
