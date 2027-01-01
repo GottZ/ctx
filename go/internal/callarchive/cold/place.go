@@ -188,18 +188,19 @@ func movedPlace(ctx context.Context, pool *pgxpool.Pool, id, dir string) error {
 // refuse refuses the directory d, which is none of the places, says why, and what an
 // operator can do.
 func (p places) refuse(d directory, dir, why string) error {
-	before := ""
+	before, remove := "", ""
 	if filepath.Clean(p.at[0]) == filepath.Clean(dir) {
 		before = ", another directory that was at this path before"
+		remove = ", check the copy, and remove what was copied from there, " + markerName + " included, before ctxd starts: with its marker ctxd takes that directory for the place whenever it is at this path again, as when a disk is missing"
 	}
-	what := "The archive's files are there" + before + ": have it back, or, if this is where they belong, copy everything that it holds, " + markerName + " included, into this one while ctxd is stopped"
+	what := "The archive's files are there" + before + ": have it back, or, if this is where they belong, copy everything that it holds, " + markerName + " included, into this one while ctxd is stopped" + remove
 	switch {
 	case p.giveWay(d, dir):
 		what = "The catalog never had a file there" + before + ": if this is the right directory, it takes the place of that one when ctxd is started with it and no other ctxd that has one is running"
 	case p.unused && !slices.Contains(p.folder, false):
 		what = "The catalog never had a file there" + before + ": if this one is right all the same, make an empty directory in it, of mode 0700, and start ctxd with that one as archive.cold_dir and with no other ctxd that has one"
 	case p.unused:
-		what = "The catalog never had a file there" + before + ", but it gives way to no other, because it was a disk, ctxd cannot tell whether it was one, or it has been opened at another path since: have it back, or, if this one is right, copy " + markerName + " from there into this one while ctxd is stopped. If it is gone for good, unset CTX_ARCHIVE_COLD_DIR, restart ctxd, retire it (" + store.RetireCommand(p.at[0]) + "), and set this one again"
+		what = "The catalog never had a file there" + before + ", but it gives way to no other, because it was a disk, ctxd cannot tell whether it was one, or it has been opened at another path since: have it back, or, if this one is right, copy " + markerName + " from there into this one while ctxd is stopped" + remove + ". If it is gone for good, unset CTX_ARCHIVE_COLD_DIR, restart ctxd, retire it (" + store.RetireCommand(p.at[0]) + "), and set this one again"
 	}
 	return refuse("%s %s. Is the disk mounted? Nothing was written. %s", dir, why, what)
 }

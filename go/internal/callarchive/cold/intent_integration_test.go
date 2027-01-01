@@ -80,12 +80,14 @@ func refused(t *testing.T, when string, err error, says ...string) {
 }
 
 // What a refusal says to do: restart, for a place that gives way then; use another path, for
-// one that does not; have back what gives way to nothing; and see where its files are.
+// one that does not; have back what gives way to nothing; and see where its files are. What was
+// at the same path before, as the folder below a disk, is not to keep the marker after a copy.
 const (
 	restartHelps = "it takes the place of that one when ctxd is started with it"
 	anotherPath  = "make an empty directory in it, of mode 0700, and start ctxd with that one"
 	staysThere   = "it gives way to no other, because it was a disk, ctxd cannot tell whether it was one, or it has been opened at another path since: have it back, or, if this one is right, copy ctxarc-store.json from there into this one"
-	whereFiles   = "The archive's files are there, another directory that was at this path before: have it back, or, if this is where they belong, copy everything that it holds, ctxarc-store.json included, into this one"
+	whereFiles   = "The archive's files are there, another directory that was at this path before: have it back, or, if this is where they belong, copy everything that it holds, ctxarc-store.json included, into this one while ctxd is stopped" + removeThere
+	removeThere  = ", check the copy, and remove what was copied from there, ctxarc-store.json included, before ctxd starts: with its marker ctxd takes that directory for the place whenever it is at this path again, as when a disk is missing"
 )
 
 // rows are the ids of a query.
@@ -383,7 +385,7 @@ func TestAPlaceWithoutAFileGivesWay(t *testing.T) {
 	}
 	swap(t, f.dir, disk)
 	refused(t, "packing, the disk is gone", pack(), staysThere)
-	refused(t, "a start, the disk is gone", f.start(t, f.dir), "its ctxarc-store.json is that of another directory. Is the disk mounted?", staysThere)
+	refused(t, "a start, the disk is gone", f.start(t, f.dir), "its ctxarc-store.json is that of another directory. Is the disk mounted?", staysThere+" while ctxd is stopped"+removeThere+". If it is gone for good")
 	if names := f.names(t); !slices.Equal(names, []string{markerName}) {
 		t.Fatalf("in the folder below the disk: %q", names)
 	}
@@ -630,7 +632,11 @@ func TestAPlaceWithAFileStays(t *testing.T) {
 		return err
 	}
 	refused(t, "the disk", open(f.dir), "Is the disk mounted? Nothing was written", whereFiles)
-	refused(t, "another path", open(subdir(t, disk, "other")), "Is the disk mounted? Nothing was written", "The archive's files are there: have it back")
+	another := open(subdir(t, disk, "other"))
+	refused(t, "another path", another, "Is the disk mounted? Nothing was written", "The archive's files are there: have it back")
+	if strings.Contains(another.Error(), removeThere) {
+		t.Errorf("it was at another path: %v", another)
+	}
 	if names := f.names(t); len(names) != 0 || !slices.Equal(f.places(t), stores) || f.table(t) != table {
 		t.Errorf("on the disk: %q, the places %q", names, f.places(t))
 	}
