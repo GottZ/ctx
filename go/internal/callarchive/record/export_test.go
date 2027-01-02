@@ -1,6 +1,7 @@
 package record
 
 import (
+	"context"
 	"sync"
 	"time"
 )
@@ -39,6 +40,19 @@ func ParkedForTest(r *Recorder) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.parking.rows
+}
+
+// OrderCountsAskedForTest is how many numbers the counts of the erasure orders have had.
+func OrderCountsAskedForTest(r *Recorder) int64 {
+	r.jmu.Lock()
+	defer r.jmu.Unlock()
+	return r.ordersAsked
+}
+
+// CountOrdersForTest is the count behind a deletion, which has its number (OrdersGiven).
+func CountOrdersForTest(r *Recorder) (count func(context.Context)) {
+	asked := r.askCount()
+	return func(ctx context.Context) { r.countOrders(ctx, asked) }
 }
 
 // AccountForTest is what the memory account holds.

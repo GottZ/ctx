@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GottZ/ctx/internal/callarchive"
 	"github.com/GottZ/ctx/internal/store"
 )
 
@@ -43,6 +44,11 @@ func TestShutdownBudgetSumsTheSteps(t *testing.T) {
 	sum := shutdownHTTPTimeout + forceSettleTimeout + rejectionFlushTimeout + max(gatewayStopTimeout, llmlogSettleTimeout) + llmlogSettleTimeout
 	if sum != 31*time.Second {
 		t.Errorf("bounded shutdown steps sum to %s, want 31s (minCtxStopGrace)", sum)
+	}
+	// The pool waits for the count of the erasure orders behind a deletion (#698). Behind one
+	// that ends within the HTTP drain it begins with that at the latest, and runs beside the other steps.
+	if counted := shutdownHTTPTimeout + callarchive.InsertTimeout; counted > sum {
+		t.Errorf("the count behind a deletion can end %s after the signal, past the %s of the steps", counted, sum)
 	}
 }
 

@@ -411,10 +411,18 @@ func (f *packFixture) recording(t testing.TB, ask func(context.Context) (record.
 }
 
 func notCopied(s *callarchive.OrderCopies) int64 {
-	if s == nil || s.NotCopied == nil {
+	if s == nil {
 		return -1
 	}
-	return *s.NotCopied
+	return known(s.NotCopied)
+}
+
+// known is a number of the status, -1 when that says that it is not known.
+func known(n *int64) int64 {
+	if n == nil {
+		return -1
+	}
+	return *n
 }
 
 // A directory that does not answer holds up no deletion, and the orders count as missing at
@@ -444,7 +452,7 @@ func TestNoDeletionWaitsForTheDirectory(t *testing.T) {
 	}
 	answer()
 	until(t, "the orders are copied", func() bool { return notCopied(r.Stats().OrderCopies) == 0 })
-	if s := r.Stats().OrderCopies; s.Orders != 3 || s.Error != "" || len(f.files(t)) != 3 {
+	if s := r.Stats().OrderCopies; known(s.Orders) != 3 || s.Error != "" || len(f.files(t)) != 3 {
 		t.Errorf("%+v, files %v", s, f.files(t))
 	}
 	f.clear(t, "pk-a")
@@ -493,12 +501,12 @@ func TestWhatIsNotKnownIsNotCopied(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, when := range []string{"another one has one that nothing could open", "another one has one"} {
-		if s := bare(""); s == nil || s.NotCopied != nil || s.Orders != 1 || !strings.Contains(s.Error, "this instance has no archive.cold_dir") {
+		if s := bare(""); s == nil || s.NotCopied != nil || known(s.Orders) != 1 || !strings.Contains(s.Error, "this instance has no archive.cold_dir") {
 			t.Errorf("%s: %+v", when, s)
 		}
 		f.copyOrders(t, testHooks{})
 	}
-	if s := bare(f.dir); s == nil || s.NotCopied != nil || s.Orders != 1 || !strings.Contains(s.Error, "cannot start the process that works there") {
+	if s := bare(f.dir); s == nil || s.NotCopied != nil || known(s.Orders) != 1 || !strings.Contains(s.Error, "cannot start the process that works there") {
 		t.Errorf("this one has a directory and no worker: %+v", s)
 	}
 }
