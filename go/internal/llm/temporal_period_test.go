@@ -221,3 +221,72 @@ func TestWeekAndMonthBeforeLast(t *testing.T) {
 		t.Errorf("a week the rules do not know: %+v, want the fallback", r)
 	}
 }
+
+// TestBeforeLastWithAWordBehind: "last" can belong to the word behind it, and
+// "the week before last Friday" is then no "week before last": the rules for
+// that word read the question, or none does and the model is asked. Behind
+// "last" the phrase ends with the question or with a mark that closes it.
+func TestBeforeLastWithAWordBehind(t *testing.T) {
+	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC) // a Wednesday
+	const week, month, none = "2026-11-30 – 2026-12-06", "2026-10-01 – 2026-10-31", ""
+	for q, want := range map[string]string{
+		// "last" belongs to the word behind it.
+		"What broke the week before last Friday?":               "2026-12-11",
+		"What did we change in the week before last Christmas?": "2025-12-25",
+		"What did we ship in the week before last month?":       "2026-11-01 – 2026-11-30",
+		"the month before last month":                           "2026-11-01 – 2026-11-30",
+		"the month before last weekend":                         "2026-12-12 – 2026-12-13",
+		"the week before last May":                              none,
+		"the week before last week":                             none,
+		"What did we ship in the month before last summer?":     none,
+		"the month before last release, what broke?":            none,
+		// So it does where a mark or a letter outside ASCII opens that word.
+		"the week before last-minute fixes":          none,
+		"the week before last\u2011minute fixes":     none, // a hyphen that breaks no line
+		"the week before last.fm went down":          none,
+		"the week before last .NET update":           none,
+		"the week before last (failed) deploy":       none,
+		"the week before last \"Friday deploy\"":     "2026-12-11",
+		"the week before last **Friday**":            none,
+		"the week before last Übergabe":              none,
+		"the month before last Überprüfung":          none,
+		"the week before last\nFriday was a holiday": "2026-12-11",
+		"the week before last\u2009Friday":           "2026-12-11", // a thin space
+		// It does not where the phrase ends.
+		"the week before last":                         week,
+		"What did we do in the week before last ?":     week,
+		"the week before last...":                      week,
+		"the week before last, what did we deploy?":    week,
+		"the week before last,what did we deploy?":     week,
+		"the week before last. Did Friday go well?":    week,
+		"the week before last, not last Friday":        week,
+		"the week before last—what did we deploy?":     week,
+		"the week before last – what did we deploy?":   week,
+		"the week before last - what did we deploy?":   week,
+		"the week before last -- what did we deploy?":  week,
+		"What happened in \"the week before last\"?":   week,
+		"the \"week before last.\"":                    week,
+		"What did we do **the week before last**?":     week,
+		"(the week before last) what did we deploy?":   week,
+		"the week before last's deploys":               week,
+		"the week before last’s deploys":               week,
+		"the month before last.":                       month,
+		"the month before last, what did we ship?":     month,
+		"the month before last - what did we ship?":    month,
+		"What changed in \"the month before last\"?":   month,
+		"Was war in der vorletzten Woche vor der Tür?": week,
+		"Was kam im vorletzten Monat dazu?":            month,
+	} {
+		got := none
+		if r := NormalizeTemporalRules(q, now); r != nil {
+			spans := make([]string, 0, len(r.Dates))
+			for _, d := range r.Dates {
+				spans = append(spans, periodSpan(d))
+			}
+			got = strings.Join(spans, ", ")
+		}
+		if got != want {
+			t.Errorf("%q: %q, want %q", q, got, want)
+		}
+	}
+}

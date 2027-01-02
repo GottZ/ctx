@@ -3205,6 +3205,17 @@ var simpleKeywords = []simpleKW{
 
 // --- Regex Patterns ---.
 
+// phraseEnd is what may stand behind the "last" of "the week before last".
+// The word behind it takes the "last" with it ("the week before last Friday",
+// "the month before last release"): the phrase is then another one, and the
+// other rules or the model read it. So behind "last" stands nothing with a
+// letter or a digit any more, a punctuation mark right at it ("last,",
+// "last's", "last—what"), dots or hyphens with no word glued to them
+// ("last. Then", not "last.fm" and "last-minute", nor with the hyphens U+2010
+// and U+2011), or marks between spaces ("last - what"). A mark behind a space
+// opens the next word ("last .NET", `last "big deploy"`).
+const phraseEnd = `(?:[^\p{L}\p{N}]*$|[^\P{P}_.\x{2010}\x{2011}-]|[.-]+[^\p{L}\p{N}_]|\s+[.,;:!?…–—-]+\s)`
+
 var (
 	reVorNTagen       = regexp.MustCompile(`(?i)vor\s+(\d+)\s+tag(?:en)?`)
 	reInNTagen        = regexp.MustCompile(`(?i)in\s+(\d+)\s+tag(?:en)?`)
@@ -3212,12 +3223,12 @@ var (
 	reInEinerWoche    = regexp.MustCompile(`(?i)in\s+einer\s+woche`)
 	reLastWeekDE     = regexp.MustCompile(`(?i)\bletzte[n]?\s+woche`)
 	// "the week before last", the German one with the "letzte" of last week in it.
-	reWeekBeforeLast  = regexp.MustCompile(`(?i)\bvorletzte[nr]?\s+woche|\bweek\s+before\s+last\b`)
+	reWeekBeforeLast  = regexp.MustCompile(`(?i)\bvorletzte[nr]?\s+woche|\bweek\s+before\s+last` + phraseEnd)
 	reThisWeekDE      = regexp.MustCompile(`(?i)diese[rn]?\s+woche`)
 	reNextWeekDE   = regexp.MustCompile(`(?i)n[äa]chste[n]?\s+woche`)
 	reWeekAfterNextDE = regexp.MustCompile(`(?i)[üu]bern[äa]chste[n]?\s+woche`)
 	reLastMonthDE    = regexp.MustCompile(`(?i)\bletzte[n]?\s+monat`)
-	reMonthBeforeLast = regexp.MustCompile(`(?i)\bvorletzte[nr]?\s+monat|\bmonth\s+before\s+last\b`)
+	reMonthBeforeLast = regexp.MustCompile(`(?i)\bvorletzte[nr]?\s+monat|\bmonth\s+before\s+last` + phraseEnd)
 	reThisMonthDE     = regexp.MustCompile(`(?i)diese[nrms]?\s+monat`)
 	reThisWeek        = regexp.MustCompile(`(?i)this\s+week`)
 	reNextWeek        = regexp.MustCompile(`(?i)next\s+week`)
