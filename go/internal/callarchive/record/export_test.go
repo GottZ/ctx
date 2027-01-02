@@ -41,5 +41,12 @@ func ParkedForTest(r *Recorder) int {
 	return r.parking.rows
 }
 
+// OrderCountsAskedForTest is how many numbers the counts of the erasure orders have had.
+func OrderCountsAskedForTest(r *Recorder) int64 {
+	r.jmu.Lock()
+	defer r.jmu.Unlock()
+	return r.ordersAsked
+}
+
 // AccountForTest is what the memory account holds.
 func AccountForTest(r *Recorder) int64 { return r.account.used.Load() }

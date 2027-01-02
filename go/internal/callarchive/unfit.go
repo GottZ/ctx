@@ -22,12 +22,14 @@ type UnfitFile struct {
 type OrderCopies struct {
 	// At is when the orders of the catalog were counted: at each run of the janitor, and
 	// behind each deletion of this instance when it copies the orders (record.OrdersGiven).
-	At     time.Time `json:"at"`
-	Orders int64     `json:"orders"`
+	At time.Time `json:"at"`
+	// Orders are those of the catalog. nil: they could not be counted, and Error says why.
+	Orders *int64 `json:"orders"`
 	// NotCopied are those of them that are not known to be in the directory as the catalog
 	// has them. nil: that is not known, and Error says why.
 	NotCopied *int64 `json:"not_copied"`
-	// Error is why the last copying did not do all it had to; "" when it did.
+	// Error is why the last copying did not do all it had to, or the orders could not be
+	// counted; "" when it did.
 	Error string `json:"error,omitempty"`
 }
 

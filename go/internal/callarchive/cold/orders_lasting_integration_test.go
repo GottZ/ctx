@@ -36,8 +36,8 @@ func (d askedDisk) Remove(name string) error {
 	return d.ask("remove "+name, func() error { return d.disk.Remove(name) })
 }
 
-func (d askedDisk) Names() ([]string, error) {
-	names, err := d.disk.Names()
+func (d askedDisk) Names() (names []string, err error) {
+	err = d.ask("list the names", func() error { names, err = d.disk.Names(); return err })
 	return slices.DeleteFunc(names, func(n string) bool { return n == d.hides }), err
 }
 
@@ -89,14 +89,20 @@ func TestACopyCountsWhenItsNameLasts(t *testing.T) {
 	if f.missing(t, c) != 0 || c.Error != "" || c.Written != 0 || !slices.Equal(f.files(t), []string{after}) {
 		t.Errorf("the names are synced: %+v, %d missing, files %v", c, f.missing(t, c), f.files(t))
 	}
-	if want := []string{"sync the names", "remove " + before}; !slices.Equal(asked, want) {
+	// The sync comes behind the listing: one before it is for none of the names that came between.
+	if want := []string{"list the names", "sync the names", "remove " + before}; !slices.Equal(asked, want) {
 		t.Errorf("the disk was asked to %q, want %q", asked, want)
 	}
-	// One sync is for all the names that a run found.
+	// One sync is for all the names that a run found, and when it fails none of their orders
+	// counts: two of the first deletion, one of each other.
 	f.clear(t, "pk-b")
 	f.clear(t, "pk-gone")
 	f.copyOrders(t, testHooks{})
-	if c := run("", refusing("")); f.missing(t, c) != 0 || c.Error != "" || !slices.Equal(asked, []string{"sync the names"}) {
+	once := []string{"list the names", "sync the names"}
+	if c := run("", refusing("sync the names")); f.missing(t, c) != 4 || c.Orders != 0 || !strings.Contains(c.Error, errGone.Error()) || !slices.Equal(asked, once) {
+		t.Errorf("three copies that are there, and the names cannot be synced: %+v, %d of 4 orders missing, the disk was asked to %q", c, f.missing(t, c), asked)
+	}
+	if c := run("", refusing("")); f.missing(t, c) != 0 || c.Error != "" || !slices.Equal(asked, once) {
 		t.Errorf("three copies that are there: %+v, the disk was asked to %q", c, asked)
 	}
 	// It is for none that came since, from a run that has lost its lock and not yet ended: the
