@@ -3209,12 +3209,16 @@ var simpleKeywords = []simpleKW{
 // The word behind it takes the "last" with it ("the week before last Friday",
 // "the month before last release"): the phrase is then another one, and the
 // other rules or the model read it. So behind "last" stands nothing with a
-// letter or a digit any more, a punctuation mark right at it ("last,",
-// "last's", "last—what"), dots or hyphens with no word glued to them
-// ("last. Then", not "last.fm" and "last-minute", nor with the hyphens U+2010
-// and U+2011), or marks between spaces ("last - what"). A mark behind a space
-// opens the next word ("last .NET", `last "big deploy"`).
-const phraseEnd = `(?:[^\p{L}\p{N}]*$|[^\P{P}_.\x{2010}\x{2011}-]|[.-]+[^\p{L}\p{N}_]|\s+[.,;:!?…–—-]+\s)`
+// letter or a digit any more, its own ending ("last's"), marks that close
+// something and then a space ("last, what", `last" what`), or a mark of a
+// sentence between spaces ("last , what").
+//
+// A mark with a word glued to it does not say whose "last" it is ("last/this
+// Friday", "last(failed) deploy", "last:Friday" beside "last,what did we"), and
+// neither does a dash, with or without spaces ("last–minute fixes", "last -
+// minute" beside "last - what did we"). The phrase is then left to the other
+// rules and the model.
+const phraseEnd = `(?:[^\p{L}\p{N}]*$|['’]s(?:[^\p{L}\p{N}_]|$)|[.,;:!?…"'*\p{Pe}\p{Pf}\p{Pi}]+\s|\s+[.,;:!?…]+\s)`
 
 var (
 	reVorNTagen       = regexp.MustCompile(`(?i)vor\s+(\d+)\s+tag(?:en)?`)
