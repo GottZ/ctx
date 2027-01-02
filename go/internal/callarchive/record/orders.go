@@ -41,8 +41,9 @@ func CopiesOrders() bool {
 // answer would have it keep a connection for good, and a ctxd that ends waits for that one
 // before its pool is closed. It has as long as the insert of a row of the archive, which the
 // end of ctxd allows for as well (Settle), its turn behind another count included. One that
-// was cut off says so in the status, until a later count has its number: one of the loop,
-// which the deletion wakes, at the latest, unless more deletions overtake that (countOrders).
+// was cut off says so in the status, unless a later count has put there what it found, and
+// until one does: one of the loop, which the deletion wakes, at the latest, unless more
+// deletions overtake that (countOrders).
 func OrdersGiven(ctx context.Context) {
 	if !CopiesOrders() {
 		return
@@ -118,6 +119,11 @@ func (r *Recorder) copyOrders(ctx context.Context) {
 // So the one that runs does not say it, and counts again, but once: deletions that follow each
 // other can overtake a slow count each time. false: this one was overtaken twice, and the
 // status still says that nothing is known, and why.
+//
+// One that is cut off in its turn says that nothing is known as well, with the number that it
+// was asked for with: a count that began after that has the orders of its deletion, and what it
+// found stays, also when this one had its turn after it. One that has its answer says that,
+// whatever its time.
 func (r *Recorder) countOrders(ctx context.Context, asked int64) (said bool) {
 	if r.opts.Pool == nil {
 		return true
@@ -129,8 +135,12 @@ func (r *Recorder) countOrders(ctx context.Context, asked int64) (said bool) {
 		return r.sayOrders(asked, uncounted(fmt.Errorf("another count has not ended: %w", ctx.Err())))
 	}
 	for range 2 {
-		asked = r.askCount() // not the one from before its wait: it has what came during that
-		if said = r.sayOrders(asked, r.orderCopies(ctx)); said {
+		began := r.askCount() // not the one from before its wait: it has what came during that
+		c := r.orderCopies(ctx)
+		if ctx.Err() != nil && c != nil && c.Orders == nil { // cut off
+			began = asked
+		}
+		if said = r.sayOrders(began, c); said {
 			break
 		}
 	}

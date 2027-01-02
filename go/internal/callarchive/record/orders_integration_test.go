@@ -21,10 +21,12 @@ import (
 )
 
 // orderCounts is the tracer of a ctxd's pool. It has the time at which each count of the
-// erasure orders is to end, and holds one that has its answer before that is in the status.
-// loop is called there as well, by every count of the janitor's loop.
+// erasure orders is to end, and holds one before it asks the database, or one that has its
+// answer before that is in the status. loop is called there as well, by every count of the
+// janitor's loop.
 type orderCounts struct {
 	ends chan time.Time // zero: it may take for ever
+	ask  atomic.Pointer[heldCount]
 	hold atomic.Pointer[heldCount]
 	loop func()
 }
@@ -40,6 +42,10 @@ func (o *orderCounts) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.Tr
 	}
 	end, _ := ctx.Deadline()
 	o.ends <- end
+	if h := o.ask.Swap(nil); h != nil {
+		close(h.reached)
+		<-h.free
+	}
 	return context.WithValue(ctx, countKey{}, true)
 }
 
@@ -367,6 +373,52 @@ func TestACountHasWhatCameWhileItWaited(t *testing.T) {
 	release()
 	if l := next(t, ctx, "the loop at the directory", looks); !l.s.numbers(1, 1) || l.counts != 1 {
 		t.Errorf("the status when the loop comes to the directory, behind %d counts: %s, want the order behind 1", l.counts, l.raw)
+	}
+}
+
+// TestACutOffCountHasTheNumberOfItsDeletion (#698): a count that began after a deletion has the
+// order of it. The count of this deletion can have its turn behind that one and be cut off. It
+// says so with the number of its deletion, so what the other one found stays in the status. One
+// that has its answer when its time is up says that, as the count that began last.
+func TestACutOffCountHasTheNumberOfItsDeletion(t *testing.T) {
+	for _, cut := range []string{"before it has an answer", "with its answer"} {
+		t.Run(cut, func(t *testing.T) {
+			ctx := testdb.HangGuard(t)
+			f := newOrderFixture(t, ctx, record.Options{CopyOrders: copiesNothing})
+			if err := f.give(ctx); err != nil {
+				t.Fatal(err)
+			}
+			first, second := record.CountOrdersForTest(f.rec), record.CountOrdersForTest(f.rec)
+			h := &heldCount{make(chan struct{}), make(chan struct{})}
+			free := sync.OnceFunc(func() { close(h.free) })
+			t.Cleanup(free)
+			if cut == "with its answer" {
+				f.counts.hold.Store(h)
+			} else {
+				second(ctx)
+				if s, raw := f.said(); !s.numbers(1, 1) {
+					t.Fatalf("the status behind the count of the second deletion: %s, want the order", raw)
+				}
+				f.counts.ask.Store(h)
+			}
+			timed, up := context.WithCancel(ctx)
+			defer up()
+			done := make(chan struct{})
+			go func() { defer close(done); first(timed) }()
+			next(t, ctx, "the count of the first deletion, which has its turn", h.reached)
+			up()
+			if cut == "with its answer" { // and the second one gives up behind it
+				second(timed)
+				if s, raw := f.said(); !s.unknown() {
+					t.Fatalf("the status behind a count that had no turn: %s, want that it is not known", raw)
+				}
+			}
+			free()
+			next(t, ctx, "the end of that count", done)
+			if s, raw := f.said(); !s.numbers(1, 1) {
+				t.Errorf("the status behind a count that was cut off: %s, want the order that a count has found", raw)
+			}
+		})
 	}
 }
 
