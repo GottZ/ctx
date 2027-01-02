@@ -36,6 +36,7 @@ import (
 	"github.com/GottZ/ctx/internal/dispatch"
 	"github.com/GottZ/ctx/internal/fedhop"
 	"github.com/GottZ/ctx/internal/llm"
+	"github.com/GottZ/ctx/internal/rrf"
 )
 
 const (
@@ -268,4 +269,33 @@ func TestQueryAdmissionAbandonRerankWithoutWaitStaysInfo(t *testing.T) {
 		t.Errorf("rerank error %v, want a cancellation at the admission door, not an abandoned wait", err)
 	}
 	aaqRequestLog(t, logs, false)
+}
+
+// TestQueryAdmissionAbandonOfAPeriodIsMarked — the judgement of what a
+// question's period holds waits for the translate origin's only slot when its
+// client leaves: it is no judgement, and the request's record has the wait.
+func TestQueryAdmissionAbandonOfAPeriodIsMarked(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	installRequestPrincipalHook(t)
+	d := newGateDispatcher(t)
+	h := NewQueryHandler(bw2Setup(t), config.NewStore(bw2Config()), aaqPool("http://127.0.0.1:1", gateHeldOrigin, ""), nil, blocktype.NewRegistry(), d)
+	ar := &auth.AuthResult{ApiKeyID: bw2UserKeyID, HomeScope: bw2Scope, ReadScopes: []string{bw2Scope}, IsValid: true}
+	ctx, leave := context.WithCancel(withAuthResult(t.Context(), ar))
+	rw := &responseWriter{reqCtx: ctx}
+	var id string
+	if err := h.pool.QueryRow(ctx, `SELECT id::text FROM context_blocks LIMIT 1`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	held := make(chan bool)
+	go func() {
+		held <- h.holdsTopic(context.WithValue(ctx, requestLogKey{}, rw), &rankInput{ar: ar, cfg: h.cfg.Snapshot(), querySens: backends.SensPersonal, question: "q"},
+			&reading{results: []rrf.SearchResult{{ID: id, Scope: bw2Scope, Sensitivity: backends.SensPersonal}}}, 1)
+	}()
+	aaqQueued(t, d, gateHeldOrigin)()
+	leave()
+	if <-held || rw.waited.Load() != waitAdmission {
+		t.Errorf("held, or the wait is not on the request's record (%d)", rw.waited.Load())
+	}
 }

@@ -3205,16 +3205,34 @@ var simpleKeywords = []simpleKW{
 
 // --- Regex Patterns ---.
 
+// phraseEnd is what may stand behind the "last" of "the week before last".
+// The word behind it takes the "last" with it ("the week before last Friday",
+// "the month before last release"): the phrase is then another one, and the
+// other rules or the model read it. So behind "last" stands nothing with a
+// letter or a digit any more, its own ending ("last's"), marks that close
+// something and then a space ("last, what", `last" what`), or a mark of a
+// sentence between spaces ("last , what").
+//
+// A mark with a word glued to it does not say whose "last" it is ("last/this
+// Friday", "last(failed) deploy", "last:Friday" beside "last,what did we"), and
+// neither does a dash, with or without spaces ("last–minute fixes", "last -
+// minute" beside "last - what did we"). The phrase is then left to the other
+// rules and the model.
+const phraseEnd = `(?:[^\p{L}\p{N}]*$|['’]s(?:[^\p{L}\p{N}_]|$)|[.,;:!?…"'*\p{Pe}\p{Pf}\p{Pi}]+\s|\s+[.,;:!?…]+\s)`
+
 var (
 	reVorNTagen       = regexp.MustCompile(`(?i)vor\s+(\d+)\s+tag(?:en)?`)
 	reInNTagen        = regexp.MustCompile(`(?i)in\s+(\d+)\s+tag(?:en)?`)
 	reNDaysAgo        = regexp.MustCompile(`(?i)(\d+)\s+days?\s+ago`)
 	reInEinerWoche    = regexp.MustCompile(`(?i)in\s+einer\s+woche`)
-	reLastWeekDE     = regexp.MustCompile(`(?i)letzte[n]?\s+woche`)
+	reLastWeekDE     = regexp.MustCompile(`(?i)\bletzte[n]?\s+woche`)
+	// "the week before last", the German one with the "letzte" of last week in it.
+	reWeekBeforeLast  = regexp.MustCompile(`(?i)\bvorletzte[nr]?\s+woche|\bweek\s+before\s+last` + phraseEnd)
 	reThisWeekDE      = regexp.MustCompile(`(?i)diese[rn]?\s+woche`)
 	reNextWeekDE   = regexp.MustCompile(`(?i)n[äa]chste[n]?\s+woche`)
 	reWeekAfterNextDE = regexp.MustCompile(`(?i)[üu]bern[äa]chste[n]?\s+woche`)
-	reLastMonthDE    = regexp.MustCompile(`(?i)letzte[n]?\s+monat`)
+	reLastMonthDE    = regexp.MustCompile(`(?i)\bletzte[n]?\s+monat`)
+	reMonthBeforeLast = regexp.MustCompile(`(?i)\bvorletzte[nr]?\s+monat|\bmonth\s+before\s+last` + phraseEnd)
 	reThisMonthDE     = regexp.MustCompile(`(?i)diese[nrms]?\s+monat`)
 	reThisWeek        = regexp.MustCompile(`(?i)this\s+week`)
 	reNextWeek        = regexp.MustCompile(`(?i)next\s+week`)
@@ -4188,6 +4206,10 @@ func matchRelativeWeek(query string, now time.Time) *TemporalResult {
 		mon, sun := isoWeekBounds(now, 2)
 		return rangeResult("übernächste Woche", fmtDate(mon), fmtDate(sun), "range")
 	}
+	if reWeekBeforeLast.MatchString(lower) {
+		mon, sun := isoWeekBounds(now, -2)
+		return rangeResult("vorletzte Woche", fmtDate(mon), fmtDate(sun), "range")
+	}
 	if reLastWeekDE.MatchString(lower) {
 		mon, sun := isoWeekBounds(now, -1)
 		return rangeResult("letzte Woche", fmtDate(mon), fmtDate(sun), "range")
@@ -4205,6 +4227,10 @@ func matchRelativeWeek(query string, now time.Time) *TemporalResult {
 
 func matchRelativeMonth(query string, now time.Time) *TemporalResult {
 	lower := strings.ToLower(query)
+	if reMonthBeforeLast.MatchString(lower) {
+		first, last := monthBounds(now, -2)
+		return rangeResult("vorletzten Monat", fmtDate(first), fmtDate(last), "range")
+	}
 	if reLastMonthDE.MatchString(lower) || reLastMonth.MatchString(lower) {
 		first, last := monthBounds(now, -1)
 		return rangeResult("letzten Monat", fmtDate(first), fmtDate(last), "range")
@@ -6930,6 +6956,7 @@ func NormalizeTemporalRules(query string, now time.Time) *TemporalResult {
 	// Priority 9: Weekend — weekday-dominant (Sat+Sun are THE weekend)
 	if r := matchWeekend(query, now); r != nil {
 		r.DimensionWeights = dwWeekday()
+		r.Recurs = recur
 		return r
 	}
 

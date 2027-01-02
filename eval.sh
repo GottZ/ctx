@@ -124,6 +124,20 @@ negative_conf_ok() {
 # The keyword alternative "@last-week" stands for that check in the KEYWORDS
 # column. It is defined up here, above the sourcing guard, so
 # eval-matcher_test.sh reaches it without .env and without a server.
+#
+# A day in the answer is not enough (#980): "no changes between <Monday> and
+# <Sunday>" names two, and it passed for days while the store held a hundred
+# blocks of that week that the ranking had put behind older ones. So the check
+# also asks where the answer comes from: at least one of its sources is from
+# last week. Only a store that has nothing from that week
+# (store_has_no_last_week) may be answered without one, and then the answer has
+# to say so (answer_says_none).
+#
+# A block is from last week when it was made or last written in it, for the
+# sources as for the store. The answer gives a source's age since its last write
+# (sources_from_last_week); a block of the week that was written again since
+# looks younger than it is, so the day it was made is asked for
+# (ids_written_since_last_week, made_last_week).
 
 # answer_names_last_week <answer> [now] — true when the answer names a day of
 # last week (Monday to Sunday). now is "YYYY-MM-DDTHH:MM:SSZ" (UTC) and
@@ -195,6 +209,102 @@ for d in sorted(days):
 sys.exit(1)
 '
 }
+
+# sources_from_last_week <age_days, one per line> [now] — true when a source is
+# from last week, by the age the server gives it: whole days since the block was
+# last written. An age is a span of 24 hours; it counts when all of it lies in
+# the week, so a block of the Sunday before never passes for one of the week.
+sources_from_last_week() {
+  local ages="$1" now="${2:-}"
+  printf '%s\n' "$ages" | EVAL_NOW="$now" python3 -c "$EVAL_LAST_WEEK_PY"'
+for line in sys.stdin:
+    if not line.strip().lstrip("-").isdigit():
+        continue
+    age = int(line)
+    if in_week(now - day * (age + 1)) and in_week(now - day * age):
+        sys.exit(0)
+sys.exit(1)
+'
+}
+
+# ids_written_since_last_week <"id age_days", one per line> [now] — prints the
+# ids of the sources that can have been written after last week: the only ones
+# that can have been made in it without their age saying so.
+ids_written_since_last_week() {
+  local sources="$1" now="${2:-}"
+  printf '%s\n' "$sources" | EVAL_NOW="$now" python3 -c "$EVAL_LAST_WEEK_PY"'
+for line in sys.stdin:
+    id, _, age = line.strip().partition(" ")
+    if id and age.lstrip("-").isdigit() and now - day * int(age) >= min(end for _, end in weeks):
+        print(id)
+'
+}
+
+# made_last_week [now] — reads the answer of /api/manage get and is true when
+# the block was made last week.
+made_last_week() {
+  local now="${1:-}"
+  EVAL_NOW="$now" python3 -c "$EVAL_LAST_WEEK_PY"'
+try:
+    made = when(json.load(sys.stdin)["block"]["created_at"])
+except (ValueError, KeyError, TypeError):
+    sys.exit(1)
+sys.exit(0 if in_week(made) else 1)
+'
+}
+
+# store_has_no_last_week [now] — reads the answer of /api/search without a query
+# (the blocks written last, newest first, EVAL_NEWEST_BLOCKS of them) and is
+# true when no block is from last week. A list that ends before it reaches back
+# to that week does not show it, and neither does one without dates.
+EVAL_NEWEST_BLOCKS=50
+store_has_no_last_week() {
+  local now="${1:-}"
+  EVAL_NOW="$now" python3 -c "$EVAL_LAST_WEEK_PY"'
+try:
+    blocks = json.load(sys.stdin)["results"]
+    written = [when(b["updated_at"]) for b in blocks]
+    made = [when(b["created_at"]) for b in blocks]
+except (ValueError, KeyError, TypeError):
+    sys.exit(1)
+if any(in_week(t) for t in written + made):
+    sys.exit(1)
+reaches = len(blocks) < int(sys.argv[1]) or min(written) < min(first for first, _ in weeks)
+sys.exit(0 if reaches else 1)
+' "$EVAL_NEWEST_BLOCKS"
+}
+
+# answer_says_none <answer> — true when the answer is the server's refusal or
+# says that there is nothing.
+answer_says_none() {
+  answer_is_refusal "$1" || printf '%s\n' "$1" | grep -qiwE 'kein|keine|keinen|keinerlei|nichts|no|none|nothing'
+}
+
+# The start both checks share: now, the weeks the server may mean (as in
+# answer_names_last_week) and whether an instant lies in one of them.
+EVAL_LAST_WEEK_PY=$(cat <<'PY'
+import datetime as dt, json, os, sys
+
+raw = os.environ.get("EVAL_NOW", "")
+now = dt.datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ") if raw else dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+day = dt.timedelta(days=1)
+weeks = set()
+for shift in (-14, 0, 14):
+    t = now + dt.timedelta(hours=shift)
+    monday = dt.datetime.combine((t - day * (t.isoweekday() - 1 + 7)).date(), dt.time())
+    weeks.add((monday, monday + day * 7))
+
+
+def in_week(t):
+    return any(first <= t < end for first, end in weeks)
+
+
+def when(s):
+    return dt.datetime.strptime(s[:19], "%Y-%m-%dT%H:%M:%S")
+
+
+PY
+)
 
 # =====================================================================
 # Instrumentation (Welle M-W6)
@@ -661,7 +771,8 @@ except:
 #           OR-alternatives: use ~ separator (e.g. "german~deutsch" matches either)
 #           For retrieval tests: keywords that must appear in result titles/previews
 #           Synthesis tests only: the alternative "@last-week" is no word but the
-#           check answer_names_last_week (a day of last week, in any spelling)
+#           check answer_names_last_week (a day of last week, in any spelling),
+#           together with a source made or written in that week
 #           The corpus grows under the harness, so a keyword is a fact the
 #           question asks for or a word it forces, not what the block that
 #           answered on the day of writing happens to say. I05 ("Zeig Scopes")
@@ -785,6 +896,13 @@ run_synthesis_test() {
   answer=$(echo "$resp" | python3 -c "import sys,json; print(json.load(sys.stdin).get('answer','').lower())" 2>/dev/null || echo "")
   confidence=$(echo "$resp" | python3 -c "import sys,json; print(json.load(sys.stdin).get('confidence','missing'))" 2>/dev/null || echo "missing")
   sources_count=$(echo "$resp" | python3 -c "import sys,json; print(len(json.load(sys.stdin).get('sources',[])))" 2>/dev/null || echo "0")
+  local source_ages week_shown=true source_id
+  # "<id> <age_days>" of each source, one per line.
+  source_ages=$(echo "$resp" | python3 -c "
+import sys,json
+for s in json.load(sys.stdin).get('sources',[]):
+    print(s.get('id',''), s.get('age_days',''))
+" 2>/dev/null || echo "")
   # Extract source titles (newline-separated, lowercased)
   source_titles_raw=$(echo "$resp" | python3 -c "
 import sys,json
@@ -821,10 +939,31 @@ for s in d.get('sources',[]):
       local found=false
       for alt in "${KW_ALTS[@]}"; do
         if [[ "$alt" == "@last-week" ]]; then
-          # Not a word: a day of last week in any spelling (#709). It reads the
-          # answer as given, not answer_kw, whose decimal dots would turn
-          # "7,12" into a date.
-          if answer_names_last_week "$answer"; then
+          # Not a word: a day of last week in any spelling (#709), and a source
+          # from that week (#980). It reads the answer as given, not answer_kw,
+          # whose decimal dots would turn "7,12" into a date.
+          week_shown=false
+          if sources_from_last_week "$(awk '{print $2}' <<< "$source_ages")"; then
+            week_shown=true
+          else
+            for source_id in $(ids_written_since_last_week "$source_ages"); do
+              eval_api_call "$WEBHOOK/api/manage" "{\"action\":\"get\",\"id\":\"$source_id\",\"fields\":[\"created_at\"]}" "$SEARCH_TIMEOUT_S" "$KEY_PRIVATE" CONTEXT_API_KEY_PRIVATE
+              if [[ -n "$API_NO_ANSWER" ]]; then
+                record_not_measured "$id" synthesis "$desc" "$latency_ms" "\"expected_confidence\":\"$expected_conf\","
+                return 0
+              fi
+              if made_last_week <<< "$API_BODY"; then week_shown=true; break; fi
+            done
+          fi
+          if ! $week_shown; then
+            eval_api_call "$WEBHOOK/api/search" "{\"limit\":$EVAL_NEWEST_BLOCKS}" "$SEARCH_TIMEOUT_S" "$KEY_PRIVATE" CONTEXT_API_KEY_PRIVATE
+            if [[ -n "$API_NO_ANSWER" ]]; then
+              record_not_measured "$id" synthesis "$desc" "$latency_ms" "\"expected_confidence\":\"$expected_conf\","
+              return 0
+            fi
+            if store_has_no_last_week <<< "$API_BODY" && answer_says_none "$answer"; then week_shown=true; fi
+          fi
+          if $week_shown && answer_names_last_week "$answer"; then
             found=true
             break
           fi
@@ -890,6 +1029,7 @@ for s in d.get('sources',[]):
   if (( keyword_total > 0 )) && (( keyword_pct < 50 )); then
     [[ -n "$detail" ]] && detail="$detail; "
     detail="${detail}keywords=${keyword_hits}/${keyword_total}"
+    if ! $week_shown; then detail="$detail, no source from last week"; fi
   fi
 
   # Output

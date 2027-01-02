@@ -133,12 +133,14 @@ func (o Options) thinkingParams(params map[string]any) map[string]any {
 
 // archiveDecode is the attempt's decode options for the call archive (#677):
 // the options that decide how an answer is read and never go on the wire —
-// the decide read-out after thinking, whether a reasoning trace may stand in
-// for the answer, the thinking stage — next to the ones the request carries
-// but a reader needs without parsing it, and the prompt variant the row got.
+// the decide read-out after thinking or behind markup, whether a reasoning
+// trace may stand in for the answer, the thinking stage — next to the ones the
+// request carries but a reader needs without parsing it, and the prompt
+// variant the row got.
 func (o Options) archiveDecode(variant string) map[string]any {
 	return map[string]any{
 		"decide_after_thinking": o.DecideAfterThinking,
+		"decide_behind_markup":  o.DecideBehindMarkup,
 		"trace_is_no_answer":    o.traceIsNoAnswer(),
 		"thinking_on":           o.ThinkingOn(),
 		"top_logprobs":          o.TopLogprobs,

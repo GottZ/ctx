@@ -112,11 +112,13 @@ WORDS = " ".join(alt for c in CASES for group in c["keywords"].split(",") for al
 # (UTC, as eval.sh's answer_names_last_week counts; around a week's turn that check takes both weeks).
 _UTC_NOW = datetime.datetime.now(datetime.timezone.utc)
 WORDS += " " + (_UTC_NOW - datetime.timedelta(days=_UTC_NOW.isoweekday() - 1 + 7)).date().isoformat()
+# ... and its source is from that week (#980): written on its Wednesday or Thursday.
+LAST_WEEK_AGE = _UTC_NOW.isoweekday() - 1 + 4
 N_TESTS = len(CASES)
 STATS = (200, body({"success": True, "action": "stats", "stats": {"total_blocks": 500}}))
 SEARCH = (200, body({"success": True, "count": 1, "results": [{"id": "b1", "title": WORDS, "content_preview": ""}]}))
 ANSWER = (200, body({"success": True, "answer": "Answer: " + WORDS, "confidence": "confident",
-                     "sources": [{"id": "b1", "title": "t"}]}))
+                     "sources": [{"id": "b1", "title": "t", "age_days": LAST_WEEK_AGE}]}))
 REFUSED = (200, body({"success": True, "answer": REFUSAL, "confidence": "no_relevant_blocks_found", "sources": []}))
 
 
@@ -152,7 +154,8 @@ class Server:
                     n = outer.requests
                 length = int(self.headers.get("Content-Length") or 0)
                 try:
-                    query = json.loads(self.rfile.read(length) or b"{}").get("query")
+                    ask = json.loads(self.rfile.read(length) or b"{}")
+                    query = ask.get("query") or ask.get("id")
                 except ValueError:
                     query = None
                 if self.headers.get("X-Context-Key") != KEY:
@@ -530,6 +533,39 @@ def main(work):
             check("Regression Check" in p.stdout and f"NOTE: 5 of {N_TESTS} tests got no answer" in p.stdout
                   and "  Baseline: " in p.stdout,
                   f"{label}: the comparison reads the old baseline and says what it compares", p.stdout[-900:])
+
+    print("--- 4b. eval.sh: T01 is answered from last week (#980)")
+    # The answer names a day of last week, its sources are older: what the
+    # server answered for days while the ranking put the week's blocks last.
+    old = (200, body({"success": True, "answer": "Answer: " + WORDS, "confidence": "confident",
+                      "sources": [{"id": "b1", "title": "t", "age_days": 40}]}))
+    for label, search, want in [("the store has newer blocks", SEARCH, "FAIL"),
+                                ("the store does not say", status(500), "NOT_MEASURED")]:
+        s = Server(lambda path, q, n: old if q == QUERY_OF["T01"] else search if path == "/api/search" else healthy(path, q, n))
+        c = Copy(work, s.port)
+        p = c.run("eval.sh", ["--no-warmup"])
+        s.close()
+        by_id = {r["id"]: r["verdict"] for r in (c.results() or {"results": []})["results"]}
+        check(by_id.get("T01") == want and by_id.get("T02") == "PASS",
+              f"no source from last week, {label}: T01 is {want}", json.dumps([by_id.get("T01"), by_id.get("T02")]) + say(p))
+    # The source was written again today: its age is not that of the week, the
+    # day it was made may be.
+    fresh = (200, body({"success": True, "answer": "Answer: " + WORDS, "confidence": "confident",
+                        "sources": [{"id": "b2", "title": "t", "age_days": 40}, {"id": "b1", "title": "t", "age_days": 0}]}))
+
+    def made(days):
+        day = (_UTC_NOW - datetime.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return (200, body({"action": "get", "success": True, "block": {"id": "b1", "created_at": day}}))
+
+    for label, block, want in [("made last week", made(LAST_WEEK_AGE), "PASS"), ("made before it", made(LAST_WEEK_AGE + 14), "FAIL"),
+                               ("the store does not say when it was made", status(500), "NOT_MEASURED")]:
+        s = Server(lambda path, q, n: fresh if q == QUERY_OF["T01"] else block if path == "/api/manage" and q == "b1" else healthy(path, q, n))
+        c = Copy(work, s.port)
+        p = c.run("eval.sh", ["--no-warmup"])
+        s.close()
+        by_id = {r["id"]: r["verdict"] for r in (c.results() or {"results": []})["results"]}
+        check(by_id.get("T01") == want and by_id.get("T02") == "PASS",
+              f"a source written again since, {label}: T01 is {want}", json.dumps([by_id.get("T01"), by_id.get("T02")]) + say(p))
 
     print("--- 5. eval-temporal.sh: every request answered")
     with open(os.path.join(REPO, "eval-temporal.sh")) as f:

@@ -49,6 +49,8 @@ var wantIdentities = []prompts.Identity{
 	{ID: "llm.systemPromptV52", Version: "v5.2", Owner: "github.com/GottZ/ctx/internal/llm"},
 	{ID: "llm.systemPromptV6", Version: "v6", Owner: "github.com/GottZ/ctx/internal/llm"},
 	{ID: "llm.temporalPromptTemplate", Version: "2026-11-21", Owner: "github.com/GottZ/ctx/internal/llm"},
+	{ID: "llm.temporalPurposePrompt", Version: "2026-12-30", Owner: "github.com/GottZ/ctx/internal/llm"},
+	{ID: "llm.temporalTopicPrompt", Version: "2027-01-01", Owner: "github.com/GottZ/ctx/internal/llm"},
 	{ID: "llm.translationSystemPrompt", Version: "2026-11-24", Owner: "github.com/GottZ/ctx/internal/llm"},
 	{ID: "rrf.rerankSystemPrompt", Version: "2026-08-16", Owner: "github.com/GottZ/ctx/internal/rrf"},
 	{ID: "topiclabel.systemPromptFor", Version: "2026-08-16", Owner: "github.com/GottZ/ctx/internal/topiclabel"},

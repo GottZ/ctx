@@ -127,6 +127,8 @@ var bodyPins = map[string]struct {
 	"llm.translationSystemPrompt":        {decls: []string{"translationSystemPrompt"}, sha: "23024ee5188c3592"},
 	"llm.recordingTranslateSystemPrompt": {decls: []string{"recordingTranslateSystemPrompt"}, sha: "4db2b8ae2e8d7445"},
 	"llm.temporalPromptTemplate":         {decls: []string{"temporalPromptTemplate"}, sha: "4395901488d3293e"},
+	"llm.temporalPurposePrompt":          {decls: []string{"temporalPurposePrompt"}, sha: "c6d96d07a8e672b6"},
+	"llm.temporalTopicPrompt":            {decls: []string{"temporalTopicPrompt"}, sha: "3534665a96dc6d47"},
 	"llm.systemPromptV52":                {decls: []string{"systemPromptV52"}, sha: "43d61b3933ab77ac"},
 	"llm.systemPromptV6":                 {decls: []string{"systemPromptV6"}, sha: "7ca8b734e6802895"},
 	"rrf.rerankSystemPrompt":             {decls: []string{"rerankSystemPrompt", "rerankHarden"}, sha: "704af02a4a835956"},

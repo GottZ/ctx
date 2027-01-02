@@ -158,7 +158,9 @@ func shadowGate(req *queryRequest, isAdmin, armRanks bool, typeSet *blocktype.Se
 		return http.StatusBadRequest, "shadow_types requires arm_ranks:true", "arm_ranks missing"
 	}
 	// G3 — necessary, not sufficient: it keeps synthesis out, G6 keeps the
-	// rerank judge out, and only the two together mean "no LLM sees a block".
+	// rerank judge out, and only the two together mean "no LLM sees a block"
+	// (the third that would, the judgement of what a question's period holds,
+	// does not run under shadow_types: HandleQuery's judgePeriods).
 	if req.Synthesize == nil || *req.Synthesize {
 		return http.StatusBadRequest, "shadow_types requires synthesize:false", "synthesize not false"
 	}

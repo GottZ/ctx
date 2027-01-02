@@ -595,6 +595,36 @@ func applyTemporalGravity(ctx context.Context, pool *pgxpool.Pool, results []rrf
 	return results
 }
 
+// applyTemporalGravityToBlend runs the gravity of a question that names a
+// period on the scores the reranker left (issue #980). The gravity of Step 6a
+// reaches them through the fusion's half of the blend alone, and the
+// reranker's half is the larger difference: it judges what a block is about,
+// not when it is from, so at the shipped blend an older block of the same kind
+// it likes better stays ahead of every block of the period. The boost is that
+// of Step 6a, with its bound; a score can pass 1 by it.
+//
+// Results no reranker scored (a failed or skipped call) come back as they are:
+// they carry the gravity already. So does a question whose first date, the one
+// the gravity measures from, is no period (TemporalResult.Periods), and one
+// whose weights hold no linear share: a phase rewards every weekend alike.
+// RRFScoreOriginal stays the score before the reranker, which the label reads.
+func applyTemporalGravityToBlend(ctx context.Context, pool *pgxpool.Pool, reranked []rrf.SearchResult, tr *llm.TemporalResult, requestID string) []rrf.SearchResult {
+	periods := tr.Periods()
+	if len(periods) == 0 || periods[0] != tr.Dates[0] || effectiveDimWeights(tr)["linear"] <= 0 ||
+		len(reranked) == 0 || reranked[0].RerankScore == nil {
+		return reranked
+	}
+	before := make(map[string]*float64, len(reranked))
+	for _, r := range reranked {
+		before[r.ID] = r.RRFScoreOriginal
+	}
+	boosted := applyTemporalGravity(ctx, pool, reranked, tr, requestID)
+	for i := range boosted {
+		boosted[i].RRFScoreOriginal = before[boosted[i].ID]
+	}
+	return boosted
+}
+
 // uncalibratedRerank holds the pairs of a rerank model and the model of
 // rerank.confident_model warnUncalibratedRerank has named in this process.
 var uncalibratedRerank sync.Map
@@ -1023,8 +1053,26 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().In(cfg.Query.Timezone)
 	temporalResult = llm.NormalizeTemporalRules(originalQuery, now)
 
+	// judgePeriods asks the model which of the resolved times the question asks
+	// for (issue #980). A temporal pin leaves it out like the fallback below: a
+	// question it could not judge is ranked as one without a period. So does a
+	// shadow measurement: what a period holds is read by the model before it
+	// takes its places (holdsTopic), and no model may see a shadow block.
+	judgePeriods := func() {
+		if req.PinnedTemporal != nil || len(req.ShadowTypes) > 0 {
+			return
+		}
+		if err := temporalResult.JudgePeriods(ctx, h.temporalJudge(ar, cfg), querySens, originalQuery, now, limit); err != nil {
+			slog.Warn("a time of the question was not judged, it is no period",
+				"error", err,
+				"request_id", requestID,
+			)
+			markAbandonedWait(loggedRequest(ctx), err)
+		}
+	}
 	if temporalResult != nil {
-		temporal = llm.TemporalToFTSExpansion(temporalResult.Dates)
+		judgePeriods()
+		temporal = llm.TemporalFTSTerms(temporalResult)
 		slog.Info("temporal normalization (rule-based)",
 			"dates", temporalResult.Dates,
 			"fts_terms", temporal,
@@ -1046,7 +1094,8 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 			// for the 499 line (issue #483).
 			markAbandonedWait(loggedRequest(ctx), err)
 		} else if temporalResult != nil {
-			temporal = llm.TemporalToFTSExpansion(temporalResult.Dates)
+			judgePeriods()
+			temporal = llm.TemporalFTSTerms(temporalResult)
 			slog.Info("temporal normalization (LLM fallback)",
 				"dates", temporalResult.Dates,
 				"fts_terms", temporal,
@@ -1270,282 +1319,44 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 		Category: req.Category, Tags: req.Tags, CategoriesExclude: req.CategoriesExclude,
 		TypesExclude: unionExcludes(req.TypesExclude, req.BlockRolesExclude),
 	}
-	var (
-		results     []rrf.SearchResult
-		selectorDec rrf.SelectorDecision
-		armRows     []rrf.ArmRow
-	)
-	if armRanks {
-		results, selectorDec, armRows, err = h.armSweepSearch(ctx, armSweepParams{
-			embedding: embedding, query: searchQuery, querySpaced: querySpaced,
-			scopes: ar.ReadScopes, category: reqFilter.Category, tags: reqFilter.Tags, limit: internalLimit,
-			temporal: temporal, queryOR: queryOR, measureVisibleTypes: measureVisibleTypes,
-			dampedTypes: dampedTypes, dampedFactors: dampedFactors,
-			categoriesExclude: reqFilter.CategoriesExclude,
-			typesExclude:      reqFilter.TypesExclude,
-			grantedBlockIDs:   grantedBlockIDs, policy: selectorPolicy,
-		})
-	} else {
-		results, selectorDec, err = rrf.Search(ctx, h.pool, embedding, searchQuery, querySpaced, ar.ReadScopes, reqFilter.Category, reqFilter.Tags, internalLimit, temporal, queryOR, visibleTypes, dampedTypes, dampedFactors, reqFilter.CategoriesExclude, reqFilter.TypesExclude, grantedBlockIDs, selectorPolicy)
+	// Steps 6 to 6b: the fusion and everything that orders its candidates, by
+	// one reading of the question's times or by two (rankQuestion).
+	in := &rankInput{
+		cfg: cfg, rerank: rerankCfg, graph: graphCfg, selector: selectorPolicy,
+		ar: ar, querySens: querySens, requestID: requestID,
+		question: originalQuery, search: searchQuery, spaced: querySpaced, or: queryOR, embedding: embedding,
+		armRanks: armRanks, limit: limit, candidates: internalLimit,
+		types: typeSet, visibleTypes: visibleTypes, measureVisibleTypes: measureVisibleTypes,
+		dampedTypes: dampedTypes, dampedFactors: dampedFactors,
+		granted: grantedBlockIDs, filter: reqFilter, floor: floor,
 	}
+	ranked, err := h.rankQuestion(ctx, in, &reading{times: temporalResult, terms: temporal}, func() {
+		// RRF has succeeded. What can fail behind it is the search for the
+		// question as typed, where its period gives every place back
+		// (rankQuestion); every later stage fails open. From here the keepalive
+		// bytes run UNCONDITIONALLY for the synthesis path (X4, F3-P2): with pool
+		// chains ANY synthesis can exceed 60s (the CPU link runs minutes, a
+		// failover attempt adds latency) — the old rerank-only gate left the
+		// CPU-failover-without-rerank case unprotected against a 60s proxy. commit
+		// puts the 200 header on the wire now (errors after it become success:false
+		// in a 200 body). The retrieval-only path writes no byte before its answer
+		// unless the request asked for keepalive:true; its write deadline rolls
+		// either way.
+		if req.Synthesize == nil || *req.Synthesize {
+			kw.commit()
+		}
+	})
 	if err != nil {
 		logRequestError(ctx, "rrf search failed",
 			"error", err,
 			"request_id", requestID,
 		)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "search failed"})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "search failed"})
 		return
 	}
-
-	// B-W2: the fusion order as ctx_rrf handed it over — captured HERE, before
-	// gravity, cluster, graph, fold and truncation touch the slice. Anywhere
-	// later it would be a different claim (the delivered ranking), and the
-	// sweep needs the one the arm ranks actually explain.
-	var fusionOrder []string
-	if armRanks {
-		fusionOrder = make([]string, len(results))
-		for i := range results {
-			fusionOrder[i] = results[i].ID
-		}
-	}
-
-	// Achse-02 instrumentation (design/02 §4.7 #1): the decision rides the
-	// EXISTING search log — but only while the selector is armed. With the
-	// master gate closed the decision is {ann, disabled} and this line stays
-	// byte-identical to the pre-selector state, same doctrine as the
-	// access-log metadata in logAccess.
-	// sql_limit is the CLAMPED window ctx_rrf ran with: internal_limit is what
-	// this pipeline computed, and only the clamped value explains result_count
-	// when the two differ.
-	searchAttrs := []any{
-		"result_count", len(results),
-		"internal_limit", internalLimit,
-		"sql_limit", selectorDec.SQLLimit,
-		"user_limit", limit,
-		"request_id", requestID,
-	}
-	if selectorInstrumented(selectorDec) {
-		searchAttrs = append(searchAttrs,
-			"selector_mode", selectorDec.Mode,
-			"selector_reason", selectorDec.Reason,
-			"selector_estimate", selectorDec.Estimate,
-			"probe_ms", math.Round(selectorDec.ProbeMs*100)/100,
-		)
-	}
-	slog.Info("rrf search complete", searchAttrs...)
-
-	// RRF (the last 500-capable stage) has succeeded. From here the keepalive
-	// bytes run UNCONDITIONALLY for the synthesis path (X4, F3-P2): with pool
-	// chains ANY synthesis can exceed 60s (the CPU link runs minutes, a
-	// failover attempt adds latency) — the old rerank-only gate left the
-	// CPU-failover-without-rerank case unprotected against a 60s proxy. commit
-	// puts the 200 header on the wire now (errors after it become success:false
-	// in a 200 body). The retrieval-only path writes no byte before its answer
-	// unless the request asked for keepalive:true; its write deadline rolls
-	// either way.
-	if req.Synthesize == nil || *req.Synthesize {
-		kw.commit()
-	}
-
-	// Step 6a: Post-RRF temporal gravity boost (GottZ Cyclic Phase Model).
-	results = applyTemporalGravity(ctx, h.pool, results, temporalResult, requestID)
-
-	// Step 6-cluster: categorical prior (Cluster-Topic-Map C3, design/03 §4.5).
-	// Runs BEFORE the Dream-graph stage, and that order is a correctness
-	// argument: Louvain builds its communities from the same context_dream_links
-	// table GraphExpand traverses, so a cluster boost placed AFTER the graph
-	// would pay a graph-reinforced neighbour twice for one piece of evidence.
-	// Ahead of it, the stage sees only native RRF hits. Gated default-OFF,
-	// fail-open, byte-identical when off.
-	// C8 threads the QUERY EMBEDDING through: it already exists (it was produced
-	// for rrf.Search above), so the query-independent centroid arm costs no extra
-	// model roundtrip, no backend dispatch and no LLM latency.
-	// C9 additionally threads the SAME grant set and type allowlist that gate
-	// rrf.Search and GraphExpand: the moment the stage may INTRODUCE a block, the
-	// membership scope filter alone is not enough — the block's own visibility
-	// has to hold, from the one per-request policy source (§5.4). The request
-	// filter rides along for the same reason (#225).
-	results = h.applyClusterBoost(ctx, results, embedding, ar.ReadScopes, grantedBlockIDs, visibleTypes, reqFilter, cfg.ClusterRRF(), requestID)
-
-	// Step 6a-graph: Dream-graph expansion (GottZ Graph Expansion, Wave 1).
-	// Post-RRF, post-gravity (so seeds enter sorted by boosted RRFScore) and
-	// PRE-rerank (so the reranker is the final arbiter of any graph-introduced
-	// neighbor). 1-hop-expands the top RRF seeds along the positive Dream link
-	// types and fuses neighbors via a Go boost. Gated default-OFF; fail-open
-	// (any error keeps the pre-expansion results).
-	//
-	// Independence: graph runs whether or not the reranker is on, so an A/B
-	// sweep can isolate the graph effect from the rerank effect. When graph is
-	// on but the reranker is off there is no LLM noise-filter behind the
-	// synthetic neighbors, and a neighbor a single topical link brings in is
-	// usually behind the answer's cut (issue #499) — one WARN per query, then
-	// proceed.
-	if graphCfg.Enabled {
-		if !rerankCfg.Enabled {
-			slog.Warn("graph expansion active without reranker noise-filter",
-				"request_id", requestID,
-			)
-		}
-		// T40b (design/07 §4.2/§4.5): the query/RRF path is now live-wired for
-		// block grants — the same resolved grantedBlockIDs that fed rrf.Search
-		// flow into GraphExpand. T41 (already built) makes a grant-only block a
-		// LEAF (visible via the neighbor OR-arm, never re-seeded), so passing the
-		// grant set here surfaces granted neighbors without traversing through them.
-		// T6: the SAME per-request visibleTypes allowlist that fed rrf.Search
-		// gates the neighbor hydrate — one policy source per request.
-		// W05.7: the cache arm is handed in as a seam (rrf imports neither config
-		// nor events). expandCache returns the zero value unless the snapshot is
-		// Fresh AND graph_cache.serve_expand is on, and GraphExpandCached then runs
-		// the byte-identical SQL path — same call, same fail-open handling below.
-		// #225: and the request filter, so a neighbour the request excluded is
-		// never hydrated.
-		if expanded, gerr := rrf.GraphExpandCached(ctx, h.pool, results, ar.ReadScopes, grantedBlockIDs, visibleTypes, reqFilter, graphCfg, h.expandCache(cfg)); gerr != nil {
-			slog.Warn("graph expand failed; using pre-expansion results",
-				"error", gerr,
-				"request_id", requestID,
-			)
-		} else {
-			results = expanded
-		}
-	}
-
-	// Step 6-fold: aggregate-to-parent fold (design/01 §4.6, WF T11). A block of
-	// an aggregating type (retrieval.policy=aggregate-to-parent) is folded onto
-	// its structural parent — the response carries the parent, not the child
-	// (Comment→Issue). Placed BEFORE the sensitivity annotation on purpose: a
-	// hydrated parent then flows through sensitivity/rerank/supersedes/
-	// filterSuperseded via the existing machinery instead of carrying a
-	// zero-value (credentials, over-blocking) sensitivity. Fast-path: no
-	// aggregating type registered ⇒ zero DB calls ⇒ eval baseline byte-identical.
-	// #225: a parent the request filter excludes is not delivered; its child,
-	// which passed the fusion, stays itself.
-	results = h.foldAggregates(ctx, results, typeSet.AggregateTypes(), visibleTypes, ar.ReadScopes, grantedBlockIDs, reqFilter, requestID)
-
-	// Step 6a-sens: batch sensitivity lookup over ALL candidate IDs — not
-	// top-N: filterSuperseded (6d) and graph placement advance stragglers
-	// from beyond any top-N window into the final llmSources; their zero
-	// value would silently act as credentials (over-blocking) or, without
-	// the unknown rule, as public (a downgrade inside the gate). Lookup
-	// breadth ≠ gate breadth: this ANNOTATES every candidate, the synthesis
-	// gate MEASURES only the final set (F3 §2.3). Lookup miss ⇒ credentials;
-	// a failed lookup leaves all zero values = credentials (fail-closed,
-	// local full-trust backends keep serving).
-	sensIDs := make([]string, len(results))
-	for i := range results {
-		sensIDs[i] = results[i].ID
-	}
-	// T43 (design/07 §5.4): grant-mediated results get a GRANTEE-side egress floor.
-	// Resolve the grantee tenant's strictest floor ONCE — only when grants are in
-	// play (no grants ⇒ no result has a scope outside readScopes ⇒ the floor is
-	// never consulted ⇒ the lookup is skipped and the path stays byte-identical).
-	//
-	// The caller's own floor is read once for both (callerFloor), when there
-	// is a candidate: a floor row of this request's configuration that did
-	// not take effect (issue #758), or the base in its place for a home whose
-	// generation did not build, leaves floor short of what the settings hold,
-	// and every candidate is then credentials, like a failed lookup.
-	var callerOwn config.ScopeFloor
-	var cferr error
-	if len(sensIDs) > 0 {
-		callerOwn, cferr = callerFloor(ctx, h.cfg, h.pool, cfg, floor)
-	}
-	granteeFloor := backends.SensPublic
-	if cferr == nil && len(grantedBlockIDs) > 0 {
-		granteeFloor = h.granteeScopeFloor(ctx, ar.TenantID, callerOwn)
-	}
-	// The floor of a candidate is its scope owner's as well as the caller's
-	// (issue #372, part 2; the fold of the embed backfill, issue #253): a
-	// read scope another tenant granted, and the scope of a block grant, carry
-	// the floor that tenant set, and rerank and synthesis choose the backend
-	// that receives the candidate's text by this annotation. A floor that
-	// cannot be read leaves every candidate at credentials, like a failed
-	// lookup.
-	if sensMap, serr := store.FetchSensitivities(ctx, h.pool, sensIDs); serr != nil {
-		slog.Warn("sensitivity lookup failed; candidates act as credentials",
-			"error", serr, "request_id", requestID)
-	} else if cferr != nil {
-		slog.Warn("the caller's sensitivity floor is unreadable; candidates act as credentials",
-			"error", cferr, "request_id", requestID)
-	} else if resultFloor, ferr := h.backfillFloor(ctx, callerOwn, sensitivityScopes(sensMap), false); ferr != nil {
-		slog.Warn("owner sensitivity floors unreadable; candidates act as credentials",
-			"error", ferr, "request_id", requestID)
-	} else {
-		annotateSensitivities(results, sensMap, resultFloor, ar.ReadScopes, granteeFloor)
-	}
-
-	// Step 6b: Rerank (skipped if disabled or fewer than 3 results). Dispatch
-	// on the pool routing table (F3 §2.5): a backend carrying the rerank role
-	// => cross-encoder sidecar (up to MaxDocs=50 candidates, the final
-	// arbiter of graph-injected neighbors); role absent => the LLM-as-judge
-	// over the synthesis chain (up to 15). Both fail open — on error or empty
-	// chain the pre-rerank order is kept (the judge is a configuration
-	// alternative, not a failover target).
+	results, selectorDec := ranked.results, ranked.selector
 	synthSettings := cfg.SynthesisSettings()
-	if rerankCfg.Enabled {
-		if h.backendPool.RoleConfiguredFor(backends.RoleRerank, ar.HomeScope) {
-			maxDocs := rerankCfg.MaxDocs
-			if maxDocs <= 0 {
-				maxDocs = rrf.RerankCrossEncoderMaxDocs
-			}
-			required := rerankRequired(querySens, results, maxDocs)
-			// The tenant quota gates the cross-encoder chain like every
-			// foreground chain (GHSA 2026-10-31 §4); a gated-out rerank keeps
-			// the stage's fail-open semantics (pre-rerank order).
-			chain, cerr := h.backendPool.Chain(backends.RoleRerank, required, ar.HomeScope)
-			if cerr == nil {
-				chain, cerr = llm.GateQuota(h.quota, ar.HomeScope, chain, backends.RoleRerank, required)
-			}
-			if cerr != nil {
-				slog.Warn("rerank chain empty, using original order",
-					"error", cerr, "request_id", requestID)
-			} else {
-				rrStart := time.Now()
-				// The head's equal-priority group shares the calls
-				// (balance.md): served is the row the dispatcher picked.
-				reranked, rerankTel, served, rerr := rrf.RerankCrossEncoderChain(ctx, chain, maxDocs, rerankCfg.BlendWeight, rerankCfg.Timeout, originalQuery, results, h.admission(),
-					required, ar.ApiKeyID)
-				b, booked := reportRerankOutcome(h.backendPool, chain, served, rerr)
-				model := b.ModelFor(backends.RoleRerank).Model
-				if llm.IsAdmissionError(rerr) {
-					// Acquire-error doctrine (MW5, design/01 §4.3): a rejected
-					// admission is NOT an attempt — no Classify, no health
-					// report, no llmlog row. The stage stays fail-open on the
-					// pre-rerank order.
-					slog.Warn("rerank admission rejected, using original order",
-						"error", rerr, "request_id", requestID)
-					// As at the translation: a wait the client gave up is
-					// marked for the 499 line (issue #453).
-					markAbandonedWait(loggedRequest(ctx), rerr)
-				} else if booked {
-					if rerr == nil {
-						results = reranked
-						if !cfg.Rerank.CalibratedFor(model) {
-							synthSettings.RerankUncalibrated = true
-							warnUncalibratedRerank(model, cfg.Rerank.ConfidentModel)
-						}
-					} else {
-						slog.Warn("rerank failed, using original order",
-							"error", rerr, "request_id", requestID)
-					}
-					docCount := len(results)
-					if docCount > maxDocs {
-						docCount = maxDocs
-					}
-					llmlog.Record(h.pool, rerankLogEntry(model, b, required,
-						sensIDs[:docCount], rerankTel, time.Since(rrStart), rerr, h.admission().Class, ar.ApiKeyID))
-				}
-			}
-		} else {
-			required := rerankRequired(querySens, results, rrf.RerankMaxDocs)
-			results, err = rrf.Rerank(ctx, h.pool, h.backendPool, h.quota, ar.HomeScope, required, originalQuery, results, ar.ApiKeyID, cfg.Pool.ExternalNumCtxFallback, h.admission())
-			if err != nil {
-				// Rerank logged the failure and kept the input order; a
-				// wait the client gave up is marked for the 499 line, as at
-				// the cross-encoder (issue #483).
-				markAbandonedWait(loggedRequest(ctx), err)
-			}
-		}
-	}
+	synthSettings.RerankUncalibrated = ranked.uncalibrated
 
 	// Step 6c: Supersedes enrichment — look up which result blocks have been superseded.
 	// Done before truncation so filterSuperseded can check the full result set.
@@ -1655,11 +1466,11 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 		if armRanks {
 			_, scanTuples, exactCap := rrf.SelectorSQLArgs(selectorDec, selectorPolicy)
 			resp.ArmRanks = &armRanksBlock{
-				Rows:                 armRows,
-				FusionOrder:          fusionOrder,
+				Rows:                 ranked.arms,
+				FusionOrder:          ranked.fusionOrder,
 				EffectiveQuery:       searchQuery,
 				EffectiveQuerySpaced: querySpaced,
-				EffectiveTemporal:    temporal,
+				EffectiveTemporal:    ranked.terms,
 				EmbedModel:           embedModel,
 				// embWired is true exactly when a wire call happened, so its
 				// negation is the cache hit — the same signal the llmlog row
@@ -1802,6 +1613,335 @@ func (h *QueryHandler) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	)
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// temporalJudge asks the model about the time of a question for its caller.
+func (h *QueryHandler) temporalJudge(ar *auth.AuthResult, cfg *config.Config) llm.TemporalJudge {
+	return llm.TemporalJudge{
+		DB: h.pool, Pool: h.backendPool, Quota: h.quota, QuotaScope: ar.HomeScope, APIKeyID: ar.ApiKeyID,
+		WindowFallback: cfg.Pool.ExternalNumCtxFallback, Adm: h.admission(),
+	}
+}
+
+// rankInput is what the readings of one question share. Two of them run at the
+// same time (rankQuestion), so nothing in it is written behind its making.
+type rankInput struct {
+	cfg       *config.Config
+	rerank    rrf.RerankConfig
+	graph     rrf.GraphConfig
+	selector  rrf.SelectorPolicy
+	ar        *auth.AuthResult
+	querySens backends.Sensitivity
+	requestID string
+
+	question  string // as it was typed
+	search    string // as it is searched for (translated)
+	spaced    string // search for the full text, without its hyphens
+	or        string
+	embedding []float32
+	armRanks  bool
+
+	limit      int // the sources of the answer
+	candidates int // what the fusion is asked for
+
+	types               *blocktype.Set
+	visibleTypes        []string
+	measureVisibleTypes []string
+	dampedTypes         []string
+	dampedFactors       []float64
+	granted             []string
+	filter              rrf.RequestFilter
+	floor               config.ScopeFloor
+}
+
+// fuseReading is Step 6 for one reading: the candidates of the fusion. It
+// leaves an error in r.err.
+func (h *QueryHandler) fuseReading(ctx context.Context, in *rankInput, r *reading) {
+	if in.armRanks {
+		r.results, r.selector, r.arms, r.err = h.armSweepSearch(ctx, armSweepParams{
+			embedding: in.embedding, query: in.search, querySpaced: in.spaced,
+			scopes: in.ar.ReadScopes, category: in.filter.Category, tags: in.filter.Tags, limit: in.candidates,
+			temporal: r.terms, queryOR: in.or, measureVisibleTypes: in.measureVisibleTypes,
+			dampedTypes: in.dampedTypes, dampedFactors: in.dampedFactors,
+			categoriesExclude: in.filter.CategoriesExclude,
+			typesExclude:      in.filter.TypesExclude,
+			grantedBlockIDs:   in.granted, policy: in.selector,
+		})
+	} else {
+		r.results, r.selector, r.err = rrf.Search(ctx, h.pool, in.embedding, in.search, in.spaced, in.ar.ReadScopes, in.filter.Category, in.filter.Tags, in.candidates, r.terms, in.or, in.visibleTypes, in.dampedTypes, in.dampedFactors, in.filter.CategoriesExclude, in.filter.TypesExclude, in.granted, in.selector)
+	}
+	if r.err != nil {
+		return
+	}
+
+	// B-W2: the fusion order as ctx_rrf handed it over — captured HERE, before
+	// gravity, cluster, graph, fold and truncation touch the slice. Anywhere
+	// later it would be a different claim (the delivered ranking), and the
+	// sweep needs the one the arm ranks actually explain.
+	if in.armRanks {
+		r.fusionOrder = make([]string, len(r.results))
+		for i := range r.results {
+			r.fusionOrder[i] = r.results[i].ID
+		}
+	}
+
+	// Achse-02 instrumentation (design/02 §4.7 #1): the decision rides the
+	// EXISTING search log — but only while the selector is armed. With the
+	// master gate closed the decision is {ann, disabled} and this line stays
+	// byte-identical to the pre-selector state, same doctrine as the
+	// access-log metadata in logAccess.
+	// sql_limit is the CLAMPED window ctx_rrf ran with: internal_limit is what
+	// this pipeline computed, and only the clamped value explains result_count
+	// when the two differ.
+	searchAttrs := []any{
+		"result_count", len(r.results),
+		"internal_limit", in.candidates,
+		"sql_limit", r.selector.SQLLimit,
+		"user_limit", in.limit,
+		"request_id", in.requestID,
+	}
+	if len(r.times.Periods()) > 0 {
+		searchAttrs = append(searchAttrs, "reading", "period", "fts_terms", r.terms)
+	}
+	if selectorInstrumented(r.selector) {
+		searchAttrs = append(searchAttrs,
+			"selector_mode", r.selector.Mode,
+			"selector_reason", r.selector.Reason,
+			"selector_estimate", r.selector.Estimate,
+			"probe_ms", math.Round(r.selector.ProbeMs*100)/100,
+		)
+	}
+	slog.Info("rrf search complete", searchAttrs...)
+}
+
+// rankReading is Steps 6a to 6b for one reading: what lies between the fusion
+// and the order of the candidates.
+func (h *QueryHandler) rankReading(ctx context.Context, in *rankInput, r *reading) {
+	// Step 6a: Post-RRF temporal gravity boost (GottZ Cyclic Phase Model).
+	results := applyTemporalGravity(ctx, h.pool, r.results, r.times, in.requestID)
+
+	// Step 6-cluster: categorical prior (Cluster-Topic-Map C3, design/03 §4.5).
+	// Runs BEFORE the Dream-graph stage, and that order is a correctness
+	// argument: Louvain builds its communities from the same context_dream_links
+	// table GraphExpand traverses, so a cluster boost placed AFTER the graph
+	// would pay a graph-reinforced neighbour twice for one piece of evidence.
+	// Ahead of it, the stage sees only native RRF hits. Gated default-OFF,
+	// fail-open, byte-identical when off.
+	// C8 threads the QUERY EMBEDDING through: it already exists (it was produced
+	// for rrf.Search above), so the query-independent centroid arm costs no extra
+	// model roundtrip, no backend dispatch and no LLM latency.
+	// C9 additionally threads the SAME grant set and type allowlist that gate
+	// rrf.Search and GraphExpand: the moment the stage may INTRODUCE a block, the
+	// membership scope filter alone is not enough — the block's own visibility
+	// has to hold, from the one per-request policy source (§5.4). The request
+	// filter rides along for the same reason (#225).
+	results = h.applyClusterBoost(ctx, results, in.embedding, in.ar.ReadScopes, in.granted, in.visibleTypes, in.filter, in.cfg.ClusterRRF(), in.requestID)
+
+	// Step 6a-graph: Dream-graph expansion (GottZ Graph Expansion, Wave 1).
+	// Post-RRF, post-gravity (so seeds enter sorted by boosted RRFScore) and
+	// PRE-rerank (so the reranker is the final arbiter of any graph-introduced
+	// neighbor). 1-hop-expands the top RRF seeds along the positive Dream link
+	// types and fuses neighbors via a Go boost. Gated default-OFF; fail-open
+	// (any error keeps the pre-expansion results).
+	//
+	// Independence: graph runs whether or not the reranker is on, so an A/B
+	// sweep can isolate the graph effect from the rerank effect. When graph is
+	// on but the reranker is off there is no LLM noise-filter behind the
+	// synthetic neighbors, and a neighbor a single topical link brings in is
+	// usually behind the answer's cut (issue #499) — one WARN per query, then
+	// proceed.
+	if in.graph.Enabled {
+		if !in.rerank.Enabled {
+			slog.Warn("graph expansion active without reranker noise-filter",
+				"request_id", in.requestID,
+			)
+		}
+		// T40b (design/07 §4.2/§4.5): the query/RRF path is now live-wired for
+		// block grants — the same resolved grantedBlockIDs that fed rrf.Search
+		// flow into GraphExpand. T41 (already built) makes a grant-only block a
+		// LEAF (visible via the neighbor OR-arm, never re-seeded), so passing the
+		// grant set here surfaces granted neighbors without traversing through them.
+		// T6: the SAME per-request visibleTypes allowlist that fed rrf.Search
+		// gates the neighbor hydrate — one policy source per request.
+		// W05.7: the cache arm is handed in as a seam (rrf imports neither config
+		// nor events). expandCache returns the zero value unless the snapshot is
+		// Fresh AND graph_cache.serve_expand is on, and GraphExpandCached then runs
+		// the byte-identical SQL path — same call, same fail-open handling below.
+		// #225: and the request filter, so a neighbour the request excluded is
+		// never hydrated.
+		if expanded, gerr := rrf.GraphExpandCached(ctx, h.pool, results, in.ar.ReadScopes, in.granted, in.visibleTypes, in.filter, in.graph, h.expandCache(in.cfg)); gerr != nil {
+			slog.Warn("graph expand failed; using pre-expansion results",
+				"error", gerr,
+				"request_id", in.requestID,
+			)
+		} else {
+			results = expanded
+		}
+	}
+
+	// Step 6-fold: aggregate-to-parent fold (design/01 §4.6, WF T11). A block of
+	// an aggregating type (retrieval.policy=aggregate-to-parent) is folded onto
+	// its structural parent — the response carries the parent, not the child
+	// (Comment→Issue). Placed BEFORE the sensitivity annotation on purpose: a
+	// hydrated parent then flows through sensitivity/rerank/supersedes/
+	// filterSuperseded via the existing machinery instead of carrying a
+	// zero-value (credentials, over-blocking) sensitivity. Fast-path: no
+	// aggregating type registered ⇒ zero DB calls ⇒ eval baseline byte-identical.
+	// #225: a parent the request filter excludes is not delivered; its child,
+	// which passed the fusion, stays itself.
+	results = h.foldAggregates(ctx, results, in.types.AggregateTypes(), in.visibleTypes, in.ar.ReadScopes, in.granted, in.filter, in.requestID)
+
+	// Step 6a-sens: batch sensitivity lookup over ALL candidate IDs — not
+	// top-N: filterSuperseded (6d) and graph placement advance stragglers
+	// from beyond any top-N window into the final llmSources; their zero
+	// value would silently act as credentials (over-blocking) or, without
+	// the unknown rule, as public (a downgrade inside the gate). Lookup
+	// breadth ≠ gate breadth: this ANNOTATES every candidate, the synthesis
+	// gate MEASURES only the final set (F3 §2.3). Lookup miss ⇒ credentials;
+	// a failed lookup leaves all zero values = credentials (fail-closed,
+	// local full-trust backends keep serving).
+	sensIDs := make([]string, len(results))
+	for i := range results {
+		sensIDs[i] = results[i].ID
+	}
+	// T43 (design/07 §5.4): grant-mediated results get a GRANTEE-side egress floor.
+	// Resolve the grantee tenant's strictest floor ONCE — only when grants are in
+	// play (no grants ⇒ no result has a scope outside readScopes ⇒ the floor is
+	// never consulted ⇒ the lookup is skipped and the path stays byte-identical).
+	//
+	// The caller's own floor is read once for both (callerFloor), when there
+	// is a candidate: a floor row of this request's configuration that did
+	// not take effect (issue #758), or the base in its place for a home whose
+	// generation did not build, leaves floor short of what the settings hold,
+	// and every candidate is then credentials, like a failed lookup.
+	var callerOwn config.ScopeFloor
+	var cferr error
+	if len(sensIDs) > 0 {
+		callerOwn, cferr = callerFloor(ctx, h.cfg, h.pool, in.cfg, in.floor)
+	}
+	granteeFloor := backends.SensPublic
+	if cferr == nil && len(in.granted) > 0 {
+		granteeFloor = h.granteeScopeFloor(ctx, in.ar.TenantID, callerOwn)
+	}
+	// The floor of a candidate is its scope owner's as well as the caller's
+	// (issue #372, part 2; the fold of the embed backfill, issue #253): a
+	// read scope another tenant granted, and the scope of a block grant, carry
+	// the floor that tenant set, and rerank and synthesis choose the backend
+	// that receives the candidate's text by this annotation. A floor that
+	// cannot be read leaves every candidate at credentials, like a failed
+	// lookup.
+	if sensMap, serr := store.FetchSensitivities(ctx, h.pool, sensIDs); serr != nil {
+		slog.Warn("sensitivity lookup failed; candidates act as credentials",
+			"error", serr, "request_id", in.requestID)
+	} else if cferr != nil {
+		slog.Warn("the caller's sensitivity floor is unreadable; candidates act as credentials",
+			"error", cferr, "request_id", in.requestID)
+	} else if resultFloor, ferr := h.backfillFloor(ctx, callerOwn, sensitivityScopes(sensMap), false); ferr != nil {
+		slog.Warn("owner sensitivity floors unreadable; candidates act as credentials",
+			"error", ferr, "request_id", in.requestID)
+	} else {
+		annotateSensitivities(results, sensMap, resultFloor, in.ar.ReadScopes, granteeFloor)
+	}
+
+	// Step 6b: Rerank (skipped if disabled or fewer than 3 results). Dispatch
+	// on the pool routing table (F3 §2.5): a backend carrying the rerank role
+	// => cross-encoder sidecar (up to MaxDocs=50 candidates, the final
+	// arbiter of graph-injected neighbors); role absent => the LLM-as-judge
+	// over the synthesis chain (up to 15). Both fail open — on error or empty
+	// chain the pre-rerank order is kept (the judge is a configuration
+	// alternative, not a failover target).
+	//
+	// Both judge a block by the question's text and know no calendar, so a
+	// question with a resolved time carries its period (issue #980); one
+	// without goes to them byte for byte as it was typed. The synthesis and
+	// every other stage keep the question.
+	r.results = results
+	maxDocs, crossEncoder := h.rerankDocs(in, len(results))
+	if p := r.times.Periods(); len(p) > 0 && !h.speaksOf(ctx, results[:min(maxDocs, len(results))], p, in.requestID) {
+		r.empty = true
+		return
+	}
+	if !in.rerank.Enabled {
+		return
+	}
+	rerankQuery := llm.WithPeriods(in.question, r.times)
+	if crossEncoder {
+		required := rerankRequired(in.querySens, results, maxDocs)
+		// The tenant quota gates the cross-encoder chain like every
+		// foreground chain (GHSA 2026-10-31 §4); a gated-out rerank keeps
+		// the stage's fail-open semantics (pre-rerank order).
+		chain, cerr := h.backendPool.Chain(backends.RoleRerank, required, in.ar.HomeScope)
+		if cerr == nil {
+			chain, cerr = llm.GateQuota(h.quota, in.ar.HomeScope, chain, backends.RoleRerank, required)
+		}
+		if cerr != nil {
+			slog.Warn("rerank chain empty, using original order",
+				"error", cerr, "request_id", in.requestID)
+		} else {
+			rrStart := time.Now()
+			// The head's equal-priority group shares the calls
+			// (balance.md): served is the row the dispatcher picked.
+			reranked, rerankTel, served, rerr := rrf.RerankCrossEncoderChain(ctx, chain, maxDocs, in.rerank.BlendWeight, in.rerank.Timeout, rerankQuery, results, h.admission(),
+				required, in.ar.ApiKeyID)
+			b, booked := reportRerankOutcome(h.backendPool, chain, served, rerr)
+			model := b.ModelFor(backends.RoleRerank).Model
+			if llm.IsAdmissionError(rerr) {
+				// Acquire-error doctrine (MW5, design/01 §4.3): a rejected
+				// admission is NOT an attempt — no Classify, no health
+				// report, no llmlog row. The stage stays fail-open on the
+				// pre-rerank order.
+				slog.Warn("rerank admission rejected, using original order",
+					"error", rerr, "request_id", in.requestID)
+				// As at the translation: a wait the client gave up is
+				// marked for the 499 line (issue #453).
+				markAbandonedWait(loggedRequest(ctx), rerr)
+			} else if booked {
+				if rerr == nil {
+					r.reranked = true
+					r.results = applyTemporalGravityToBlend(ctx, h.pool, reranked, r.times, in.requestID)
+					if !in.cfg.Rerank.CalibratedFor(model) {
+						r.uncalibrated = true
+						warnUncalibratedRerank(model, in.cfg.Rerank.ConfidentModel)
+					}
+				} else {
+					slog.Warn("rerank failed, using original order",
+						"error", rerr, "request_id", in.requestID)
+				}
+				docCount := len(results)
+				if docCount > maxDocs {
+					docCount = maxDocs
+				}
+				llmlog.Record(h.pool, rerankLogEntry(model, b, required,
+					sensIDs[:docCount], rerankTel, time.Since(rrStart), rerr, h.admission().Class, in.ar.ApiKeyID))
+			}
+		}
+	} else {
+		required := rerankRequired(in.querySens, results, maxDocs)
+		judged, err := rrf.Rerank(ctx, h.pool, h.backendPool, h.quota, in.ar.HomeScope, required, rerankQuery, results, in.ar.ApiKeyID, in.cfg.Pool.ExternalNumCtxFallback, h.admission())
+		if err != nil {
+			// Rerank logged the failure and kept the input order; a
+			// wait the client gave up is marked for the 499 line, as at
+			// the cross-encoder (issue #483).
+			markAbandonedWait(loggedRequest(ctx), err)
+		} else {
+			r.reranked = true
+			r.results = applyTemporalGravityToBlend(ctx, h.pool, judged, r.times, in.requestID)
+		}
+	}
+}
+
+// rerankDocs is how many of n candidates the reranker is asked about, all of
+// them where none is; crossEncoder says that it is one and not the LLM judge.
+func (h *QueryHandler) rerankDocs(in *rankInput, n int) (maxDocs int, crossEncoder bool) {
+	switch {
+	case !in.rerank.Enabled:
+		return n, false
+	case !h.backendPool.RoleConfiguredFor(backends.RoleRerank, in.ar.HomeScope):
+		return rrf.RerankMaxDocs, false
+	case in.rerank.MaxDocs > 0:
+		return in.rerank.MaxDocs, true
+	}
+	return rrf.RerankCrossEncoderMaxDocs, true
 }
 
 // queryOverWindowCode is the error_code of a question that fits the window of

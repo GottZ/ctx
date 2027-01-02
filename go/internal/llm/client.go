@@ -16,6 +16,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/GottZ/ctx/internal/backends"
 	"github.com/GottZ/ctx/internal/fedhop"
@@ -106,6 +108,16 @@ type Options struct {
 	// non-blank token. ChatResponse.Thought reports which case it was.
 	// JSON-tagged off: never an Ollama option.
 	DecideAfterThinking bool `json:"-"`
+	// DecideBehindMarkup reads the decide read-out through the markup an
+	// answer starts with: a model told to answer with one letter writes
+	// "**A**" for some prompts, and its first token is then no letter. Where
+	// the first token holds neither a letter nor a digit, its alternatives
+	// are completed by those of the token behind it, each with the
+	// probability of the way to it, and so on up to the first token that
+	// holds one (behindMarkup). NumPredict has to leave room for them. Off
+	// with DecideAfterThinking, whose answer token is found in its own way.
+	// JSON-tagged off: never an Ollama option.
+	DecideBehindMarkup bool `json:"-"`
 	// ToolChoiceNone marks a call that must not produce a tool call although
 	// the conversation carries tool use — the chat harness's closing call
 	// (chat/engine.go finalCall). Only the anthropic wire reads it: it keeps
@@ -506,6 +518,9 @@ func chatOpenAI(ctx context.Context, b backends.Backend, systemPrompt, userPromp
 	if lp := result.Choices[0].Logprobs; lp != nil {
 		var thought bool
 		out.TopLogprobs, thought = decideLogprobs(lp.Content, opts.DecideAfterThinking)
+		if opts.DecideBehindMarkup && !opts.DecideAfterThinking {
+			out.TopLogprobs = behindMarkup(lp.Content)
+		}
 		out.Thought = out.Thought || thought
 	}
 	// Provider provenance is an openrouter-class contract (design 03 §2.7.4):
@@ -668,15 +683,53 @@ func decideLogprobs(content []openAILogprobToken, afterThinking bool) ([]TokenLo
 	if at < 0 || at >= len(content) {
 		return nil, thought
 	}
-	first := content[at]
-	alts := make([]TokenLogprob, 0, len(first.TopLogprobs))
-	for _, alt := range first.TopLogprobs {
+	return content[at].alternatives(), thought
+}
+
+// alternatives is the read-out list of the position t was generated at.
+func (t openAILogprobToken) alternatives() []TokenLogprob {
+	alts := make([]TokenLogprob, 0, len(t.TopLogprobs))
+	for _, alt := range t.TopLogprobs {
 		if alt.Logprob == nil {
 			continue
 		}
 		alts = append(alts, TokenLogprob{Token: alt.Token, Logprob: *alt.Logprob})
 	}
-	return FirstTokenLogprobs(first.Token, first.Logprob, alts), thought
+	return FirstTokenLogprobs(t.Token, t.Logprob, alts)
+}
+
+// behindMarkup is the read-out of Options.DecideBehindMarkup: the
+// alternatives of the first token, where a generated token of markup gives its
+// probability to the alternatives of the token behind it. So the list stays
+// one distribution: what the model would have answered at once, and what it
+// answers behind the markup. Markup with nothing behind it (the answer ends or
+// is cut there) stays in the list as what it is, no label: the letters beside
+// it are a decision only where they hold MinLabelMass without it.
+func behindMarkup(content []openAILogprobToken) []TokenLogprob {
+	var list []TokenLogprob
+	way := 0.0 // the log-probability of the markup so far
+	for i, t := range content {
+		goesOn := i < len(content)-1 && isMarkup(t.Token) && t.Logprob != nil && *t.Logprob <= 0
+		for _, a := range t.alternatives() {
+			if !goesOn || a.Token != t.Token {
+				list = append(list, TokenLogprob{Token: a.Token, Logprob: way + a.Logprob})
+			}
+		}
+		if !goesOn {
+			break
+		}
+		way += *t.Logprob
+	}
+	return list
+}
+
+// isMarkup reports whether token holds neither a letter nor a digit, so that
+// it is neither an answer nor the start of a sentence or of a thinking tag. A
+// token that is a part of a character only is none.
+func isMarkup(token string) bool {
+	return !strings.ContainsFunc(token, func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsDigit(r) || r == utf8.RuneError
+	})
 }
 
 // thinkCloseToken is the token that ends a reasoning trace in the logprob

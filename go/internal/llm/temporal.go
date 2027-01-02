@@ -93,6 +93,15 @@ type TemporalResult struct {
 	DimensionWeights map[string]float64 `json:"dimension_weights,omitempty"`
 	// Cut says that the LLM's answer ended at its output cap, behind the dates.
 	Cut bool `json:"-"`
+	// Recurs says that the question asks for every such time ("jedes
+	// Wochenende"): Dates holds the next one for its phase alone.
+	Recurs bool `json:"-"`
+	// judged are the dates a block can lie in, each with the probability that
+	// the question asks for it (JudgePeriods).
+	judged []judgedDate
+	// periods are the dates a reading of the question ranks by
+	// (PeriodReading).
+	periods []TemporalDate
 }
 
 // TemporalOptions returns Ollama options for temporal normalization.
@@ -481,12 +490,29 @@ func datedReferences(dates []TemporalDate) []TemporalDate {
 //
 // The words for a time have no end, and one timeWord does not know ("last
 // sunrise", "am nächsten Ersten") is dropped like a thing. That is why a whole
-// answer does not come here (parseTemporalResponse).
+// answer does not come here (parseTemporalResponse): it keeps the entry, and
+// only the stages that take a date for the time the question asks for leave it
+// out (TemporalResult.periodDates).
 func withoutCalendarGuesses(dates []TemporalDate, question string, now time.Time) []TemporalDate {
+	guesses := calendarGuesses(dates, question, now)
+	i := -1
+	return slices.DeleteFunc(dates, func(TemporalDate) bool { i++; return guesses[i] })
+}
+
+// calendarGuesses returns the index of each entry withoutCalendarGuesses
+// drops, nil for none.
+func calendarGuesses(dates []TemporalDate, question string, now time.Time) map[int]bool {
 	calendar, today := buildCalendar(now), now.Format("2006-01-02")
-	return slices.DeleteFunc(dates, func(d TemporalDate) bool {
-		return d.Date != "" && directsAThing(d) && inCalendar(d, calendar, today) && !placesDay(question, d)
-	})
+	var guesses map[int]bool
+	for i, d := range dates {
+		if d.Date != "" && directsAThing(d) && inCalendar(d, calendar, today) && !placesDay(question, d) {
+			if guesses == nil {
+				guesses = make(map[int]bool)
+			}
+			guesses[i] = true
+		}
+	}
+	return guesses
 }
 
 // inCalendar reports whether d is a day or a window the prompt's calendar

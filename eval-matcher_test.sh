@@ -255,6 +255,86 @@ check_i05() {
 }
 check_i05
 
+# =====================================================================
+# The sources of T01 (#980)
+# =====================================================================
+#
+# A day of last week in the answer is not enough: "no changes between <Monday>
+# and <Sunday>" names two. One source has to be from that week, or the store has
+# to have nothing from it and the answer to say so.
+
+# check_that <expected: ok|nok> <name> <command...>
+check_that() {
+  local expected="$1" name="$2"
+  shift 2
+  local got
+  if "$@"; then got="ok"; else got="nok"; fi
+  if [[ "$got" == "$expected" ]]; then
+    T_PASS=$(( T_PASS + 1 ))
+    printf '[OK]   %-58s expected=%-3s got=%s\n' "$name" "$expected" "$got"
+  else
+    T_FAIL=$(( T_FAIL + 1 ))
+    printf '[FAIL] %-58s expected=%-3s got=%s\n' "$name" "$expected" "$got"
+  fi
+}
+newest() { printf '%s' "$2" | store_has_no_last_week "$1"; }
+# blocks <updated_at> <created_at> ... — an answer of /api/search with them.
+blocks() {
+  python3 -c '
+import json, sys
+a = sys.argv[1:]
+print(json.dumps({"success": True, "results": [{"id": str(i), "updated_at": a[i], "created_at": a[i + 1]} for i in range(0, len(a), 2)]}))' "$@"
+}
+
+echo ""
+echo "--- the sources of T01 ---"
+
+# Friday 2026-12-18, 11:00 UTC: last week ended 4 days and 11 hours ago and
+# began 11 days and 11 hours ago.
+check_that ok  "a source of the week among older ones"               sources_from_last_week $'39\n12\n6\n44' "$FRI"
+check_that ok  "the youngest age that lies in the week"              sources_from_last_week "5" "$FRI"
+check_that ok  "the oldest age that lies in the week"                sources_from_last_week "10" "$FRI"
+check_that nok "only older sources (the answer of #980)"             sources_from_last_week $'39\n12\n19\n44\n44' "$FRI"
+check_that nok "only sources of this week"                           sources_from_last_week $'0\n3' "$FRI"
+check_that nok "an age that reaches into this week"                  sources_from_last_week "4" "$FRI"
+check_that nok "an age that reaches into the week before"            sources_from_last_week "11" "$FRI"
+check_that nok "no source"                                           sources_from_last_week "" "$FRI"
+check_that nok "a source without an age"                             sources_from_last_week "None" "$FRI"
+check_that ok  "week turn: the week a server behind UTC means"       sources_from_last_week "10" "$MON"
+check_that nok "week turn: three weeks back"                         sources_from_last_week "15" "$MON"
+
+# A block of the week that was written again since: its age says this week, the
+# day it was made says the week. A block written before the week ended cannot
+# have been made after its last write, so only the younger ones are asked for.
+since() { [[ "$(ids_written_since_last_week "$2" "$1" | tr '\n' ' ')" == "$3" ]]; }
+made() { printf '{"action":"get","success":true,"block":{"id":"b1","created_at":"%s"}}' "$2" | made_last_week "$1"; }
+check_that ok  "the sources written after the week"                  since "$FRI" $'a 0\nb 4\nc 5\nd 11\ne 40' "a b "
+check_that ok  "none of them, and one without an age"                since "$FRI" $'a 5\nb None\nc ' ""
+check_that ok  "week turn: a day later is after the older week"      since "$MON" $'a 0\nb 7\nc 40' "a b "
+check_that ok  "a source made in the week and written since"         made "$FRI" 2026-12-10T08:00:00.5Z
+check_that ok  "the first instant of the week"                       made "$FRI" 2026-12-07T00:00:00Z
+check_that nok "a source made after the week"                        made "$FRI" 2026-12-14T00:00:00Z
+check_that nok "a source made before the week and written since"     made "$FRI" 2026-12-06T23:59:59Z
+check_that nok "a block without its day"                             made "$FRI" ""
+
+OLD=(2026-12-06T22:00:00.123456Z 2026-11-20T10:00:00Z)
+NEW=(2026-12-15T08:00:00Z 2026-12-15T08:00:00Z)
+check_that ok  "a store without a block of the week"                 newest "$FRI" "$(blocks "${NEW[@]}" "${OLD[@]}")"
+check_that ok  "an empty store"                                      newest "$FRI" '{"success":true,"results":[]}'
+check_that nok "a block written in the week"                         newest "$FRI" "$(blocks "${NEW[@]}" 2026-12-10T08:00:00Z 2026-11-01T08:00:00Z "${OLD[@]}")"
+check_that nok "a block made in the week and written since"          newest "$FRI" "$(blocks 2026-12-15T08:00:00Z 2026-12-10T08:00:00Z "${OLD[@]}")"
+FULL=(); for _ in $(seq "$EVAL_NEWEST_BLOCKS"); do FULL+=("${NEW[@]}"); done
+check_that nok "a full list that does not reach back to the week"    newest "$FRI" "$(blocks "${FULL[@]}")"
+check_that ok  "a full list that reaches behind the week"            newest "$FRI" "$(blocks "${FULL[@]:2}" "${OLD[@]}")"
+check_that nok "blocks without dates"                                newest "$FRI" '{"success":true,"results":[{"id":"b1"}]}'
+check_that nok "no JSON"                                             newest "$FRI" "oops"
+
+check_that ok  "an answer that says there is nothing, German"        answer_says_none "vom 7. bis 13. dezember gab es keine änderungen."
+check_that ok  "an answer that says there is nothing, English"       answer_says_none "nothing changed between december 7 and 13."
+check_that ok  "the refusal"                                         answer_says_none "$REFUSAL_LC"
+check_that nok "an answer that names a change"                       answer_says_none "am 11. dezember wurde v5.95.3 deployed."
+check_that nok "a word that only holds one of them"                  answer_says_none "am 11.12. kam der notfall-release."
+
 echo ""
 echo "-----------------------------------------------------------------"
 printf '  %d passed, %d failed (%d cases)\n' "$T_PASS" "$T_FAIL" "$(( T_PASS + T_FAIL ))"
