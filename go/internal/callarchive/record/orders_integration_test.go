@@ -122,9 +122,10 @@ func (f *orderFixture) waiting(t *testing.T, ctx context.Context) (n int) {
 
 // orderStatus is order_copies of the status as its reader gets it.
 type orderStatus struct {
-	Orders    *int64 `json:"orders"`
-	NotCopied *int64 `json:"not_copied"`
-	Error     string `json:"error"`
+	At        time.Time `json:"at"`
+	Orders    *int64    `json:"orders"`
+	NotCopied *int64    `json:"not_copied"`
+	Error     string    `json:"error"`
 }
 
 // said is what the status says of the orders, nil when it does not speak of them, and raw that
@@ -151,9 +152,9 @@ func (s *orderStatus) numbers(orders, notCopied int64) bool {
 	return s != nil && s.Orders != nil && *s.Orders == orders && s.NotCopied != nil && *s.NotCopied == notCopied && s.Error == ""
 }
 
-// unknown: a count failed, so there is no number.
+// unknown: a count failed, so there is no number, and the status says when that was and why.
 func (s *orderStatus) unknown() bool {
-	return s != nil && s.Orders == nil && s.NotCopied == nil && strings.Contains(s.Error, "could not be counted")
+	return s != nil && !s.At.IsZero() && s.Orders == nil && s.NotCopied == nil && strings.Contains(s.Error, "could not be counted")
 }
 
 // next is what comes from c; a test that waits for it in vain ends with ctx.

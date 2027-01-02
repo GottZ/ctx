@@ -53,9 +53,11 @@ func TestTheManualNamesTheStopGracePeriodOfToday(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	least := fmt.Sprintf("%.0f s", minCtxStopGrace.Seconds())
 	for _, c := range []struct{ what, want string }{
 		{"stop_grace_period: ([0-9a-z]+)", shipped},
-		{"own compose file needs at least ([0-9]+ s)", fmt.Sprintf("%.0f s", minCtxStopGrace.Seconds())},
+		{"own compose file needs at least ([0-9]+ s)", least},
+		{"Keep it at ([0-9]+ s) or more in your own compose file", least},
 	} {
 		named := regexp.MustCompile(c.what).FindAllStringSubmatch(string(manual), -1)
 		if len(named) == 0 {
